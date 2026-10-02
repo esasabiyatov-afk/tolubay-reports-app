@@ -1,0 +1,6 @@
+ready-reports/
+.env
+templates.json
+__pycache__/
+*.pyc
+
