@@ -456,10 +456,14 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 .top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 8px}
 .note{color:#56616f;margin:2px 0}.ok{color:#187342}.error{color:#b42318}ol{padding-left:22px;margin:4px 0}li{margin:2px 0}
 .users{border:1px solid #d6dce5;height:300px;overflow-y:auto;overflow-x:hidden;padding:4px;columns:2;column-gap:12px}.users label{padding:1px 2px;margin:0;break-inside:avoid;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.users input{width:auto}
+.tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
 details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
 </style><body><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
+<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button></div>
+<div id="tab_passive" class="hidden"><section><h2>Пассив</h2><p class="note">Отчёт РКО юр. лиц (ежедневный). Скоро здесь появятся настройки.</p></section></div>
+<div id="tab_memorial">
 <section class="hidden" aria-hidden="true"><h2>Выписка по счёту</h2><div class="grid">
 <label>ID клиента<input id="customer_id"></label><label>Номер счёта<input id="account_no"></label>
 <label>Код валюты<input id="currency_id" value="417"></label><label>Валюта<input id="currency_name" value="KGS"></label>
@@ -483,6 +487,7 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 <label><input type="checkbox" id="template_cache"> Использовать кэш ABS</label><label><input type="checkbox" id="template_formula"> Формулы как комментарии</label><button onclick="addTemplate()">Добавить в очередь</button></section>
 <section class="hidden" aria-hidden="true"><h2>Дополнительный отчёт</h2><button onclick="loadAdditional()">Загрузить каталог ABS</button><label>Отчёт<select id="additional"></select></label>
 <div class="grid"><label>Дата с<input id="additional_start"></label><label>Дата по<input id="additional_end"></label></div><button onclick="addAdditional()">Добавить в очередь</button></section>
+</div>
 <script>
 let forms={}, additional=[], memorialUsers=[];
 const today=()=>new Date().toLocaleDateString('ru-RU');
@@ -490,6 +495,7 @@ for(const id of ['statement_start','statement_end','template_date','additional_s
 async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(!r.ok)throw Error(x.error||'Ошибка');return x}
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
+function showTab(n){for(const t of ['memorial','passive']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
