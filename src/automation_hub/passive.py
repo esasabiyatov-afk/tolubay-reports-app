@@ -25,6 +25,9 @@ def clearing_blocks(items: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
             if item.get("DirectionType") != direction:
                 continue
             name = str(item.get("CustomerName") or "").strip()
+            account = str(item.get("AccountNo") or "")
+            if account[5:10] == "20004" and not name.upper().startswith("ИП"):
+                name = "ИП " + name  # счёт индивидуального предпринимателя: в названии только ФИО
             head = str(item.get("OfficeName") or "").strip() == HEAD_OFFICE
             if head:
                 rank, kind = (0, "Клиринг") if item.get("PaymentType") == "Клиринг" else (1, "Гросс")
@@ -37,3 +40,4 @@ def clearing_blocks(items: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
             {"name": k[2], "amount": round(groups[k], 2), "bold": k[0] == 1} for k in ordered
         ]
     return result
+
