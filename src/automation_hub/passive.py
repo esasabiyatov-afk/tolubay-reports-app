@@ -52,3 +52,43 @@ def clearing_blocks(items: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
     return result
 
 
+
+
+RKO_EMPLOYEES = ("Дуйшенбекова", "Шамшиева", "Жанырбек")  # исполнители РКО юр. лиц (настраиваемый список)
+CLIENT_GROUPS = ("20002", "20003", "20004", "20507")
+
+
+def cash_operations(path: str) -> list[dict[str, Any]]:
+    """Операции из XLS «Кассовый журнал по приходу/расходу»: сотрудник, счёт, бал. группа, сумма."""
+    import xlrd
+
+    sheet = xlrd.open_workbook(path).sheet_by_index(0)
+    employee = ""
+    operations: list[dict[str, Any]] = []
+    for index in range(sheet.nrows):
+        row = [cell.value for cell in sheet.row(index)]
+        if any(str(value).startswith("Сотрудник:") for value in row):
+            employee = next(str(v) for v in row if v and not str(v).startswith("Сотрудник"))
+        elif employee and str(row[2]).strip() in CLIENT_GROUPS:
+            operations.append({"employee": employee, "group": str(row[2]).strip(), "amount": row[3]})
+    return operations
+
+
+def rko_counts(clearing_items: Iterable[dict[str, Any]], cash_ops: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """Число движений клиентов по исполнителям РКО: переводы журнала + кассовые операции юр. лиц.
+
+    Комиссии и внутренние проводки не считаются; строка журнала = один перевод (двойных проводок нет).
+    """
+    counts = {name: 0 for name in RKO_EMPLOYEES}
+    for item in clearing_items:
+        if item.get("OperationStatus") in STATUSES:
+            for name in counts:
+                if name in str(item.get("UserName") or ""):
+                    counts[name] += 1
+    for op in cash_ops:
+        if op.get("group") in CLIENT_GROUPS:
+            for name in counts:
+                if name in str(op.get("employee") or ""):
+                    counts[name] += 1
+    return counts
+
