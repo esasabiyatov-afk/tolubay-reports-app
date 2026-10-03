@@ -1,10 +1,27 @@
-"""Правила отчёта «Пассив»: блоки по журналу «Клиринг/гросс»."""
+﻿"""Правила отчёта «Пассив»: блоки по журналу «Клиринг/гросс»."""
 from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any, Iterable
 
 HEAD_OFFICE = "ЗАО АКБ Толубай"
+PARTICLES = {"кызы", "кыз", "уулу", "угли", "оглы"}
+
+
+def is_person(name: str) -> bool:
+    """ФИО без формы собственности: 2–4 слова с заглавной буквы (кызы/уулу допускаются)."""
+    words = name.split()
+    if not 2 <= len(words) <= 4:
+        return False
+    for word in words:
+        if word.lower() in PARTICLES:
+            continue
+        for part in word.split("-"):  # «ОсОО», «ЗАО», «ТСЖ» не подходят: после первой буквы не строчные
+            if not part.isalpha() or not part[0].isupper() or part[1:] != part[1:].lower():
+                return False
+    return True
+
+
 STATUSES = ("Выплачен", "Отправлен")
 
 
@@ -34,8 +51,8 @@ def clearing_blocks(items: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
                 unclear[(block, receiver)] += amount
                 continue
             account = str(item.get("AccountNo") or "")
-            if account[3:8] == "20004" and not name.upper().startswith("ИП"):
-                name = "ИП " + name  # счёт индивидуального предпринимателя: в названии только ФИО
+            if (account[3:8] == "20004" or is_person(name)) and not name.upper().startswith("ИП"):
+                name = "ИП " + name  # ФИО (или счёт группы 20004) пишем с «ИП»
             if str(item.get("OfficeName") or "").strip() == HEAD_OFFICE:
                 rank, kind = (0, "Клиринг") if item.get("PaymentType") == "Клиринг" else (1, "Гросс")
             else:
@@ -50,3 +67,4 @@ def clearing_blocks(items: Iterable[dict[str, Any]]) -> dict[str, list[dict[str,
         {"direction": k[0], "name": k[1], "amount": round(v, 2)} for k, v in unclear.items()
     ]
     return result
+
