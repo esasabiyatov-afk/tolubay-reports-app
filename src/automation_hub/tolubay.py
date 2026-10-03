@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import base64
 import gzip
@@ -36,6 +36,8 @@ CUSTOMER_VIEW = f"{ROOT}/Customers/Edit"
 CUSTOMER_ACCOUNTS = f"{ROOT}/Deposits/Customer/GetDepositsByCustomerId"
 ADDITIONAL_REPORT = f"{ROOT}/Management/AdditionalReport"
 ADDITIONAL_REPORT_LOAD = f"{ADDITIONAL_REPORT}/Load"
+CLEARING_GROSS_JOURNAL = f"{ROOT}/ClearingGross/ClearingGross/Journal"
+CLEARING_GROSS_LOAD = f"{ROOT}/ClearingGross/ClearingGross/LoadData"
 ADDITIONAL_REPORT_JOB = f"{ROOT}/Management/AdditionalReportJob"
 ADDITIONAL_CHECK_SERVICE = f"{ADDITIONAL_REPORT_JOB}/CheckService"
 ADDITIONAL_RUN_JOB = f"{ADDITIONAL_REPORT_JOB}/Run"
@@ -445,6 +447,7 @@ class TolubayClient:
                     CUSTOMER_ACCOUNTS,
                     CUSTOMER_SEARCH_RESULT,
                     ADDITIONAL_REPORT_LOAD,
+                    CLEARING_GROSS_LOAD,
                     ADDITIONAL_REPORT_JOB,
                     ADDITIONAL_CHECK_SERVICE,
                     ADDITIONAL_RUN_JOB,
@@ -782,6 +785,29 @@ class TolubayClient:
             )
         return result
 
+    def list_clearing_gross(self, day: str | date) -> list[dict[str, Any]]:
+        """Клиринг/гросс журнал за день: все филиалы, исполнители, типы и статусы (только чтение)."""
+        self._require_authenticated()
+        html = self._get_text(CLEARING_GROSS_JOURNAL)
+        model = self._extract_js_json(html, "vmClearingGrossTransfersJs")
+        if isinstance(day, str):
+            day = datetime.strptime(day, "%d.%m.%Y").date()
+        stamp = datetime.combine(day, datetime.min.time()).isoformat()
+        filters = model.get("Filter") or {}
+        for name in ("BranchID", "UserID"):
+            if name in filters:
+                filters[name]["Value"] = None
+        filters["PaymentDateFrom"]["Value"] = stamp
+        filters["PaymentDateTo"]["Value"] = stamp
+        model["Filter"] = filters
+        model["Pagination"] = {"Page": 1, "PageSize": 2000, "TotalItems": 0}
+        payload = self._unwrap_load_response(
+            self._post_json(CLEARING_GROSS_LOAD, self._job_load_payload(model))
+        )
+        items = payload.get("Items") or []
+        if not isinstance(items, list):
+            raise ProtocolError("Clearing/gross journal does not contain Items")
+        return [item for item in items if isinstance(item, dict)]
     def list_memorial_order_users(self, branch_id: str) -> list[MemorialOrderUser]:
         """Read the current branch's employee directory used by the report form."""
         self._require_authenticated()
@@ -1270,4 +1296,5 @@ class TolubayClient:
             path=destination,
             completed_with_messages=messages,
         )
+
 
