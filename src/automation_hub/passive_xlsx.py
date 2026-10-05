@@ -154,6 +154,9 @@ def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> tuple[
         missing = _put_employees(ws, data["employees"])
     for cell, value in (data.get("cells") or {}).items():  # одиночные ячейки: курсы, доходы за обналичивание и т.п.
         ws[cell].value = value
+    wb.active = wb.worksheets.index(ws)  # книга откроется сразу на этом листе
+    for other in wb.worksheets:
+        other.sheet_view.tabSelected = other is ws
     wb.save(path)
     return name, missing
 

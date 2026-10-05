@@ -1,7 +1,7 @@
 ﻿"""Сборка отчёта «Пассив» за день: данные из АБС и файла «ву» → лист за день в книге месяца."""
 from __future__ import annotations
 
-import shutil
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -17,7 +17,7 @@ from .passive import (
     top_requests,
 )
 from .passive_settings import resolve_paths
-from .passive_xlsx import write_day_sheet
+from .passive_safe import ensure_free, has_day_sheet, safe_write
 
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
@@ -62,6 +62,7 @@ def run_passive(
     settings: dict[str, Any],
     app_dir: Path,
     skip_vu: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Формирует лист за день по настройкам. memorial_fields(user_id, day_text) → поля формы мемориального ордера."""
     day = datetime.strptime(day_text, "%d.%m.%Y")
@@ -76,11 +77,10 @@ def run_passive(
     book = Path(paths["books_dir"]) / paths["book_file"].format(month=MONTHS[day.month - 1])
     if not book.is_file():
         raise ValueError(f"Нет книги {book}. Проверьте папку и имя книги в настройках.")
-    try:  # книга открыта в Excel — сказать сразу, а не после минуты скачивания
-        with open(book, "r+b"):
-            pass
-    except PermissionError as exc:
-        raise ValueError(f"Книга «{book.name}» занята (скорее всего открыта в Excel). Закройте её и нажмите «Сформировать» ещё раз.") from exc
+    ensure_free(book)  # книга открыта в Excel — сказать сразу, а не после минуты скачивания
+    if not overwrite and has_day_sheet(book, day.date()):
+        return {"confirm": f"Лист за {day_text} уже есть в книге «{book.name}». Перезаписать его данные? "
+                           "(Остальные листы не трогаются, перед записью делается резервная копия.)"}
 
     data: dict[str, Any] = {} if skip_vu else {"block1": read_vu(str(vu_path), rules["vu_threshold"])}  # skip_vu — только для тестов
 
@@ -134,15 +134,16 @@ def run_passive(
     # курсы и доходы: отчёт по шаблону вал.xlsx (см. income_cells)
     data["cells"] = income_cells(client, Path(paths["rates_template"]), day, work_dir)
 
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        shutil.copy2(book, backup_dir / f"{book.stem}-{datetime.now():%Y%m%d-%H%M%S}.xlsx")
-        sheet, notes = write_day_sheet(book, day.date(), data)
-    except PermissionError as exc:
-        raise ValueError(f"Книга «{book.name}» занята (скорее всего открыта в Excel). Закройте её и нажмите «Сформировать» ещё раз.") from exc
+    sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir)
+    if rules.get("open_after", True):
+        try:
+            os.startfile(book)  # noqa: S606 — открыть готовую книгу в Excel на новом листе
+        except OSError as exc:
+            notes.append(f"Книга записана, но не открылась автоматически: {exc}")
     return {
         "file": str(book),
         "sheet": sheet,
+        "backup": backup,
         "rows": {key: len(value) for key, value in data.items() if isinstance(value, list)},
         "counts": {item["label"]: item["count"] for kind in data["employees"].values() for item in kind},
         "requests": [row["name"] for row in data["requests"]],

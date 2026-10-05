@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -251,7 +251,7 @@ class ReportService:
         branch_id = str(load_settings(PASSIVE_SETTINGS_FILE)["rules"]["branch_id"])
         return self.load_memorial_users(branch_id)
 
-    def run_passive_report(self, day_text: str, skip_vu: bool = False) -> dict[str, Any]:
+    def run_passive_report(self, day_text: str, skip_vu: bool = False, overwrite: bool = False) -> dict[str, Any]:
         """Лист «Пассив» за день по сохранённым настройкам (по умолчанию пишет в тестовую папку passive-test)."""
         report = self.forms[MEMORIAL_ORDER_REPORT]
         settings = load_settings(PASSIVE_SETTINGS_FILE)
@@ -266,6 +266,7 @@ class ReportService:
             settings=settings,
             app_dir=APP_DIR,
             skip_vu=skip_vu,
+            overwrite=overwrite,
         )
 
     def require_client(self) -> TolubayClient:
@@ -601,7 +602,7 @@ async function loadAdditional(){try{let x=await api('/api/additional');additiona
 function addAdditional(){let a=additional[+v('additional')];if(!a){msg('Сначала загрузите каталог','error');return}add('additional',{name:a.name,type:a.type,start:v('additional_start'),end:v('additional_end')})}
 let passiveCfg=null,passiveUsers=[],passiveSel={rko:{},oka:{}};
 const PASSIVE_PATHS=[['vu_dir','Папка файла «ву»','folder'],['vu_file','Имя файла «ву» ({date} = ДД.ММ.ГГГГ)',''],['books_dir','Папка книг «пассив …»','folder'],['book_file','Имя книги ({month} = месяц)',''],['rates_template','Шаблон курсов и доходов (вал.xlsx)','file'],['backup_dir','Папка резервных копий','folder'],['work_dir','Папка временных отчётов','folder']];
-const PASSIVE_RULES=[['vu_threshold','Порог клиентов из «ву»'],['balance_threshold','Порог остатков на р/с'],['requests_top','Сколько заявок брать'],['client_groups','Группы р/счетов юр. лиц (через запятую)'],['ip_group','Группа счетов ИП («ИП» к ФИО)'],['branch_id','Код филиала в АБС'],['office_id','Код отделения в АБС'],['currency_id','Код валюты (сом)'],['head_office','Головной офис в журнале «Клиринг/гросс»'],['statuses','Статусы переводов (через запятую)'],['exclude_balance_names','Не брать счета, в названии которых (через запятую)'],['branch_order','Порядок филиалов в остатках (по строке)']];
+const PASSIVE_RULES=[['vu_threshold','Порог клиентов из «ву»'],['balance_threshold','Порог остатков на р/с'],['requests_top','Сколько заявок брать'],['client_groups','Группы р/счетов юр. лиц (через запятую)'],['ip_group','Группа счетов ИП («ИП» к ФИО)'],['branch_id','Код филиала в АБС'],['office_id','Код отделения в АБС'],['currency_id','Код валюты (сом)'],['head_office','Головной офис в журнале «Клиринг/гросс»'],['statuses','Статусы переводов (через запятую)'],['exclude_balance_names','Не брать счета, в названии которых (через запятую)'],['branch_order','Порядок филиалов в остатках (по строке)'],['open_after','Открывать книгу после формирования (да/нет)']];
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
 async function pickPath(k,kind){let el=document.getElementById('pp_'+k);try{let x=await api('/api/pick-path',{kind,initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
 async function loadPassiveSettings(){try{let x=await api('/api/passive-settings');passiveCfg=x.settings;let h='';for(const [k,l,kind] of PASSIVE_PATHS)h+='<label>'+l+'<span class="row" style="flex-wrap:nowrap"><input id="pp_'+k+'" value="'+esc(passiveCfg.paths[k])+'" placeholder="'+esc(x.resolved_paths[k])+'" style="flex:1">'+(kind?'<button type="button" title="Выбрать" onclick="pickPath(\''+k+'\',\''+kind+'\')">…</button>':'')+'</span></label>';document.getElementById('passive_paths').innerHTML=h;let r='';for(const [k,l] of PASSIVE_RULES){let v=passiveCfg.rules[k];r+='<label>'+l+(k==='branch_order'?'<textarea id="pr_'+k+'" spellcheck="false" style="height:70px">'+esc((v||[]).join('\n'))+'</textarea>':'<input id="pr_'+k+'" spellcheck="false" value="'+esc(Array.isArray(v)?v.join(', '):v)+'">')+'</label>'}document.getElementById('passive_rules').innerHTML=r;passiveSel={rko:{},oka:{}};for(const kind of ['rko','oka'])for(const p of passiveCfg[kind]){passiveSel[kind][p.name]=p.label}passiveUsers=[...passiveCfg.rko,...passiveCfg.oka].map(p=>({user_id:p.user_id||p.name,name:p.name}));renderPassiveUsers()}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
@@ -609,7 +610,7 @@ function passiveLabel(name){let w=name.split(/\s+/);return w[0]+(w.length>1?' '+
 function renderPassiveUsers(){let q=document.getElementById('passive_filter').value.toLowerCase();for(const kind of ['rko','oka']){let box=document.getElementById('passive_'+kind);box.innerHTML='';const seen=new Set();[...passiveUsers].sort((a,b)=>(passiveSel[kind][b.name]?1:0)-(passiveSel[kind][a.name]?1:0)||a.name.localeCompare(b.name)).forEach(u=>{if(seen.has(u.name))return;seen.add(u.name);if(q&&!u.name.toLowerCase().includes(q)&&!passiveSel[kind][u.name])return;let l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=!!passiveSel[kind][u.name];c.onchange=()=>{if(c.checked){let old=(passiveCfg[kind].find(p=>p.name===u.name)||{}).label;passiveSel[kind][u.name]=old||passiveLabel(u.name)}else delete passiveSel[kind][u.name]};l.append(c,' '+u.name);box.append(l)})}}
 async function loadPassiveUsers(){try{let x=await api('/api/passive-users');passiveUsers=[...passiveUsers,...x.users.map(u=>({user_id:u.user_id,name:u.name}))];renderPassiveUsers();document.getElementById('passive_cfg_result').textContent='Сотрудники загружены'}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
 async function savePassiveSettings(){let r=document.getElementById('passive_cfg_result');try{let paths={};for(const [k] of PASSIVE_PATHS)paths[k]=document.getElementById('pp_'+k).value.trim();let rules={};for(const [k] of PASSIVE_RULES){let v=document.getElementById('pr_'+k).value;rules[k]=k==='branch_order'?v.split('\n').map(s=>s.trim()).filter(Boolean):v.trim()}let people=kind=>Object.entries(passiveSel[kind]).map(([name,label])=>({name,label}));let x=await api('/api/passive-settings-save',{settings:{paths,rules,rko:people('rko'),oka:people('oka')}});passiveCfg=x.settings;r.className='ok';r.textContent='Настройки сохранены'}catch(e){r.className='error';r.textContent=e.message}}
-async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date')});r.className='ok';const N={block1:'клиенты «ву»',balances:'остатки',incoming:'поступления корсчёт',outgoing:'проплаты корсчёт',unclear:'невыясненные',requests:'заявки',cash_in:'приход кассы',cash_out:'расход кассы'};r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).filter(e=>N[e[0]]).map(e=>N[e[0]]+' — '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
+async function runPassive(overwrite=false){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date'),overwrite});if(x.confirm){if(confirm(x.confirm))return runPassive(true);r.textContent='Отменено, книга не изменена';return}r.className='ok';const N={block1:'клиенты «ву»',balances:'остатки',incoming:'поступления корсчёт',outgoing:'проплаты корсчёт',unclear:'невыясненные',requests:'заявки',cash_in:'приход кассы',cash_out:'расход кассы'};r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).filter(e=>N[e[0]]).map(e=>N[e[0]]+' — '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
 </script></body></html>"""
@@ -695,7 +696,9 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/passive-users":
                     payload = {"users": service.passive_users()}
                 elif path == "/api/passive-run":
-                    payload = service.run_passive_report(str(data.get("date", "")), bool(data.get("no_vu", False)))
+                    payload = service.run_passive_report(
+                        str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
+                    )
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
@@ -717,11 +720,22 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    url = f"http://127.0.0.1:{args.port}/"
+    if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
+        log = open(APP_DIR / "app.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115 — открыт на всё время работы
+        sys.stdout = sys.stderr = log
+        print(f"--- запуск {datetime.now():%d.%m.%Y %H:%M:%S}")
+    try:
+        ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
+    except OSError:  # приложение уже работает — просто открыть его страницу
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
     load_env(APP_DIR / ".env")
     service = ReportService(insecure=args.insecure)
     service.auto_connect()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(service))
-    url = f"http://127.0.0.1:{args.port}/"
+    server.RequestHandlerClass = make_handler(service)
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
     if not args.no_browser:
         webbrowser.open(url)

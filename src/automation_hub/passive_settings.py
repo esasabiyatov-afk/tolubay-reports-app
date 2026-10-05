@@ -33,6 +33,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "statuses": ["Выплачен", "Отправлен"],  # какие переводы берём из «Клиринг/гросс»
         "exclude_balance_names": ["евостребован"],  # такие счета в остатки не берём (по части названия)
         "requests_top": 2,  # заявки: столько самых больших поступлений через корсчёт
+        "open_after": True,  # открыть книгу в Excel после формирования
     },
     # исполнители: name — как в АБС (полностью), label — подпись в колонке M листа
     "rko": [
@@ -87,6 +88,7 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         rules[key] = [str(part).strip() for part in value if str(part).strip()]
     if not rules["client_groups"]:
         raise ValueError("Укажите хотя бы одну балансовую группу р/счетов")
+    rules["open_after"] = str(rules.get("open_after", True)).strip().casefold() not in ("false", "0", "нет", "no", "")
     for key in ("ip_group", "branch_id", "office_id", "currency_id", "head_office"):
         rules[key] = str(rules[key]).strip()
     for kind in ("rko", "oka"):

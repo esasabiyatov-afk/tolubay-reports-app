@@ -42,6 +42,7 @@ def process_memorial_order_xls(path: str | Path, *, print_after_processing: bool
         encoding="utf-8",
         errors="replace",
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # без мелькающего окна консоли
     )
     if completed.returncode:
         detail = completed.stderr.strip() or completed.stdout.strip() or "неизвестная ошибка Excel"
