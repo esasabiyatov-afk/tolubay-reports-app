@@ -11,14 +11,14 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 # Диапазоны ввода шаблона дня (подтверждены по листу 02102026): (колонка имени, колонка суммы, первая, последняя строка)
 BLOCKS = {
-    "requests": ("H", "I", 4, 29),  # заявки на следующий день (вручную)
+    "requests": ("H", "I", 4, 29),  # заявки на следующий день (самые крупные поступления через корсчёт)
     "cash_out": ("H", "I", 33, 92),  # снятие с р/счетов через кассу
     "balances": ("J", "K", 4, 80),  # остатки на р/счетах >= 100 000
     "unclear": ("J", "K", 84, 89),  # невыясненные суммы (21199)
     "incoming": ("B", "C", 33, 86),  # поступления через корсчет
     "outgoing": ("E", "F", 33, 86),  # проплаты через кор.счёт
     "cash_in": ("B", "C", 91, 110),  # поступления через кассу на р/счета
-    "internal": ("E", "F", 91, 110),  # внутренние проплаты (вручную)
+    "internal": ("E", "F", 91, 110),  # внутренние проплаты (заказчик вписывает в готовый лист; здесь очищаются)
 }
 BLOCK1_FIRST, BLOCK1_LAST = 4, 29  # клиенты из файла «ву»: B — название, C..F — суммы
 RATES_CELLS = ("D1", "E1", "F1")  # курсы USD, EUR, RUB
@@ -91,22 +91,46 @@ def _put_block1(ws: Worksheet, rows: list[dict[str, Any]]) -> None:
             ws[f"{col}{row}"].value = item[key]
 
 
-def _put_counts(ws: Worksheet, counts: dict[str, int]) -> list[str]:
-    """counts: подпись сотрудника в колонке M (как в шаблоне) → число."""
-    def key(text: str) -> str:  # фамилия: подписи в листах разных месяцев пишутся по-разному («Жанырбек у Э.», «Жанырбек у.Э.»)
-        words = str(text or "").replace(".", " ").split()
-        return words[0].casefold() if words else ""
+# строки колонок M/N для сотрудников: (первая, последняя, с какой строки искать свободное место)
+EMPLOYEE_ROWS = {"rko": (4, 10, 5), "oka": (15, 18, 15)}
 
-    labels = {key(ws[f"{COUNT_LABEL_COLUMN}{r}"].value): r for r in range(4, 20)}
-    missing = []
-    for label, value in counts.items():
-        row = labels.get(key(label))
-        if row is None:
-            missing.append(label)  # в этом листе такого сотрудника нет (например, Дуйшенбекова не всегда в списке)
-        else:
-            ws[f"{COUNT_VALUE_COLUMN}{row}"].value = value
-    return missing
 
+def _label_key(text: Any) -> str:
+    """Фамилия: подписи в разных листах пишутся по-разному («Жанырбек у Э.», «Жанырбек у.Э.»)."""
+    words = str(text or "").replace(".", " ").split()
+    return words[0].casefold() if words else ""
+
+
+def _put_employees(ws: Worksheet, employees: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Сотрудники из настроек: уже стоящие в листе получают число, новые добавляются в свободную строку,
+    ушедшие (нет в настройках) убираются. Возвращает замечания (например, «нет места»)."""
+    notes: list[str] = []
+    for kind, (first, last, search_from) in EMPLOYEE_ROWS.items():
+        wanted = employees.get(kind, [])
+        keys = {_label_key(item["label"]): item for item in wanted}
+        rows = list(range(first, last + 1))
+        taken: dict[str, int] = {}
+        for row in rows:
+            label = ws[f"{COUNT_LABEL_COLUMN}{row}"].value
+            key = _label_key(label)
+            if not key:
+                continue
+            if key in keys and key not in taken:
+                taken[key] = row
+            else:  # сотрудника больше нет в настройках
+                ws[f"{COUNT_LABEL_COLUMN}{row}"].value = None
+                ws[f"{COUNT_VALUE_COLUMN}{row}"].value = None
+        order = [r for r in rows if r >= search_from] + [r for r in rows if r < search_from]
+        for key, item in keys.items():
+            row = taken.get(key)
+            if row is None:
+                row = next((r for r in order if not _label_key(ws[f"{COUNT_LABEL_COLUMN}{r}"].value)), None)
+                if row is None:
+                    notes.append(f"Нет места для «{item['label']}» в колонке M (строки {first}–{last}); освободите строку в шаблоне")
+                    continue
+                ws[f"{COUNT_LABEL_COLUMN}{row}"].value = item["label"]
+            ws[f"{COUNT_VALUE_COLUMN}{row}"].value = item["count"]
+    return notes
 
 def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> tuple[str, list[str]]:
     """Создаёт (или пересоздаёт) лист за день по образцу последнего листа и сохраняет книгу."""
@@ -126,12 +150,13 @@ def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> tuple[
         if key in data:
             _put_rows(ws, key, data[key])
     missing: list[str] = []
-    if "counts" in data:
-        missing = _put_counts(ws, data["counts"])
+    if "employees" in data:
+        missing = _put_employees(ws, data["employees"])
     for cell, value in (data.get("cells") or {}).items():  # одиночные ячейки: курсы, доходы за обналичивание и т.п.
         ws[cell].value = value
     wb.save(path)
     return name, missing
+
 
 
 

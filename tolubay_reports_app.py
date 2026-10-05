@@ -20,7 +20,8 @@ if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
-from automation_hub.passive_run import parse_manual, run_passive  # noqa: E402
+from automation_hub.passive_run import run_passive  # noqa: E402
+from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     MemorialOrderUser,
@@ -32,6 +33,7 @@ from automation_hub.tolubay import (  # noqa: E402
 MEMORIAL_ORDER_REPORT = "Сводный мемориальный ордер"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 TEMPLATES_FILE = APP_DIR / "templates.json"
+PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
 
 
 def load_env(path: Path) -> None:
@@ -193,25 +195,36 @@ class ReportService:
         except Exception as error:  # без значений логина/пароля в тексте
             print(f"Автовход не удался ({type(error).__name__}). Если АБС просит СМС, токен или капчу, войдите вручную на странице.")
 
-    def run_passive_report(self, day_text: str, requests_text: str, internal_text: str, skip_vu: bool = False) -> dict[str, Any]:
-        """Лист «Пассив» за день: целевая папка по умолчанию — passive-test рядом с приложением (PASSIVE_TARGET_DIR)."""
+    def passive_settings(self) -> dict[str, Any]:
+        settings = load_settings(PASSIVE_SETTINGS_FILE)
+        resolved = {key: str(value) for key, value in resolve_paths(settings, APP_DIR).items()}
+        return {"settings": settings, "resolved_paths": resolved}
+
+    def save_passive_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        save_settings(PASSIVE_SETTINGS_FILE, settings)
+        return self.passive_settings()
+
+    def passive_users(self) -> list[dict[str, str]]:
+        branch_id = str(load_settings(PASSIVE_SETTINGS_FILE)["rules"]["branch_id"])
+        return self.load_memorial_users(branch_id)
+
+    def run_passive_report(self, day_text: str, skip_vu: bool = False) -> dict[str, Any]:
+        """Лист «Пассив» за день по сохранённым настройкам (по умолчанию пишет в тестовую папку passive-test)."""
         report = self.forms[MEMORIAL_ORDER_REPORT]
-        test_dir = APP_DIR / "passive-test"
+        settings = load_settings(PASSIVE_SETTINGS_FILE)
+        rules = settings["rules"]
         return run_passive(
             client=self.require_client(),
             day_text=day_text.strip(),
             memorial_fields=lambda user_id, day: memorial_order_fields(
-                report, branch_id="5", office_id="19", user_id=user_id, report_date=day
+                report, branch_id=rules["branch_id"], office_id=rules["office_id"], user_id=user_id, report_date=day
             ),
             memorial_action=report["forms"][0]["action"],
-            work_dir=APP_DIR / "passive-work",
-            vu_dir=Path(os.environ.get("PASSIVE_VU_DIR", r"R:\ALL")),
-            target_dir=Path(os.environ.get("PASSIVE_TARGET_DIR", str(test_dir))),
-            backup_dir=test_dir / "backup",
-            rates_template=APP_DIR / "passive-templates" / "вал.xlsx",
+            settings=settings,
+            app_dir=APP_DIR,
             skip_vu=skip_vu,
-            manual={"requests": parse_manual(requests_text), "internal": parse_manual(internal_text)},
         )
+
     def require_client(self) -> TolubayClient:
         with self.lock:
             if self.client is None:
@@ -483,8 +496,14 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button></div>
 <div id="tab_passive" class="hidden"><section><h2>Пассив</h2><div class="row"><label>Дата<input id="passive_date"></label><button onclick="runPassive()"><b>Сформировать Пассив</b></button><span id="passive_result" class="note"></span></div>
-<div class="two"><label>Заявки на следующий день (строка: Название; сумма)<textarea id="passive_requests"></textarea></label><label>Внутренние проплаты (строка: Название; сумма)<textarea id="passive_internal"></textarea></label></div>
-<p class="note">Остальное берётся из АБС и файла «ву» само. Лист за день появляется в книге «пассив &lt;месяц&gt;.xlsx» (сейчас — в папке passive-test рядом с приложением).</p></section></div><div id="tab_memorial">
+<p class="note">Всё берётся из АБС и файла «ву» само. Заявки: два самых крупных поступления через корсчёт. Внутренние проплаты и «неработающие системы» впишите в готовый лист.</p></section>
+<section><details id="passive_cfg" ontoggle="if(this.open)loadPassiveSettings()"><summary>Настройки Пассива (пути, сотрудники, правила)</summary>
+<div id="passive_paths" class="grid"></div>
+<div class="two"><div><h2>Исполнители РКО (юр. лица)</h2><div id="passive_rko" class="users"></div></div><div><h2>Исполнители ОКА (физлица)</h2><div id="passive_oka" class="users"></div></div></div>
+<div class="row"><button onclick="loadPassiveUsers()">Загрузить сотрудников из АБС</button><input id="passive_filter" placeholder="Поиск сотрудника" oninput="renderPassiveUsers()" style="width:220px"></div>
+<label>Правила (JSON): пороги, группы счетов, филиал/отделение, порядок филиалов, статусы, число заявок<textarea id="passive_rules" style="height:200px"></textarea></label>
+<div class="row"><button onclick="savePassiveSettings()"><b>Сохранить настройки</b></button><span id="passive_cfg_result" class="note"></span></div></details></section></div>
+<div id="tab_memorial">
 <section class="hidden" aria-hidden="true"><h2>Выписка по счёту</h2><div class="grid">
 <label>ID клиента<input id="customer_id"></label><label>Номер счёта<input id="account_no"></label>
 <label>Код валюты<input id="currency_id" value="417"></label><label>Валюта<input id="currency_name" value="KGS"></label>
@@ -537,7 +556,14 @@ async function runTemplate(){let r=document.getElementById('tpl_result');r.class
 function addTemplate(){add('template',{path:v('template_path'),date:v('template_date'),cache:document.getElementById('template_cache').checked,formula:document.getElementById('template_formula').checked})}
 async function loadAdditional(){try{let x=await api('/api/additional');additional=x.items;let s=document.getElementById('additional');s.innerHTML='';additional.forEach((a,i)=>s.add(new Option((a.group? a.group+': ':'')+a.name,i)));msg('Каталог загружен')}catch(e){msg(e.message,'error')}}
 function addAdditional(){let a=additional[+v('additional')];if(!a){msg('Сначала загрузите каталог','error');return}add('additional',{name:a.name,type:a.type,start:v('additional_start'),end:v('additional_end')})}
-async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date'),requests:document.getElementById('passive_requests').value,internal:document.getElementById('passive_internal').value});r.className=x.warning?'error':'ok';r.textContent=(x.warning?x.warning+' ':'')+'Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')}catch(e){r.className='error';r.textContent=e.message}}
+let passiveCfg=null,passiveUsers=[],passiveSel={rko:{},oka:{}};
+const PASSIVE_PATHS=[['vu_dir','Папка файла «ву»'],['vu_file','Имя файла «ву» ({date} = ДД.ММ.ГГГГ)'],['books_dir','Папка книг «пассив …»'],['book_file','Имя книги ({month} = месяц)'],['rates_template','Шаблон курсов и доходов (вал.xlsx)'],['backup_dir','Папка резервных копий'],['work_dir','Папка временных отчётов']];
+async function loadPassiveSettings(){try{let x=await api('/api/passive-settings');passiveCfg=x.settings;let h='';for(const [k,l] of PASSIVE_PATHS)h+='<label>'+l+'<input id="pp_'+k+'" value="'+(passiveCfg.paths[k]||'').replace(/"/g,'&quot;')+'" placeholder="'+(x.resolved_paths[k]||'').replace(/"/g,'&quot;')+'"></label>';document.getElementById('passive_paths').innerHTML=h;document.getElementById('passive_rules').value=JSON.stringify(passiveCfg.rules,null,2);passiveSel={rko:{},oka:{}};for(const kind of ['rko','oka'])for(const p of passiveCfg[kind]){passiveSel[kind][p.name]=p.label}passiveUsers=[...passiveCfg.rko,...passiveCfg.oka].map(p=>({user_id:p.user_id||p.name,name:p.name}));renderPassiveUsers()}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
+function passiveLabel(name){let w=name.split(/\s+/);return w[0]+(w.length>1?' '+w.slice(1).map(x=>x[0].toUpperCase()+'.').join(''):'')}
+function renderPassiveUsers(){let q=document.getElementById('passive_filter').value.toLowerCase();for(const kind of ['rko','oka']){let box=document.getElementById('passive_'+kind);box.innerHTML='';const seen=new Set();[...passiveUsers].sort((a,b)=>(passiveSel[kind][b.name]?1:0)-(passiveSel[kind][a.name]?1:0)||a.name.localeCompare(b.name)).forEach(u=>{if(seen.has(u.name))return;seen.add(u.name);if(q&&!u.name.toLowerCase().includes(q)&&!passiveSel[kind][u.name])return;let l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=!!passiveSel[kind][u.name];c.onchange=()=>{if(c.checked){let old=(passiveCfg[kind].find(p=>p.name===u.name)||{}).label;passiveSel[kind][u.name]=old||passiveLabel(u.name)}else delete passiveSel[kind][u.name]};l.append(c,' '+u.name);box.append(l)})}}
+async function loadPassiveUsers(){try{let x=await api('/api/passive-users');passiveUsers=[...passiveUsers,...x.users.map(u=>({user_id:u.user_id,name:u.name}))];renderPassiveUsers();document.getElementById('passive_cfg_result').textContent='Сотрудники загружены'}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
+async function savePassiveSettings(){let r=document.getElementById('passive_cfg_result');try{let paths={};for(const [k] of PASSIVE_PATHS)paths[k]=document.getElementById('pp_'+k).value.trim();let rules=JSON.parse(document.getElementById('passive_rules').value);let people=kind=>Object.entries(passiveSel[kind]).map(([name,label])=>({name,label}));let x=await api('/api/passive-settings-save',{settings:{paths,rules,rko:people('rko'),oka:people('oka')}});passiveCfg=x.settings;r.className='ok';r.textContent='Настройки сохранены'}catch(e){r.className='error';r.textContent=e.message}}
+async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date')});r.className='ok';r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
 </script></body></html>"""
@@ -614,10 +640,14 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                     payload = {"ok": True}
                 elif path == "/api/template-run":
                     payload = service.run_template(str(data.get("name", "")))
+                elif path == "/api/passive-settings":
+                    payload = service.passive_settings()
+                elif path == "/api/passive-settings-save":
+                    payload = service.save_passive_settings(data.get("settings", {}))
+                elif path == "/api/passive-users":
+                    payload = {"users": service.passive_users()}
                 elif path == "/api/passive-run":
-                    payload = service.run_passive_report(
-                        str(data.get("date", "")), str(data.get("requests", "")), str(data.get("internal", "")), bool(data.get("no_vu", False))
-                    )
+                    payload = service.run_passive_report(str(data.get("date", "")), bool(data.get("no_vu", False)))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
