@@ -143,13 +143,25 @@ def run_passive(
     warning = ""
     if current_day <= day:
         warning = f"Банковский день в АБС ещё {current_day:%d.%m.%Y}: день не закрыт, курсы и доходы (шаблон вал.xlsx) будут за прошлый период."
-    template_report = client.generate_template_report(rates_template, current_day.strftime("%d.%m.%Y"), work_dir)
-    sheet1 = openpyxl.load_workbook(template_report.path, data_only=True).worksheets[0]
-    cells: dict[str, float] = {}
-    for source, target in (("B2", "D1"), ("C2", "E1"), ("D2", "F1"), ("B3", "I95"), ("B5", "I97"),
-                           ("B7", "I99"), ("B9", "I101"), ("B11", "I103"), ("B13", "I105")):
-        value = sheet1[source].value
-        cells[target] = float(value) if isinstance(value, (int, float, str)) and str(value).replace(".", "", 1).isdigit() else 0.0
+    rates_sheet = openpyxl.load_workbook(
+        client.generate_template_report(rates_template, day_text, work_dir).path, data_only=True
+    ).worksheets[0]  # курсы НБКР — на дату самого листа
+    income_sheet = openpyxl.load_workbook(
+        client.generate_template_report(rates_template, current_day.strftime("%d.%m.%Y"), work_dir).path, data_only=True
+    ).worksheets[0]  # доходы «до предыдущего дня» — отчёт на банковский день после закрытия
+
+    def number(sheet: Any, cell: str) -> float:
+        value = sheet[cell].value
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    cells: dict[str, float] = {
+        "D1": number(rates_sheet, "B2"), "E1": number(rates_sheet, "C2"), "F1": number(rates_sheet, "D2"),
+        "I95": number(income_sheet, "B3"), "I97": number(income_sheet, "B5"), "I99": number(income_sheet, "B7"),
+        "I101": number(income_sheet, "B9"), "I103": number(income_sheet, "B11"), "I105": number(income_sheet, "B13"),
+    }
     data["cells"] = cells
     data["requests"] = manual.get("requests", [])
     data["internal"] = manual.get("internal", [])
@@ -166,5 +178,7 @@ def run_passive(
         "warning": warning,
         "template_date": current_day.strftime("%d.%m.%Y"),
     }
+
+
 
 
