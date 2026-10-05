@@ -176,6 +176,10 @@ def _client_name(comment: str) -> str:
             text = text[len(prefix):].strip()
     if "(" in text and text.endswith(")") and "чек" in text[text.rfind("("):].casefold():  # «(чек Т1 047104)»
         text = text[: text.rfind("(")].strip()
+    for marker in (" согласно ", " по доверенности"):  # «… согласно доверенности № 3 от …» — не часть названия
+        position = text.casefold().find(marker)
+        if position > 0:
+            text = text[:position].strip()
     return text
 
 
