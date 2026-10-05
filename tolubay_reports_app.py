@@ -536,7 +536,7 @@ async function runTemplate(){let r=document.getElementById('tpl_result');r.class
 function addTemplate(){add('template',{path:v('template_path'),date:v('template_date'),cache:document.getElementById('template_cache').checked,formula:document.getElementById('template_formula').checked})}
 async function loadAdditional(){try{let x=await api('/api/additional');additional=x.items;let s=document.getElementById('additional');s.innerHTML='';additional.forEach((a,i)=>s.add(new Option((a.group? a.group+': ':'')+a.name,i)));msg('Каталог загружен')}catch(e){msg(e.message,'error')}}
 function addAdditional(){let a=additional[+v('additional')];if(!a){msg('Сначала загрузите каталог','error');return}add('additional',{name:a.name,type:a.type,start:v('additional_start'),end:v('additional_end')})}
-async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date'),requests:document.getElementById('passive_requests').value,internal:document.getElementById('passive_internal').value});r.className='ok';r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')}catch(e){r.className='error';r.textContent=e.message}}
+async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date'),requests:document.getElementById('passive_requests').value,internal:document.getElementById('passive_internal').value});r.className=x.warning?'error':'ok';r.textContent=(x.warning?x.warning+' ':'')+'Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
 </script></body></html>"""
@@ -656,6 +656,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 

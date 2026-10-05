@@ -1,6 +1,7 @@
 ﻿"""Сборка отчёта «Пассив» за день: данные из АБС и файла «ву» → лист за день в книге месяца."""
 from __future__ import annotations
 
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +56,16 @@ def parse_manual(text: str) -> list[dict[str, Any]]:
         rows.append({"name": name.strip(), "amount": value})
     return rows
 
+
+def bank_day(client: Any) -> datetime:
+    """Текущий банковский день АБС (из шапки страницы): после закрытия дня это уже следующий рабочий день."""
+    from .tolubay import CLEARING_GROSS_JOURNAL
+
+    page = re.sub(r"<[^>]+>", " ", client._get_text(CLEARING_GROSS_JOURNAL))
+    match = re.search(r"анковск\w+\s+день[^0-9]{0,80}(\d{2}\.\d{2}\.\d{4})", page)
+    if not match:
+        raise ValueError("Не удалось прочитать банковский день из шапки АБС")
+    return datetime.strptime(match.group(1), "%d.%m.%Y")
 
 def run_passive(
     *,
@@ -128,7 +139,11 @@ def run_passive(
         raise ValueError(f"Нет шаблона {rates_template}")
     import openpyxl
 
-    template_report = client.generate_template_report(rates_template, datetime.now().strftime("%d.%m.%Y"), work_dir)
+    current_day = bank_day(client)  # лист делают вечером после закрытия дня: в АБС уже следующий рабочий день
+    warning = ""
+    if current_day <= day:
+        warning = f"Банковский день в АБС ещё {current_day:%d.%m.%Y}: день не закрыт, курсы и доходы (шаблон вал.xlsx) будут за прошлый период."
+    template_report = client.generate_template_report(rates_template, current_day.strftime("%d.%m.%Y"), work_dir)
     sheet1 = openpyxl.load_workbook(template_report.path, data_only=True).worksheets[0]
     cells: dict[str, float] = {}
     for source, target in (("B2", "D1"), ("C2", "E1"), ("D2", "F1"), ("B3", "I95"), ("B5", "I97"),
@@ -148,5 +163,8 @@ def run_passive(
         "rows": {key: len(value) for key, value in data.items() if isinstance(value, list)},
         "counts": counts_by_label,
         "rko_employees": list(RKO_EMPLOYEES),
+        "warning": warning,
+        "template_date": current_day.strftime("%d.%m.%Y"),
     }
+
 
