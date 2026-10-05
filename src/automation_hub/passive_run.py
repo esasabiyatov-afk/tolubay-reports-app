@@ -1,9 +1,8 @@
 ﻿"""Сборка отчёта «Пассив» за день: данные из АБС и файла «ву» → лист за день в книге месяца."""
 from __future__ import annotations
 
-import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -57,15 +56,37 @@ def parse_manual(text: str) -> list[dict[str, Any]]:
     return rows
 
 
-def bank_day(client: Any) -> datetime:
-    """Текущий банковский день АБС (из шапки страницы): после закрытия дня это уже следующий рабочий день."""
-    from .tolubay import CLEARING_GROSS_JOURNAL
+def income_cells(client: Any, template: Path, day: datetime, work_dir: Path) -> dict[str, float]:
+    """Значения ячеек D1:F1 (курсы) и I95..I105 (доходы за обнал./п\\п/сейфы) на дату листа.
 
-    page = re.sub(r"<[^>]+>", " ", client._get_text(CLEARING_GROSS_JOURNAL))
-    match = re.search(r"анковск\w+\s+день[^0-9]{0,80}(\d{2}\.\d{2}\.\d{4})", page)
-    if not match:
-        raise ValueError("Не удалось прочитать банковский день из шапки АБС")
-    return datetime.strptime(match.group(1), "%d.%m.%Y")
+    Курсы и «с 01.01» — отчёт по шаблону вал.xlsx на дату листа; «с начала месяца» — разница
+    «с 01.01» на дату листа и на последний день прошлого месяца (не зависит от банковского дня АБС).
+    """
+    import openpyxl
+
+    if not template.is_file():
+        raise ValueError(f"Нет шаблона {template}")
+
+    def report(on: datetime) -> Any:
+        path = client.generate_template_report(template, on.strftime("%d.%m.%Y"), work_dir).path
+        return openpyxl.load_workbook(path, data_only=True).worksheets[0]
+
+    def number(sheet: Any, cell: str) -> float:
+        try:
+            return float(sheet[cell].value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    today = report(day)
+    month_start_minus_one = report(day.replace(day=1) - timedelta(days=1))
+    cells = {"D1": number(today, "B2"), "E1": number(today, "C2"), "F1": number(today, "D2")}
+    # (строка «с начала года» шаблона, ячейка листа «с начала месяца», ячейка листа «с 01.01»)
+    for source, month_target, year_target in (("B5", "I95", "I97"), ("B9", "I99", "I101"), ("B13", "I103", "I105")):
+        year_now = number(today, source)
+        cells[year_target] = year_now
+        cells[month_target] = round(year_now - number(month_start_minus_one, source), 2)
+    return cells
+
 
 def run_passive(
     *,
@@ -134,35 +155,9 @@ def run_passive(
     data["counts"] = counts_by_label
 
 
-    # курсы НБКР и доходы за обналичивание/п\п/сейфы: отчёт по шаблону вал.xlsx с сегодняшней датой (после перехода дня)
-    if not rates_template.is_file():
-        raise ValueError(f"Нет шаблона {rates_template}")
-    import openpyxl
-
-    current_day = bank_day(client)  # лист делают вечером после закрытия дня: в АБС уже следующий рабочий день
-    warning = ""
-    if current_day <= day:
-        warning = f"Банковский день в АБС ещё {current_day:%d.%m.%Y}: день не закрыт, курсы и доходы (шаблон вал.xlsx) будут за прошлый период."
-    rates_sheet = openpyxl.load_workbook(
-        client.generate_template_report(rates_template, day_text, work_dir).path, data_only=True
-    ).worksheets[0]  # курсы НБКР — на дату самого листа
-    income_sheet = openpyxl.load_workbook(
-        client.generate_template_report(rates_template, current_day.strftime("%d.%m.%Y"), work_dir).path, data_only=True
-    ).worksheets[0]  # доходы «до предыдущего дня» — отчёт на банковский день после закрытия
-
-    def number(sheet: Any, cell: str) -> float:
-        value = sheet[cell].value
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return 0.0
-
-    cells: dict[str, float] = {
-        "D1": number(rates_sheet, "B2"), "E1": number(rates_sheet, "C2"), "F1": number(rates_sheet, "D2"),
-        "I95": number(income_sheet, "B3"), "I97": number(income_sheet, "B5"), "I99": number(income_sheet, "B7"),
-        "I101": number(income_sheet, "B9"), "I103": number(income_sheet, "B11"), "I105": number(income_sheet, "B13"),
-    }
-    data["cells"] = cells
+    # курсы и доходы: отчёт по шаблону вал.xlsx. Курсы и «с 01.01» — на дату листа; «с начала месяца» — разница
+    # «с 01.01» на дату листа и на последний день прошлого месяца (не зависит от банковского дня АБС и перехода дня)
+    data["cells"] = income_cells(client, rates_template, day, work_dir)
     data["requests"] = manual.get("requests", [])
     data["internal"] = manual.get("internal", [])
 
@@ -175,9 +170,9 @@ def run_passive(
         "rows": {key: len(value) for key, value in data.items() if isinstance(value, list)},
         "counts": counts_by_label,
         "rko_employees": list(RKO_EMPLOYEES),
-        "warning": warning,
-        "template_date": current_day.strftime("%d.%m.%Y"),
     }
+
+
 
 
 
