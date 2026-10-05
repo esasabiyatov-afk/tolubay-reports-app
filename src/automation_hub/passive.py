@@ -92,3 +92,22 @@ def rko_counts(clearing_items: Iterable[dict[str, Any]], cash_ops: Iterable[dict
                     counts[name] += 1
     return counts
 
+
+
+OKA_EMPLOYEES = ("Карабаева Жыпаргуль", "Жолдошбекова Гумушкан", "Бекбаева Залина")  # исполнители ОКА (физлица)
+
+
+def memorial_order_count(path: str) -> int:
+    """Число проводок «Сводного мемориального ордера» без типа «Внутренние проводки»."""
+    import xlrd
+
+    sheet = xlrd.open_workbook(path).sheet_by_index(0)
+    kind = ""
+    count = 0
+    for index in range(sheet.nrows):
+        row = [cell.value for cell in sheet.row(index)]
+        if str(row[0]).startswith("Тип операции"):
+            kind = str(row[2]).strip()
+        elif kind and "нутренн" not in kind and str(row[0]).replace(".0", "").strip().isdigit() and str(row[3]).strip():
+            count += 1
+    return count
