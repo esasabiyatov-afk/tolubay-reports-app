@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import json
@@ -20,6 +20,7 @@ if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
+from automation_hub.passive_run import parse_manual, run_passive  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     MemorialOrderUser,
@@ -192,6 +193,23 @@ class ReportService:
         except Exception as error:  # без значений логина/пароля в тексте
             print(f"Автовход не удался ({type(error).__name__}). Если АБС просит СМС, токен или капчу, войдите вручную на странице.")
 
+    def run_passive_report(self, day_text: str, requests_text: str, internal_text: str) -> dict[str, Any]:
+        """Лист «Пассив» за день: целевая папка по умолчанию — passive-test рядом с приложением (PASSIVE_TARGET_DIR)."""
+        report = self.forms[MEMORIAL_ORDER_REPORT]
+        test_dir = APP_DIR / "passive-test"
+        return run_passive(
+            client=self.require_client(),
+            day_text=day_text.strip(),
+            memorial_fields=lambda user_id, day: memorial_order_fields(
+                report, branch_id="5", office_id="19", user_id=user_id, report_date=day
+            ),
+            memorial_action=report["forms"][0]["action"],
+            work_dir=APP_DIR / "passive-work",
+            vu_dir=Path(os.environ.get("PASSIVE_VU_DIR", r"R:\ALL")),
+            target_dir=Path(os.environ.get("PASSIVE_TARGET_DIR", str(test_dir))),
+            backup_dir=test_dir / "backup",
+            manual={"requests": parse_manual(requests_text), "internal": parse_manual(internal_text)},
+        )
     def require_client(self) -> TolubayClient:
         with self.lock:
             if self.client is None:
@@ -462,8 +480,9 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button></div>
-<div id="tab_passive" class="hidden"><section><h2>Пассив</h2><p class="note">Отчёт РКО юр. лиц (ежедневный). Скоро здесь появятся настройки.</p></section></div>
-<div id="tab_memorial">
+<div id="tab_passive" class="hidden"><section><h2>Пассив</h2><div class="row"><label>Дата<input id="passive_date"></label><button onclick="runPassive()"><b>Сформировать Пассив</b></button><span id="passive_result" class="note"></span></div>
+<div class="two"><label>Заявки на следующий день (строка: Название; сумма)<textarea id="passive_requests"></textarea></label><label>Внутренние проплаты (строка: Название; сумма)<textarea id="passive_internal"></textarea></label></div>
+<p class="note">Остальное берётся из АБС и файла «ву» само. Лист за день появляется в книге «пассив &lt;месяц&gt;.xlsx» (сейчас — в папке passive-test рядом с приложением).</p></section></div><div id="tab_memorial">
 <section class="hidden" aria-hidden="true"><h2>Выписка по счёту</h2><div class="grid">
 <label>ID клиента<input id="customer_id"></label><label>Номер счёта<input id="account_no"></label>
 <label>Код валюты<input id="currency_id" value="417"></label><label>Валюта<input id="currency_name" value="KGS"></label>
@@ -491,7 +510,7 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 <script>
 let forms={}, additional=[], memorialUsers=[];
 const today=()=>new Date().toLocaleDateString('ru-RU');
-for(const id of ['statement_start','statement_end','template_date','additional_start','additional_end','memorial_start_date','memorial_end_date'])document.getElementById(id).value=today();
+for(const id of ['statement_start','statement_end','template_date','additional_start','additional_end','memorial_start_date','memorial_end_date','passive_date'])document.getElementById(id).value=today();
 async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(!r.ok)throw Error(x.error||'Ошибка');return x}
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
@@ -516,6 +535,7 @@ async function runTemplate(){let r=document.getElementById('tpl_result');r.class
 function addTemplate(){add('template',{path:v('template_path'),date:v('template_date'),cache:document.getElementById('template_cache').checked,formula:document.getElementById('template_formula').checked})}
 async function loadAdditional(){try{let x=await api('/api/additional');additional=x.items;let s=document.getElementById('additional');s.innerHTML='';additional.forEach((a,i)=>s.add(new Option((a.group? a.group+': ':'')+a.name,i)));msg('Каталог загружен')}catch(e){msg(e.message,'error')}}
 function addAdditional(){let a=additional[+v('additional')];if(!a){msg('Сначала загрузите каталог','error');return}add('additional',{name:a.name,type:a.type,start:v('additional_start'),end:v('additional_end')})}
+async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date'),requests:document.getElementById('passive_requests').value,internal:document.getElementById('passive_internal').value});r.className='ok';r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
 </script></body></html>"""
@@ -592,6 +612,10 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                     payload = {"ok": True}
                 elif path == "/api/template-run":
                     payload = service.run_template(str(data.get("name", "")))
+                elif path == "/api/passive-run":
+                    payload = service.run_passive_report(
+                        str(data.get("date", "")), str(data.get("requests", "")), str(data.get("internal", ""))
+                    )
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
@@ -631,4 +655,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 

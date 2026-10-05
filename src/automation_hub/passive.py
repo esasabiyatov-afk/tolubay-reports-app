@@ -111,3 +111,100 @@ def memorial_order_count(path: str) -> int:
         elif kind and "нутренн" not in kind and str(row[0]).replace(".0", "").strip().isdigit() and str(row[3]).strip():
             count += 1
     return count
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def read_vu(path: str, threshold: float = 100000) -> list[dict[str, Any]]:
+    """Клиенты из файла «ву ДД.ММ.ГГГГ.xlsx» (лист «Лист1»): пронумерованные строки с суммой >= порога."""
+    import openpyxl
+
+    sheet = openpyxl.load_workbook(path, data_only=True)["Лист1"]
+    rows: list[dict[str, Any]] = []
+    for number, name, total, usd, eur, rub, *_ in sheet.iter_rows(min_row=2, max_col=7, values_only=True):
+        amount = _number(total)
+        if not isinstance(number, (int, float)) or amount is None:  # только пронумерованные клиенты, без «Итого» и «Прочих»
+            continue
+        if amount >= threshold:
+            rows.append({
+                "name": str(name or "").strip(),
+                "total": amount,
+                "usd": round(_number(usd) or 0, 2),
+                "eur": round(_number(eur) or 0, 2),
+                "rub": round(_number(rub) or 0, 2),
+            })
+    return rows
+
+
+BRANCH_ORDER = ("ЗАО АКБ Толубай", 'Филиал ЗАО АКБ "Толубай" "Толубай - Запад"', 'БФ АКБ "ТОЛУБАЙ"')
+
+
+def balances_from_xls(path: str, threshold: float = 100000) -> list[dict[str, Any]]:
+    """Ведомость по лицевым счетам (XLS): исходящий остаток пассива >= порога, без невостребованных и итогов.
+
+    Порядок: ЗАО АКБ Толубай → Толубай-Запад → БФ; внутри филиала по убыванию суммы.
+    """
+    import xlrd
+
+    sheet = xlrd.open_workbook(path).sheet_by_index(0)
+    header = " ".join(str(c.value) for index in range(min(sheet.nrows, 10)) for c in sheet.row(index))
+    if "Исх. остаток" not in header or "Пассив" not in header:
+        raise ValueError("Ведомость АБС изменила формат: не найдены колонки «Исх. остаток / Пассив»")
+    branch = ""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for index in range(sheet.nrows):
+        row = [cell.value for cell in sheet.row(index)]
+        first = str(row[0]).strip()
+        if first == "Филиал":
+            branch = next(str(v).strip() for v in row[1:] if str(v).strip())
+            groups.setdefault(branch, [])
+        elif branch and len(first) >= 15 and first[:4].isdigit() and isinstance(row[8], float):
+            name = str(row[2]).strip()
+            if row[8] >= threshold and "евостребован" not in name:
+                groups[branch].append({"name": name, "amount": round(row[8], 2)})
+    unknown = [b for b in groups if b not in BRANCH_ORDER and groups[b]]
+    ordered = [*BRANCH_ORDER, *unknown]  # неизвестный филиал — в конец, а не молча терять
+    return [item for b in ordered for item in sorted(groups.get(b, []), key=lambda i: -i["amount"])]
+
+
+def _client_name(comment: str) -> str:
+    text = " ".join(str(comment).split())
+    for prefix in ("Пополнение счета", "Выдача со счета"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    if "(" in text and text.endswith(")"):  # «(чек Т1 047104)»
+        text = text[: text.rfind("(")].strip()
+    return text
+
+
+def cash_lines(path: str) -> list[dict[str, Any]]:
+    """Операции юр. лиц из кассового журнала (XLS): name, amount, employee, group — только группы 200xx/205xx."""
+    import xlrd
+
+    sheet = xlrd.open_workbook(path).sheet_by_index(0)
+    employee = ""
+    lines: list[dict[str, Any]] = []
+    for index in range(sheet.nrows):
+        row = [cell.value for cell in sheet.row(index)]
+        if any(str(value).startswith("Сотрудник:") for value in row):
+            employee = next(str(v) for v in row if v and not str(v).startswith("Сотрудник"))
+        elif employee and str(row[2]).strip() in CLIENT_GROUPS and isinstance(row[3], float):
+            lines.append({"name": _client_name(row[4]), "amount": row[3], "employee": employee, "group": str(row[2]).strip()})
+    return lines
+
+
+def cash_block(lines: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Касса для листа: операции исполнителей РКО юр. лиц, одинаковые клиенты складываются."""
+    totals: dict[str, float] = {}
+    for line in lines:
+        if any(name in line["employee"] for name in RKO_EMPLOYEES):
+            name = line["name"]
+            if line["group"] == "20004" and not name.upper().startswith("ИП"):
+                name = "ИП " + name  # счёт ИП: в названии только ФИО
+            totals[name] = totals.get(name, 0.0) + line["amount"]
+    return [{"name": k, "amount": round(v, 2)} for k, v in totals.items()]
+
+
+

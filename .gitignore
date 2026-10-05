@@ -4,3 +4,7 @@ templates.json
 __pycache__/
 *.pyc
 
+passive-test/
+
+passive-work/
+
