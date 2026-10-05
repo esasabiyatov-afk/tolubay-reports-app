@@ -82,10 +82,20 @@ def pick_path(kind: str, initial: str = "") -> str:
             f"$p='{start}';if(Test-Path -LiteralPath $p){{$d.InitialDirectory=$p}};$ok=$d.ShowDialog($o);"
             "$r=Split-Path -Parent $d.FileName"
         )
+    # Окно запускает фоновый процесс, поэтому Windows не пускает его поверх браузера. Делаем невидимое окно-владельца
+    # «поверх всех», короткое нажатие Alt снимает запрет на смену активного окна, и диалог открывается впереди.
     script = (
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;"
-        "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true;ShowInTaskbar=$false};"
-        + body + ";if($ok -eq 'OK'){[Console]::Out.Write($r)}"
+        "Add-Type -Namespace W -Name U -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);"
+        "[DllImport(\"user32.dll\")] public static extern void keybd_event(byte k,byte s,uint f,UIntPtr e);';"
+        # владелец — в левом верхнем углу будущего окна, чтобы диалог встал примерно по центру экрана
+        "$a=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea;"
+        "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true;ShowInTaskbar=$false;FormBorderStyle='None';"
+        "StartPosition='Manual';Width=1;Height=1;Opacity=0;"
+        "Location=New-Object System.Drawing.Point([Math]::Max(0,$a.Left+[int](($a.Width-900)*0.5)),[Math]::Max(0,$a.Top+[int](($a.Height-600)*0.5)))};$o.Show();"
+        "[W.U]::keybd_event(0x12,0,0,[UIntPtr]::Zero);[W.U]::keybd_event(0x12,0,2,[UIntPtr]::Zero);"
+        "[void][W.U]::SetForegroundWindow($o.Handle);$o.Activate();"
+        + body + ";$o.Close();if($ok -eq 'OK'){[Console]::Out.Write($r)}"
     )
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     result = subprocess.run(
