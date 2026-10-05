@@ -62,6 +62,36 @@ def today_text() -> str:
     return date.today().strftime("%d.%m.%Y")
 
 
+def pick_path(kind: str, initial: str = "") -> str:
+    """Окно Windows «Выбрать папку/файл» на этом ПК (через PowerShell). Пустая строка — пользователь отменил."""
+    import base64
+    import subprocess
+
+    start = initial.replace("'", "''")
+    if kind == "file":
+        body = (
+            "$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter='Excel|*.xlsx;*.xls|Все файлы|*.*';"
+            f"$p='{start}';if(Test-Path -LiteralPath $p -PathType Leaf){{$d.InitialDirectory=Split-Path -LiteralPath $p;$d.FileName=Split-Path -Leaf $p}}"
+            "elseif(Test-Path -LiteralPath $p){$d.InitialDirectory=$p};$ok=$d.ShowDialog($o);$r=$d.FileName"
+        )
+    else:
+        body = (
+            "$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.ShowNewFolderButton=$true;"
+            f"$p='{start}';if(Test-Path -LiteralPath $p){{$d.SelectedPath=$p}};$ok=$d.ShowDialog($o);$r=$d.SelectedPath"
+        )
+    script = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;"
+        "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true;ShowInTaskbar=$false};"
+        + body + ";if($ok -eq 'OK'){[Console]::Out.Write($r)}"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-EncodedCommand", encoded],
+        capture_output=True, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return result.stdout.decode("utf-8", errors="replace").strip()
+
+
 def memorial_order_dates(start_date: str, end_date: str) -> list[str]:
     """Return each inclusive report date, in chronological order."""
     try:
@@ -501,7 +531,7 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 <div id="passive_paths" class="grid"></div>
 <div class="two"><div><h2>Исполнители РКО (юр. лица)</h2><div id="passive_rko" class="users"></div></div><div><h2>Исполнители ОКА (физлица)</h2><div id="passive_oka" class="users"></div></div></div>
 <div class="row"><button onclick="loadPassiveUsers()">Загрузить сотрудников из АБС</button><input id="passive_filter" placeholder="Поиск сотрудника" oninput="renderPassiveUsers()" style="width:220px"></div>
-<label>Правила (JSON): пороги, группы счетов, филиал/отделение, порядок филиалов, статусы, число заявок<textarea id="passive_rules" spellcheck="false" style="height:200px"></textarea></label>
+<details><summary>Правила (пороги, группы счетов, коды АБС)</summary><div id="passive_rules" class="grid"></div></details>
 <div class="row"><button onclick="savePassiveSettings()"><b>Сохранить настройки</b></button><span id="passive_cfg_result" class="note"></span></div></details></section></div>
 <div id="tab_memorial">
 <section class="hidden" aria-hidden="true"><h2>Выписка по счёту</h2><div class="grid">
@@ -557,12 +587,15 @@ function addTemplate(){add('template',{path:v('template_path'),date:v('template_
 async function loadAdditional(){try{let x=await api('/api/additional');additional=x.items;let s=document.getElementById('additional');s.innerHTML='';additional.forEach((a,i)=>s.add(new Option((a.group? a.group+': ':'')+a.name,i)));msg('Каталог загружен')}catch(e){msg(e.message,'error')}}
 function addAdditional(){let a=additional[+v('additional')];if(!a){msg('Сначала загрузите каталог','error');return}add('additional',{name:a.name,type:a.type,start:v('additional_start'),end:v('additional_end')})}
 let passiveCfg=null,passiveUsers=[],passiveSel={rko:{},oka:{}};
-const PASSIVE_PATHS=[['vu_dir','Папка файла «ву»'],['vu_file','Имя файла «ву» ({date} = ДД.ММ.ГГГГ)'],['books_dir','Папка книг «пассив …»'],['book_file','Имя книги ({month} = месяц)'],['rates_template','Шаблон курсов и доходов (вал.xlsx)'],['backup_dir','Папка резервных копий'],['work_dir','Папка временных отчётов']];
-async function loadPassiveSettings(){try{let x=await api('/api/passive-settings');passiveCfg=x.settings;let h='';for(const [k,l] of PASSIVE_PATHS)h+='<label>'+l+'<input id="pp_'+k+'" value="'+(passiveCfg.paths[k]||'').replace(/"/g,'&quot;')+'" placeholder="'+(x.resolved_paths[k]||'').replace(/"/g,'&quot;')+'"></label>';document.getElementById('passive_paths').innerHTML=h;document.getElementById('passive_rules').value=JSON.stringify(passiveCfg.rules,null,2);passiveSel={rko:{},oka:{}};for(const kind of ['rko','oka'])for(const p of passiveCfg[kind]){passiveSel[kind][p.name]=p.label}passiveUsers=[...passiveCfg.rko,...passiveCfg.oka].map(p=>({user_id:p.user_id||p.name,name:p.name}));renderPassiveUsers()}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
+const PASSIVE_PATHS=[['vu_dir','Папка файла «ву»','folder'],['vu_file','Имя файла «ву» ({date} = ДД.ММ.ГГГГ)',''],['books_dir','Папка книг «пассив …»','folder'],['book_file','Имя книги ({month} = месяц)',''],['rates_template','Шаблон курсов и доходов (вал.xlsx)','file'],['backup_dir','Папка резервных копий','folder'],['work_dir','Папка временных отчётов','folder']];
+const PASSIVE_RULES=[['vu_threshold','Порог клиентов из «ву»'],['balance_threshold','Порог остатков на р/с'],['requests_top','Сколько заявок брать'],['client_groups','Группы р/счетов юр. лиц (через запятую)'],['ip_group','Группа счетов ИП («ИП» к ФИО)'],['branch_id','Код филиала в АБС'],['office_id','Код отделения в АБС'],['currency_id','Код валюты (сом)'],['head_office','Головной офис в журнале «Клиринг/гросс»'],['statuses','Статусы переводов (через запятую)'],['exclude_balance_names','Не брать счета, в названии которых (через запятую)'],['branch_order','Порядок филиалов в остатках (по строке)']];
+const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+async function pickPath(k,kind){let el=document.getElementById('pp_'+k);try{let x=await api('/api/pick-path',{kind,initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
+async function loadPassiveSettings(){try{let x=await api('/api/passive-settings');passiveCfg=x.settings;let h='';for(const [k,l,kind] of PASSIVE_PATHS)h+='<label>'+l+'<span class="row" style="flex-wrap:nowrap"><input id="pp_'+k+'" value="'+esc(passiveCfg.paths[k])+'" placeholder="'+esc(x.resolved_paths[k])+'" style="flex:1">'+(kind?'<button type="button" title="Выбрать" onclick="pickPath(\''+k+'\',\''+kind+'\')">…</button>':'')+'</span></label>';document.getElementById('passive_paths').innerHTML=h;let r='';for(const [k,l] of PASSIVE_RULES){let v=passiveCfg.rules[k];r+='<label>'+l+(k==='branch_order'?'<textarea id="pr_'+k+'" spellcheck="false" style="height:70px">'+esc((v||[]).join('\n'))+'</textarea>':'<input id="pr_'+k+'" spellcheck="false" value="'+esc(Array.isArray(v)?v.join(', '):v)+'">')+'</label>'}document.getElementById('passive_rules').innerHTML=r;passiveSel={rko:{},oka:{}};for(const kind of ['rko','oka'])for(const p of passiveCfg[kind]){passiveSel[kind][p.name]=p.label}passiveUsers=[...passiveCfg.rko,...passiveCfg.oka].map(p=>({user_id:p.user_id||p.name,name:p.name}));renderPassiveUsers()}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
 function passiveLabel(name){let w=name.split(/\s+/);return w[0]+(w.length>1?' '+w.slice(1).map(x=>x[0].toUpperCase()+'.').join(''):'')}
 function renderPassiveUsers(){let q=document.getElementById('passive_filter').value.toLowerCase();for(const kind of ['rko','oka']){let box=document.getElementById('passive_'+kind);box.innerHTML='';const seen=new Set();[...passiveUsers].sort((a,b)=>(passiveSel[kind][b.name]?1:0)-(passiveSel[kind][a.name]?1:0)||a.name.localeCompare(b.name)).forEach(u=>{if(seen.has(u.name))return;seen.add(u.name);if(q&&!u.name.toLowerCase().includes(q)&&!passiveSel[kind][u.name])return;let l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=!!passiveSel[kind][u.name];c.onchange=()=>{if(c.checked){let old=(passiveCfg[kind].find(p=>p.name===u.name)||{}).label;passiveSel[kind][u.name]=old||passiveLabel(u.name)}else delete passiveSel[kind][u.name]};l.append(c,' '+u.name);box.append(l)})}}
 async function loadPassiveUsers(){try{let x=await api('/api/passive-users');passiveUsers=[...passiveUsers,...x.users.map(u=>({user_id:u.user_id,name:u.name}))];renderPassiveUsers();document.getElementById('passive_cfg_result').textContent='Сотрудники загружены'}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
-async function savePassiveSettings(){let r=document.getElementById('passive_cfg_result');try{let paths={};for(const [k] of PASSIVE_PATHS)paths[k]=document.getElementById('pp_'+k).value.trim();let rules=JSON.parse(document.getElementById('passive_rules').value);let people=kind=>Object.entries(passiveSel[kind]).map(([name,label])=>({name,label}));let x=await api('/api/passive-settings-save',{settings:{paths,rules,rko:people('rko'),oka:people('oka')}});passiveCfg=x.settings;r.className='ok';r.textContent='Настройки сохранены'}catch(e){r.className='error';r.textContent=e.message}}
+async function savePassiveSettings(){let r=document.getElementById('passive_cfg_result');try{let paths={};for(const [k] of PASSIVE_PATHS)paths[k]=document.getElementById('pp_'+k).value.trim();let rules={};for(const [k] of PASSIVE_RULES){let v=document.getElementById('pr_'+k).value;rules[k]=k==='branch_order'?v.split('\n').map(s=>s.trim()).filter(Boolean):v.trim()}let people=kind=>Object.entries(passiveSel[kind]).map(([name,label])=>({name,label}));let x=await api('/api/passive-settings-save',{settings:{paths,rules,rko:people('rko'),oka:people('oka')}});passiveCfg=x.settings;r.className='ok';r.textContent='Настройки сохранены'}catch(e){r.className='error';r.textContent=e.message}}
 async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date')});r.className='ok';r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
@@ -644,6 +677,8 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                     payload = service.passive_settings()
                 elif path == "/api/passive-settings-save":
                     payload = service.save_passive_settings(data.get("settings", {}))
+                elif path == "/api/pick-path":
+                    payload = {"path": pick_path(str(data.get("kind", "folder")), str(data.get("initial", "")))}
                 elif path == "/api/passive-users":
                     payload = {"users": service.passive_users()}
                 elif path == "/api/passive-run":
