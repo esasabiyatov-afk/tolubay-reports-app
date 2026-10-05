@@ -501,7 +501,7 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 <div id="passive_paths" class="grid"></div>
 <div class="two"><div><h2>Исполнители РКО (юр. лица)</h2><div id="passive_rko" class="users"></div></div><div><h2>Исполнители ОКА (физлица)</h2><div id="passive_oka" class="users"></div></div></div>
 <div class="row"><button onclick="loadPassiveUsers()">Загрузить сотрудников из АБС</button><input id="passive_filter" placeholder="Поиск сотрудника" oninput="renderPassiveUsers()" style="width:220px"></div>
-<label>Правила (JSON): пороги, группы счетов, филиал/отделение, порядок филиалов, статусы, число заявок<textarea id="passive_rules" style="height:200px"></textarea></label>
+<label>Правила (JSON): пороги, группы счетов, филиал/отделение, порядок филиалов, статусы, число заявок<textarea id="passive_rules" spellcheck="false" style="height:200px"></textarea></label>
 <div class="row"><button onclick="savePassiveSettings()"><b>Сохранить настройки</b></button><span id="passive_cfg_result" class="note"></span></div></details></section></div>
 <div id="tab_memorial">
 <section class="hidden" aria-hidden="true"><h2>Выписка по счёту</h2><div class="grid">
@@ -687,6 +687,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
