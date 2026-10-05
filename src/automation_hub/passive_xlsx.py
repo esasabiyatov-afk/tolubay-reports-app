@@ -91,17 +91,24 @@ def _put_block1(ws: Worksheet, rows: list[dict[str, Any]]) -> None:
             ws[f"{col}{row}"].value = item[key]
 
 
-def _put_counts(ws: Worksheet, counts: dict[str, int]) -> None:
+def _put_counts(ws: Worksheet, counts: dict[str, int]) -> list[str]:
     """counts: подпись сотрудника в колонке M (как в шаблоне) → число."""
-    labels = {str(ws[f"{COUNT_LABEL_COLUMN}{r}"].value or "").strip(): r for r in range(4, 20)}
+    def key(text: str) -> str:  # фамилия: подписи в листах разных месяцев пишутся по-разному («Жанырбек у Э.», «Жанырбек у.Э.»)
+        words = str(text or "").replace(".", " ").split()
+        return words[0].casefold() if words else ""
+
+    labels = {key(ws[f"{COUNT_LABEL_COLUMN}{r}"].value): r for r in range(4, 20)}
+    missing = []
     for label, value in counts.items():
-        row = labels.get(label)
+        row = labels.get(key(label))
         if row is None:
-            raise ValueError(f"В шаблоне нет строки «{label}» в колонке {COUNT_LABEL_COLUMN}")
-        ws[f"{COUNT_VALUE_COLUMN}{row}"].value = value
+            missing.append(label)  # в этом листе такого сотрудника нет (например, Дуйшенбекова не всегда в списке)
+        else:
+            ws[f"{COUNT_VALUE_COLUMN}{row}"].value = value
+    return missing
 
 
-def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> str:
+def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> tuple[str, list[str]]:
     """Создаёт (или пересоздаёт) лист за день по образцу последнего листа и сохраняет книгу."""
     path = Path(path)
     wb = openpyxl.load_workbook(path)
@@ -118,11 +125,13 @@ def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> str:
     for key in BLOCKS:
         if key in data:
             _put_rows(ws, key, data[key])
+    missing: list[str] = []
     if "counts" in data:
-        _put_counts(ws, data["counts"])
+        missing = _put_counts(ws, data["counts"])
     for cell, value in (data.get("cells") or {}).items():  # одиночные ячейки: курсы, доходы за обналичивание и т.п.
         ws[cell].value = value
     wb.save(path)
-    return name
+    return name, missing
+
 
 

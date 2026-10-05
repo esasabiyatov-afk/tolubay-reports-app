@@ -174,7 +174,7 @@ def _client_name(comment: str) -> str:
     for prefix in ("Пополнение счета", "Выдача со счета"):
         if text.startswith(prefix):
             text = text[len(prefix):].strip()
-    if "(" in text and text.endswith(")"):  # «(чек Т1 047104)»
+    if "(" in text and text.endswith(")") and "чек" in text[text.rfind("("):].casefold():  # «(чек Т1 047104)»
         text = text[: text.rfind("(")].strip()
     return text
 
@@ -205,6 +205,7 @@ def cash_block(lines: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 name = "ИП " + name  # счёт ИП: в названии только ФИО
             totals[name] = totals.get(name, 0.0) + line["amount"]
     return [{"name": k, "amount": round(v, 2)} for k, v in totals.items()]
+
 
 
 

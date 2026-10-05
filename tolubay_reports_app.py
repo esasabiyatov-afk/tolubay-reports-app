@@ -193,7 +193,7 @@ class ReportService:
         except Exception as error:  # без значений логина/пароля в тексте
             print(f"Автовход не удался ({type(error).__name__}). Если АБС просит СМС, токен или капчу, войдите вручную на странице.")
 
-    def run_passive_report(self, day_text: str, requests_text: str, internal_text: str) -> dict[str, Any]:
+    def run_passive_report(self, day_text: str, requests_text: str, internal_text: str, skip_vu: bool = False) -> dict[str, Any]:
         """Лист «Пассив» за день: целевая папка по умолчанию — passive-test рядом с приложением (PASSIVE_TARGET_DIR)."""
         report = self.forms[MEMORIAL_ORDER_REPORT]
         test_dir = APP_DIR / "passive-test"
@@ -209,6 +209,7 @@ class ReportService:
             target_dir=Path(os.environ.get("PASSIVE_TARGET_DIR", str(test_dir))),
             backup_dir=test_dir / "backup",
             rates_template=APP_DIR / "passive-templates" / "вал.xlsx",
+            skip_vu=skip_vu,
             manual={"requests": parse_manual(requests_text), "internal": parse_manual(internal_text)},
         )
     def require_client(self) -> TolubayClient:
@@ -615,7 +616,7 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                     payload = service.run_template(str(data.get("name", "")))
                 elif path == "/api/passive-run":
                     payload = service.run_passive_report(
-                        str(data.get("date", "")), str(data.get("requests", "")), str(data.get("internal", ""))
+                        str(data.get("date", "")), str(data.get("requests", "")), str(data.get("internal", "")), bool(data.get("no_vu", False))
                     )
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
@@ -656,6 +657,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 

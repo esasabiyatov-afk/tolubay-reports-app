@@ -99,6 +99,7 @@ def run_passive(
     target_dir: Path,
     backup_dir: Path,
     rates_template: Path,
+    skip_vu: bool = False,
     manual: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Формирует лист за день. memorial_fields(user_id, day_text) → поля формы мемориального ордера."""
@@ -107,13 +108,13 @@ def run_passive(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     vu_path = vu_dir / f"ву {day_text}.xlsx"
-    if not vu_path.is_file():
+    if not skip_vu and not vu_path.is_file():
         raise ValueError(f"Нет файла «{vu_path.name}» в {vu_dir}. Его присылает другой отдел.")
     book = target_dir / workbook_name(day)
     if not book.is_file():
         raise ValueError(f"Нет книги {book}")
 
-    data: dict[str, Any] = {"block1": read_vu(str(vu_path))}
+    data: dict[str, Any] = {} if skip_vu else {"block1": read_vu(str(vu_path))}  # skip_vu — только для тестов на прошлых днях
 
     osv = client.execute_report(
         "TurnoverBalanceSheetByAccountsReport",
@@ -163,14 +164,17 @@ def run_passive(
 
     backup_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(book, backup_dir / f"{book.stem}-{datetime.now():%Y%m%d-%H%M%S}.xlsx")
-    sheet = write_day_sheet(book, day.date(), data)
+    sheet, missing = write_day_sheet(book, day.date(), data)
     return {
         "file": str(book),
         "sheet": sheet,
         "rows": {key: len(value) for key, value in data.items() if isinstance(value, list)},
         "counts": counts_by_label,
         "rko_employees": list(RKO_EMPLOYEES),
+        "missing_labels": missing,
     }
+
+
 
 
 
