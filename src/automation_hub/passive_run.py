@@ -1,4 +1,4 @@
-"""Сборка отчёта «Пассив» за день: данные из АБС и файла «ву» → лист за день в книге месяца."""
+﻿"""Сборка отчёта «Пассив» за день: данные из АБС и файла «ву» → лист за день в книге месяца."""
 from __future__ import annotations
 
 import shutil
@@ -66,6 +66,7 @@ def run_passive(
     vu_dir: Path,
     target_dir: Path,
     backup_dir: Path,
+    rates_template: Path,
     manual: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Формирует лист за день. memorial_fields(user_id, day_text) → поля формы мемориального ордера."""
@@ -121,6 +122,20 @@ def run_passive(
         counts_by_label[SHEET_LABELS[name]] = memorial_order_count(str(report.path))
     data["counts"] = counts_by_label
 
+
+    # курсы НБКР и доходы за обналичивание/п\п/сейфы: отчёт по шаблону вал.xlsx с сегодняшней датой (после перехода дня)
+    if not rates_template.is_file():
+        raise ValueError(f"Нет шаблона {rates_template}")
+    import openpyxl
+
+    template_report = client.generate_template_report(rates_template, datetime.now().strftime("%d.%m.%Y"), work_dir)
+    sheet1 = openpyxl.load_workbook(template_report.path, data_only=True).worksheets[0]
+    cells: dict[str, float] = {}
+    for source, target in (("B2", "D1"), ("C2", "E1"), ("D2", "F1"), ("B3", "I95"), ("B5", "I97"),
+                           ("B7", "I99"), ("B9", "I101"), ("B11", "I103"), ("B13", "I105")):
+        value = sheet1[source].value
+        cells[target] = float(value) if isinstance(value, (int, float, str)) and str(value).replace(".", "", 1).isdigit() else 0.0
+    data["cells"] = cells
     data["requests"] = manual.get("requests", [])
     data["internal"] = manual.get("internal", [])
 
@@ -134,3 +149,4 @@ def run_passive(
         "counts": counts_by_label,
         "rko_employees": list(RKO_EMPLOYEES),
     }
+

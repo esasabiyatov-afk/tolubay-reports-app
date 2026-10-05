@@ -208,6 +208,7 @@ class ReportService:
             vu_dir=Path(os.environ.get("PASSIVE_VU_DIR", r"R:\ALL")),
             target_dir=Path(os.environ.get("PASSIVE_TARGET_DIR", str(test_dir))),
             backup_dir=test_dir / "backup",
+            rates_template=APP_DIR / "passive-templates" / "вал.xlsx",
             manual={"requests": parse_manual(requests_text), "internal": parse_manual(internal_text)},
         )
     def require_client(self) -> TolubayClient:
@@ -655,5 +656,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 

@@ -120,9 +120,9 @@ def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> str:
             _put_rows(ws, key, data[key])
     if "counts" in data:
         _put_counts(ws, data["counts"])
-    if "rates" in data:
-        for cell, value in zip(RATES_CELLS, data["rates"]):
-            ws[cell].value = value
+    for cell, value in (data.get("cells") or {}).items():  # одиночные ячейки: курсы, доходы за обналичивание и т.п.
+        ws[cell].value = value
     wb.save(path)
     return name
+
 
