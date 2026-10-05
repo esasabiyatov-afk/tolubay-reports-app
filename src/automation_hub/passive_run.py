@@ -76,6 +76,11 @@ def run_passive(
     book = Path(paths["books_dir"]) / paths["book_file"].format(month=MONTHS[day.month - 1])
     if not book.is_file():
         raise ValueError(f"Нет книги {book}. Проверьте папку и имя книги в настройках.")
+    try:  # книга открыта в Excel — сказать сразу, а не после минуты скачивания
+        with open(book, "r+b"):
+            pass
+    except PermissionError as exc:
+        raise ValueError(f"Книга «{book.name}» занята (скорее всего открыта в Excel). Закройте её и нажмите «Сформировать» ещё раз.") from exc
 
     data: dict[str, Any] = {} if skip_vu else {"block1": read_vu(str(vu_path), rules["vu_threshold"])}  # skip_vu — только для тестов
 

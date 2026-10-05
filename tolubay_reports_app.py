@@ -75,9 +75,12 @@ def pick_path(kind: str, initial: str = "") -> str:
             "elseif(Test-Path -LiteralPath $p){$d.InitialDirectory=$p};$ok=$d.ShowDialog($o);$r=$d.FileName"
         )
     else:
+        # окно Проводника (с адресной строкой) в режиме выбора папки: имя файла не проверяется, берём папку
         body = (
-            "$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.ShowNewFolderButton=$true;"
-            f"$p='{start}';if(Test-Path -LiteralPath $p){{$d.SelectedPath=$p}};$ok=$d.ShowDialog($o);$r=$d.SelectedPath"
+            "$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Title='Выберите папку и нажмите «Открыть»';"
+            "$d.CheckFileExists=$false;$d.ValidateNames=$false;$d.FileName='Выбор папки';"
+            f"$p='{start}';if(Test-Path -LiteralPath $p){{$d.InitialDirectory=$p}};$ok=$d.ShowDialog($o);"
+            "$r=Split-Path -Parent $d.FileName"
         )
     script = (
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName System.Windows.Forms;"
@@ -596,7 +599,7 @@ function passiveLabel(name){let w=name.split(/\s+/);return w[0]+(w.length>1?' '+
 function renderPassiveUsers(){let q=document.getElementById('passive_filter').value.toLowerCase();for(const kind of ['rko','oka']){let box=document.getElementById('passive_'+kind);box.innerHTML='';const seen=new Set();[...passiveUsers].sort((a,b)=>(passiveSel[kind][b.name]?1:0)-(passiveSel[kind][a.name]?1:0)||a.name.localeCompare(b.name)).forEach(u=>{if(seen.has(u.name))return;seen.add(u.name);if(q&&!u.name.toLowerCase().includes(q)&&!passiveSel[kind][u.name])return;let l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=!!passiveSel[kind][u.name];c.onchange=()=>{if(c.checked){let old=(passiveCfg[kind].find(p=>p.name===u.name)||{}).label;passiveSel[kind][u.name]=old||passiveLabel(u.name)}else delete passiveSel[kind][u.name]};l.append(c,' '+u.name);box.append(l)})}}
 async function loadPassiveUsers(){try{let x=await api('/api/passive-users');passiveUsers=[...passiveUsers,...x.users.map(u=>({user_id:u.user_id,name:u.name}))];renderPassiveUsers();document.getElementById('passive_cfg_result').textContent='Сотрудники загружены'}catch(e){document.getElementById('passive_cfg_result').textContent=e.message}}
 async function savePassiveSettings(){let r=document.getElementById('passive_cfg_result');try{let paths={};for(const [k] of PASSIVE_PATHS)paths[k]=document.getElementById('pp_'+k).value.trim();let rules={};for(const [k] of PASSIVE_RULES){let v=document.getElementById('pr_'+k).value;rules[k]=k==='branch_order'?v.split('\n').map(s=>s.trim()).filter(Boolean):v.trim()}let people=kind=>Object.entries(passiveSel[kind]).map(([name,label])=>({name,label}));let x=await api('/api/passive-settings-save',{settings:{paths,rules,rko:people('rko'),oka:people('oka')}});passiveCfg=x.settings;r.className='ok';r.textContent='Настройки сохранены'}catch(e){r.className='error';r.textContent=e.message}}
-async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date')});r.className='ok';r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).map(e=>e[0]+' '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
+async function runPassive(){let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date')});r.className='ok';const N={block1:'клиенты «ву»',balances:'остатки',incoming:'поступления корсчёт',outgoing:'проплаты корсчёт',unclear:'невыясненные',requests:'заявки',cash_in:'приход кассы',cash_out:'расход кассы'};r.textContent='Готово: лист '+x.sheet+' в '+x.file+'. Строк: '+Object.entries(x.rows).filter(e=>N[e[0]]).map(e=>N[e[0]]+' — '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
 </script></body></html>"""

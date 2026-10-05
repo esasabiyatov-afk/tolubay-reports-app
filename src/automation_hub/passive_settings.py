@@ -71,15 +71,15 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Проверяет и приводит настройки к нужным типам; возвращает чистую копию."""
     clean = _merge(DEFAULT_SETTINGS, settings if isinstance(settings, dict) else {})
     rules = clean["rules"]
-    for key in ("vu_threshold", "balance_threshold"):
+    for key, title in (("vu_threshold", "Порог клиентов из «ву»"), ("balance_threshold", "Порог остатков на р/с")):
         try:
-            rules[key] = float(rules[key])
+            rules[key] = float(str(rules[key]).replace(" ", "").replace(",", "."))
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"Порог «{key}» должен быть числом") from exc
+            raise ValueError(f"«{title}» должен быть числом, например 100000") from exc
     try:
-        rules["requests_top"] = max(0, int(rules["requests_top"]))
+        rules["requests_top"] = max(0, int(str(rules["requests_top"]).strip()))
     except (TypeError, ValueError) as exc:
-        raise ValueError("«requests_top» должно быть целым числом") from exc
+        raise ValueError("«Сколько заявок брать» должно быть целым числом, например 2") from exc
     for key in ("client_groups", "branch_order", "statuses", "exclude_balance_names"):
         value = rules[key]
         if isinstance(value, str):
