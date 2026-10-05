@@ -12,3 +12,8 @@ passive-settings.json
 
 app.log
 
+build-cache/
+release/
+
+release-test/
+

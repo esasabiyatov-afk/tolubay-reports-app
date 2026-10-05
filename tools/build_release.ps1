@@ -1,0 +1,71 @@
+﻿# Сборка портативного выпуска «Tolubay — Пассив» для Windows 8.1+ (без установленного Python и без интернета).
+# Запуск:  powershell -ExecutionPolicy Bypass -File tools\build_release.ps1
+# Нужно в build-cache\: python-3.11.9-embed-win32.zip и vc_redist.x86.exe (VC++ 2015, содержит UCRT для Windows 8.1).
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$cache = Join-Path $repo 'build-cache'
+$out = Join-Path $repo 'release\Tolubay-Passive'
+$sitePackages = Join-Path $env:USERPROFILE 'Documents\Python_portable\Lib\site-packages'
+
+if (Test-Path $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+New-Item -ItemType Directory -Force "$out\runtime", "$out\app", "$out\install" | Out-Null
+
+# 1. Python 3.11 (32 бита: работает и на 32-, и на 64-битной Windows 8.1)
+Expand-Archive -LiteralPath (Join-Path $cache 'python-3.11.9-embed-win32.zip') -DestinationPath "$out\runtime"
+$pth = Get-ChildItem "$out\runtime" -Filter 'python*._pth' | Select-Object -First 1
+Add-Content -LiteralPath $pth.FullName -Value 'Lib\site-packages' -Encoding Ascii
+foreach ($package in 'openpyxl', 'et_xmlfile', 'xlrd') {
+    Copy-Item -LiteralPath (Join-Path $sitePackages $package) -Destination "$out\runtime\Lib\site-packages\$package" -Recurse
+}
+Get-ChildItem "$out\runtime\Lib" -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+# в исходной папке библиотеки помечены «скрытыми» — снимаем, иначе архив и Проводник их не видят
+Get-ChildItem "$out\runtime\Lib" -Recurse -Force | ForEach-Object { $_.Attributes = $_.Attributes -band -bnot ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System) }
+
+# 2. Приложение (без .env, шаблонов мемориального ордера и тестовых папок)
+Copy-Item -LiteralPath (Join-Path $repo 'tolubay_reports_app.py') -Destination "$out\app\"
+New-Item -ItemType Directory -Force "$out\app\src\automation_hub", "$out\app\specs", "$out\app\passive-templates" | Out-Null
+Get-ChildItem (Join-Path $repo 'src\automation_hub') -File | Where-Object { $_.Extension -in '.py', '.ps1' } |
+    Copy-Item -Destination "$out\app\src\automation_hub\"
+Copy-Item -LiteralPath (Join-Path $repo 'specs\tolubay-report-forms.json') -Destination "$out\app\specs\"
+Copy-Item -LiteralPath (Join-Path $repo 'passive-templates\вал.xlsx') -Destination "$out\app\passive-templates\"
+$settings = Join-Path $repo 'passive-settings.json'
+if (Test-Path $settings) { Copy-Item -LiteralPath $settings -Destination "$out\app\" }
+
+# 3. Среда выполнения Microsoft (UCRT) — ставится сама при первом запуске, если её нет
+Copy-Item -LiteralPath (Join-Path $cache 'vc_redist.x86.exe') -Destination "$out\install\"
+
+# 4. Ярлыки запуска/остановки (только латиница: кириллица в .bat ломает cmd) и инструкция
+$start = @'
+@echo off
+setlocal
+set "ROOT=%~dp0"
+if not exist "%SystemRoot%\System32\ucrtbase.dll" if not exist "%SystemRoot%\SysWOW64\ucrtbase.dll" (
+    echo First start: installing Microsoft Visual C++ runtime, please confirm the request...
+    "%ROOT%install\vc_redist.x86.exe" /install /passive /norestart
+)
+start "" "%ROOT%runtime\pythonw.exe" -X utf8 "%ROOT%app\tolubay_reports_app.py" --insecure --passive-only
+'@
+$stop = @'
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*tolubay_reports_app.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+'@
+[IO.File]::WriteAllText("$out\START.bat", ($start -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText("$out\STOP.bat", ($stop -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README_release.txt') -Destination "$out\README.txt"
+
+# 5. Проверка: все модули импортируются встроенным Python
+$checkFile = Join-Path $env:TEMP 'tolubay_release_check.py'
+$checkCode = "import sys`nsys.path.insert(0, r'$out\app\src')`nimport openpyxl, xlrd, automation_hub.passive_run, automation_hub.passive_safe`nprint('modules OK', sys.version.split()[0])`n"
+[IO.File]::WriteAllText($checkFile, $checkCode, [Text.UTF8Encoding]::new($false))
+& "$out\runtime\python.exe" -X utf8 $checkFile
+if ($LASTEXITCODE) { throw 'Проверка модулей не прошла' }
+& "$out\runtime\python.exe" -X utf8 -m py_compile "$out\app\tolubay_reports_app.py"
+if ($LASTEXITCODE) { throw 'Проверка приложения не прошла' }
+Get-ChildItem "$out\app" -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+
+# 6. Архив
+$zip = Join-Path $repo 'release\Tolubay-Passive-portable.zip'
+if (Test-Path $zip) { Remove-Item -LiteralPath $zip -Force }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($out, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
+"Готово: $zip ({0:N1} МБ)" -f ((Get-Item $zip).Length / 1MB)

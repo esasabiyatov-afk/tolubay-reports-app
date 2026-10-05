@@ -24,7 +24,9 @@ from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
+    AuthenticationError,
     MemorialOrderUser,
+    ProtocolError,
     TolubayClient,
     TolubayConfig,
 )
@@ -49,6 +51,24 @@ def load_env(path: Path) -> None:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         os.environ.setdefault(key.strip(), value)
+
+
+class NeedLogin(RuntimeError):
+    """Нужно (заново) войти в АБС: страница покажет окно входа."""
+
+
+def save_env(path: Path, updates: dict[str, str]) -> None:
+    """Обновляет КЛЮЧ=значение в .env, остальные строки оставляет как есть."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines() if path.is_file() else []
+    left = dict(updates)
+    for index, line in enumerate(lines):
+        key = line.split("=", 1)[0].strip()
+        if "=" in line and key in left:
+            lines[index] = f"{key}={left.pop(key)}"
+    lines += [f"{key}={value}" for key, value in left.items()]
+    temp = path.with_suffix(".tmp")
+    temp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temp.replace(path)
 
 
 @dataclass(frozen=True)
@@ -207,8 +227,9 @@ class ReportService:
         self.memorial_users: list[MemorialOrderUser] = []
         self.memorial_branch_id: str | None = None
         self.lock = threading.RLock()
+        self.login_error = ""
 
-    def connect(self, login: str, password: str) -> None:
+    def connect(self, login: str, password: str, *, remember: bool = False) -> None:
         if not login.strip() or not password:
             raise ValueError("Введите логин и пароль")
         config = TolubayConfig(verify_tls=not self.insecure)
@@ -216,11 +237,37 @@ class ReportService:
         if abs_url:
             config = TolubayConfig(base_url=abs_url.rstrip("/"), verify_tls=not self.insecure)
         client = TolubayClient(config)
-        client.login(login.strip(), password)
+        try:
+            client.login(login.strip(), password)
+        except AuthenticationError as exc:
+            self.login_error = "Неверный логин или пароль (возможно, пароль в АБС поменялся). Введите новые данные."
+            raise NeedLogin(self.login_error) from exc
+        except (ProtocolError, OSError) as exc:
+            self.login_error = "АБС сейчас недоступна. Проверьте сеть и попробуйте войти ещё раз."
+            raise NeedLogin(self.login_error) from exc
         with self.lock:
             self.client = client
             self.memorial_users = []
             self.memorial_branch_id = None
+            self.login_error = ""
+        if remember:  # дальше вход автоматический, пока пароль подходит
+            save_env(APP_DIR / ".env", {"ABS_LOGIN": login.strip(), "ABS_PASSWORD": password})
+            os.environ["ABS_LOGIN"], os.environ["ABS_PASSWORD"] = login.strip(), password
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            connected = self.client is not None and getattr(self.client, "_authenticated", False)
+        return {"connected": connected, "login": os.environ.get("ABS_LOGIN", ""), "message": self.login_error}
+
+    def with_relogin(self, action: Any) -> Any:
+        """Если сессия АБС истекла — тихо войти заново по сохранённому паролю и повторить один раз."""
+        try:
+            return action()
+        except AuthenticationError:
+            with self.lock:
+                self.client = None
+            self.auto_connect()
+            return action()
 
     def auto_connect(self) -> None:
         """Входит в АБС по ABS_LOGIN/ABS_PASSWORD из .env. Если вход уже выполнен, ничего не делает."""
@@ -230,13 +277,14 @@ class ReportService:
         login = os.environ.get("ABS_LOGIN", "")
         password = os.environ.get("ABS_PASSWORD", "")
         if not login.strip() or not password:
-            print("Автовход выключен: заполните ABS_LOGIN и ABS_PASSWORD в файле .env")
+            self.login_error = ""
+            print("Автовход выключен: логин и пароль ещё не сохранены (войдите на странице)")
             return
         try:
             self.connect(login, password)
             print("Вход в АБС выполнен автоматически")
-        except Exception as error:  # без значений логина/пароля в тексте
-            print(f"Автовход не удался ({type(error).__name__}). Если АБС просит СМС, токен или капчу, войдите вручную на странице.")
+        except NeedLogin as error:  # без значений логина/пароля в тексте
+            print(f"Автовход не удался: {error}")
 
     def passive_settings(self) -> dict[str, Any]:
         settings = load_settings(PASSIVE_SETTINGS_FILE)
@@ -272,7 +320,7 @@ class ReportService:
     def require_client(self) -> TolubayClient:
         with self.lock:
             if self.client is None:
-                raise ValueError("Сначала подключитесь к ABS")
+                raise NeedLogin(self.login_error or "Войдите в АБС")
             return self.client
 
     def queue(self) -> list[dict[str, Any]]:
@@ -534,8 +582,10 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 .note{color:#56616f;margin:2px 0}.ok{color:#187342}.error{color:#b42318}ol{padding-left:22px;margin:4px 0}li{margin:2px 0}
 .users{border:1px solid #d6dce5;height:300px;overflow-y:auto;overflow-x:hidden;padding:4px;columns:2;column-gap:12px}.users label{padding:1px 2px;margin:0;break-inside:avoid;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.users input{width:auto}
 .tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
-details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
-</style><body><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span>
+details>summary{cursor:pointer;color:#56616f}
+.modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
+.passive-only .tabs,.passive-only #tab_memorial,.passive-only .top details{display:none!important}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
+</style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button></div>
@@ -576,7 +626,11 @@ details>summary{cursor:pointer;color:#56616f}.run select{width:auto;min-width:30
 let forms={}, additional=[], memorialUsers=[];
 const today=()=>new Date().toLocaleDateString('ru-RU');
 for(const id of ['statement_start','statement_end','template_date','additional_start','additional_end','memorial_start_date','memorial_end_date','passive_date'])document.getElementById(id).value=today();
-async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(!r.ok)throw Error(x.error||'Ошибка');return x}
+async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(r.status===401&&path!=='/api/login')showLogin(x.error);if(!r.ok)throw Error(x.error||'Ошибка');return x}
+function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
+async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
+if(document.body.classList.contains('passive-only')){showTab('passive');document.querySelector('h1').textContent='Tolubay: Пассив';document.title='Tolubay — Пассив'}
+(async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)msg('АБС: '+s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
 function showTab(n){for(const t of ['memorial','passive']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
@@ -616,7 +670,7 @@ async function download(){try{msg('Скачивание…');let x=await api('/a
 </script></body></html>"""
 
 
-def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
+def make_handler(service: ReportService, passive_only: bool = False) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def _json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -637,7 +691,8 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             if urlparse(self.path).path == "/":
-                body = PAGE.encode("utf-8")
+                page = PAGE.replace("<body>", '<body class="passive-only">', 1) if passive_only else PAGE
+                body = page.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -662,6 +717,11 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/connect":
                     service.connect(str(data.get("login", "")), str(data.get("password", "")))
                     payload = {"ok": True}
+                elif path == "/api/status":
+                    payload = service.status()
+                elif path == "/api/login":
+                    service.connect(str(data.get("login", "")), str(data.get("password", "")), remember=True)
+                    payload = service.status()
                 elif path == "/api/memorial-users":
                     payload = {"users": service.load_memorial_users(str(data.get("branch_id", "")))}
                 elif path == "/api/queue":
@@ -694,17 +754,20 @@ def make_handler(service: ReportService) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/pick-path":
                     payload = {"path": pick_path(str(data.get("kind", "folder")), str(data.get("initial", "")))}
                 elif path == "/api/passive-users":
-                    payload = {"users": service.passive_users()}
+                    payload = {"users": service.with_relogin(service.passive_users)}
                 elif path == "/api/passive-run":
-                    payload = service.run_passive_report(
+                    payload = service.with_relogin(lambda: service.run_passive_report(
                         str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
-                    )
+                    ))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "Маршрут не найден"})
                     return
                 self._json(HTTPStatus.OK, payload)
+            except (NeedLogin, AuthenticationError) as exc:
+                message = str(exc) if isinstance(exc, NeedLogin) else "Сессия АБС закончилась, войдите заново"
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": message, "need_login": True})
             except Exception as exc:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
@@ -719,6 +782,7 @@ def main() -> None:
     parser.add_argument("--insecure", action="store_true", help="Совместимый TLS-режим ABS")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--passive-only", action="store_true", help="Только вкладка «Пассив» (выпуск для сотрудников)")
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/"
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
@@ -735,7 +799,7 @@ def main() -> None:
     load_env(APP_DIR / ".env")
     service = ReportService(insecure=args.insecure)
     service.auto_connect()
-    server.RequestHandlerClass = make_handler(service)
+    server.RequestHandlerClass = make_handler(service, args.passive_only)
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
     if not args.no_browser:
         webbrowser.open(url)
