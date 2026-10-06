@@ -88,21 +88,47 @@ def _check(original: Path, written: Path, day: date, expected: dict[str, Any]) -
             raise ValueError(f"Проверка не прошла: в ячейке {address} не то значение. Книга не изменена.")
 
 
+EXCEL_TIMEOUT = 90  # секунд; неактивированный Excel может повиснуть на окне «Активируйте Office»
+
+
+def _excel_pids() -> set[int]:
+    listing = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq EXCEL.EXE", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+        errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+    ).stdout
+    return {int(line.split('","')[1]) for line in listing.splitlines() if line.startswith('"EXCEL.EXE"')}
+
+
 def _excel_write(book: Path, plan: dict[str, Any], plan_path: Path) -> None:
+    """Перенос значений самим Excel. Если Excel завис (окно активации и т.п.) — снимаем только наш Excel."""
     plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-    completed = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-File", str(EXCEL_SCRIPT), "-Book", str(book), "-Plan", str(plan_path)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
-    )
+    before = _excel_pids()
+    try:
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(EXCEL_SCRIPT), "-Book", str(book), "-Plan", str(plan_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=EXCEL_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        for pid in _excel_pids() - before:  # Excel, запущенный нами; открытые человеком книги не трогаем
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+        raise ValueError(f"Excel не ответил за {EXCEL_TIMEOUT} с (возможно, окно активации Office)") from exc
     if completed.returncode or "OK" not in completed.stdout:
         detail = completed.stderr.strip() or completed.stdout.strip() or "неизвестная ошибка Excel"
-        raise ValueError(f"Excel не смог записать лист (книга не изменена): {detail[:400]}")
+        raise ValueError(f"Excel не смог записать лист: {detail[:300]}")
 
 
-def safe_write(book: Path, day: date, data: dict[str, Any], work_dir: Path, backup_dir: Path) -> tuple[str, list[str], str]:
-    """Возвращает (имя листа, замечания, путь резервной копии)."""
+def safe_write(
+    book: Path, day: date, data: dict[str, Any], work_dir: Path, backup_dir: Path, *, writer: str = "python"
+) -> tuple[str, list[str], str]:
+    """Возвращает (имя листа, замечания, путь резервной копии).
+
+    writer="python" — книгу сохраняет openpyxl (быстро, Excel не нужен; теряются только служебные настройки
+    драйвера принтера, макет печати и формулы остаются). writer="excel" — значения переносит сам Excel;
+    если он не справился за EXCEL_TIMEOUT, автоматически пишем через Python.
+    """
     work_dir.mkdir(parents=True, exist_ok=True)
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = f"{datetime.now():%H%M%S}-{os.getpid()}"
@@ -127,9 +153,15 @@ def safe_write(book: Path, day: date, data: dict[str, Any], work_dir: Path, back
             value = calc[address].value
             expected[address] = value
             cells.append({"a": address, "v": value, "b": bool(calc[address].font.b) if has_bold else None})
-        shutil.copy2(original, result)
-        _excel_write(result, {"sheet": sheet, "template": template, "cells": cells}, plan_path)
-        _check(original, result, day, expected)
+        final = draft  # книга, сохранённая Python (openpyxl)
+        if writer == "excel":
+            try:
+                shutil.copy2(original, result)
+                _excel_write(result, {"sheet": sheet, "template": template, "cells": cells}, plan_path)
+                final = result
+            except ValueError as exc:  # завис/ошибка Excel — берём книгу, сохранённую Python
+                notes.append(f"{exc}; книга записана без Excel.")
+        _check(original, final, day, expected)
 
         ensure_free(book)  # за минуту сборки книгу могли открыть
         if os.path.getmtime(book) != os.path.getmtime(original):
@@ -138,7 +170,7 @@ def safe_write(book: Path, day: date, data: dict[str, Any], work_dir: Path, back
         shutil.copy2(original, backup)
         incoming = book.parent / f"~пассив-запись-{os.getpid()}.tmp"
         try:
-            shutil.copyfile(result, incoming)
+            shutil.copyfile(final, incoming)
             os.replace(incoming, book)  # подмена одним действием: на диске всегда или старая, или новая книга целиком
         except PermissionError as exc:
             raise ValueError(BUSY.format(name=book.name)) from exc

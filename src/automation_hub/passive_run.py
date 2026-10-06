@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,34 +23,24 @@ from .passive_safe import ensure_free, has_day_sheet, safe_write
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
 def income_cells(client: Any, template: Path, day: datetime, work_dir: Path) -> dict[str, float]:
-    """Значения ячеек D1:F1 (курсы) и I95..I105 (доходы за обнал./п\\п/сейфы) на дату листа.
+    """Курсы (D1:F1) и доходы за обнал./п\\п/сейфы (I95..I105) — как есть из отчёта по шаблону вал.xlsx на дату листа.
 
-    Курсы и «с 01.01» — отчёт по шаблону вал.xlsx на дату листа; «с начала месяца» — разница
-    «с 01.01» на дату листа и на последний день прошлого месяца (не зависит от банковского дня АБС).
+    Ничего не пересчитываем: формулы (с начала месяца/года по дату отчёта) задаёт сам шаблон.
     """
     import openpyxl
 
     if not template.is_file():
-        raise ValueError(f"Нет шаблона {template}")
-
-    def report(on: datetime) -> Any:
-        path = client.generate_template_report(template, on.strftime("%d.%m.%Y"), work_dir).path
-        return openpyxl.load_workbook(path, data_only=True).worksheets[0]
-
-    def number(sheet: Any, cell: str) -> float:
+        raise ValueError(f"Нет шаблона {template}. Укажите его в настройках («Шаблон курсов и доходов»).")
+    path = client.generate_template_report(template, day.strftime("%d.%m.%Y"), work_dir).path
+    book = openpyxl.load_workbook(path, data_only=True)
+    sheet = book.worksheets[0]
+    cells: dict[str, float] = {}
+    for source, target in (("B2", "D1"), ("C2", "E1"), ("D2", "F1"), ("B3", "I95"), ("B5", "I97"),
+                           ("B7", "I99"), ("B9", "I101"), ("B11", "I103"), ("B13", "I105")):
         try:
-            return float(sheet[cell].value)
+            cells[target] = float(sheet[source].value)
         except (TypeError, ValueError):
-            return 0.0
-
-    today = report(day)
-    month_start_minus_one = report(day.replace(day=1) - timedelta(days=1))
-    cells = {"D1": number(today, "B2"), "E1": number(today, "C2"), "F1": number(today, "D2")}
-    # (строка «с начала года» шаблона, ячейка листа «с начала месяца», ячейка листа «с 01.01»)
-    for source, month_target, year_target in (("B5", "I95", "I97"), ("B9", "I99", "I101"), ("B13", "I103", "I105")):
-        year_now = number(today, source)
-        cells[year_target] = year_now
-        cells[month_target] = round(year_now - number(month_start_minus_one, source), 2)
+            cells[target] = 0.0
     return cells
 
 
@@ -65,6 +56,14 @@ def run_passive(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Формирует лист за день по настройкам. memorial_fields(user_id, day_text) → поля формы мемориального ордера."""
+    started = last = time.monotonic()
+
+    def step(name: str) -> None:  # время шагов — в app.log, чтобы видеть, что медленно на конкретном ПК
+        nonlocal last
+        now = time.monotonic()
+        print(f"[Пассив {day_text}] {name}: {now - last:.1f} с (всего {now - started:.1f} с)", flush=True)
+        last = now
+
     day = datetime.strptime(day_text, "%d.%m.%Y")
     rules = settings["rules"]
     paths = resolve_paths(settings, app_dir)
@@ -83,6 +82,7 @@ def run_passive(
                            "(Остальные листы не трогаются, перед записью делается резервная копия.)"}
 
     data: dict[str, Any] = {} if skip_vu else {"block1": read_vu(str(vu_path), rules["vu_threshold"])}  # skip_vu — только для тестов
+    step("проверка книги и файл «ву»")
 
     osv = client.execute_report(
         "TurnoverBalanceSheetByAccountsReport",
@@ -98,6 +98,7 @@ def run_passive(
         fallback_name="osv",
     )
     data["balances"] = balances_from_xls(str(osv.path), rules)
+    step("остатки (ведомость АБС)")
 
     items = client.list_clearing_gross(day_text)
     blocks = clearing_blocks(items, rules)
@@ -105,6 +106,7 @@ def run_passive(
     data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
     data["requests"] = top_requests(blocks["incoming"], rules["requests_top"])  # клиент снимет завтра
     data["internal"] = []  # внутренние проплаты вписывает человек в готовый лист; здесь только очищаем вчерашние
+    step("клиринг/гросс")
 
     cash_fields = {
         "FileFormat.Value": "", "Branch.All": "False", "Branch.Value": rules["branch_id"], "Office.All": "False",
@@ -115,6 +117,7 @@ def run_passive(
     cash_out = cash_lines(str(client.execute_report("CashWithdrawalJournalReport", cash_fields, work_dir, fallback_name="cash_out").path), rules)
     rko_names = [person["name"] for person in settings["rko"]]
     data["cash_in"], data["cash_out"] = cash_block(cash_in, rko_names, rules), cash_block(cash_out, rko_names, rules)
+    step("кассовые журналы")
 
     rko = rko_counts(items, cash_in + cash_out, rko_names, rules)
     users = {user.name: user.user_id for user in client.list_memorial_order_users(rules["branch_id"])}
@@ -126,6 +129,7 @@ def run_passive(
             memorial_action, memorial_fields(users[person["name"]], day_text), work_dir, fallback_name="mo_" + person["name"]
         )
         oka[person["name"]] = memorial_order_count(str(report.path))
+    step("мемориальные ордера ОКА")
     data["employees"] = {
         "rko": [{"label": person["label"], "count": rko[person["name"]]} for person in settings["rko"]],
         "oka": [{"label": person["label"], "count": oka[person["name"]]} for person in settings["oka"]],
@@ -133,8 +137,10 @@ def run_passive(
 
     # курсы и доходы: отчёт по шаблону вал.xlsx (см. income_cells)
     data["cells"] = income_cells(client, Path(paths["rates_template"]), day, work_dir)
+    step("курсы и доходы (шаблон)")
 
-    sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir)
+    sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir, writer=rules.get("writer", "python"))
+    step("запись книги")
     if rules.get("open_after", True):
         try:
             os.startfile(book)  # noqa: S606 — открыть готовую книгу в Excel на новом листе
