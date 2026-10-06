@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from copy import copy
 import shutil
 import subprocess
 from datetime import date, datetime
@@ -57,6 +58,76 @@ def create_month_book(prev: Path, book: Path, work_dir: Path) -> None:
         for temp in (draft, incoming):
             if temp.exists():
                 temp.unlink()
+
+
+def _copy_sheet(src: Any, dst: Any) -> None:
+    """Лист целиком в другую книгу: значения и формулы как есть, оформление, объединения, размеры, макет печати."""
+    for (row, col), cell in src._cells.items():  # noqa: SLF001
+        new = dst.cell(row=row, column=col, value=cell.value)
+        if cell.has_style:
+            new.font, new.border, new.fill = copy(cell.font), copy(cell.border), copy(cell.fill)
+            new.number_format, new.alignment, new.protection = cell.number_format, copy(cell.alignment), copy(cell.protection)
+    for merged in src.merged_cells.ranges:
+        dst.merge_cells(str(merged))
+    for key, dim in src.column_dimensions.items():
+        target = dst.column_dimensions[key]
+        target.width, target.hidden, target.min, target.max = dim.width, dim.hidden, dim.min, dim.max
+    for key, dim in src.row_dimensions.items():
+        dst.row_dimensions[key].height, dst.row_dimensions[key].hidden = dim.height, dim.hidden
+    dst.page_setup.orientation, dst.page_setup.paperSize = src.page_setup.orientation, src.page_setup.paperSize
+    dst.page_setup.fitToWidth, dst.page_setup.fitToHeight, dst.page_setup.scale = (
+        src.page_setup.fitToWidth, src.page_setup.fitToHeight, src.page_setup.scale)
+    dst.sheet_properties.pageSetUpPr = copy(src.sheet_properties.pageSetUpPr)
+    dst.page_margins, dst.print_options = copy(src.page_margins), copy(src.print_options)
+    if src.print_area:
+        dst.print_area = src.print_area
+    dst.sheet_view.zoomScale, dst.sheet_view.showGridLines = src.sheet_view.zoomScale, src.sheet_view.showGridLines
+    dst.freeze_panes = src.freeze_panes
+
+
+def copy_to_book(book: Path, sheet: str, target: Path, work_dir: Path, backup_dir: Path) -> None:
+    """Копирует готовый лист дня из книги «пассив» в другую книгу (Actpass). Лист с тем же именем там заменяется,
+    остальные листы проверяются до ячейки; запись — как у пассива: копия → проверка → резервная копия → подмена."""
+    ensure_free(target)
+    stamp = f"{datetime.now():%H%M%S}-{os.getpid()}"
+    original = work_dir / f"~исходная {stamp} {target.name}"
+    draft = work_dir / f"~копия {stamp} {target.name}"
+    try:
+        shutil.copy2(target, original)
+        source = openpyxl.load_workbook(book)
+        src = next(ws for ws in source.worksheets if ws.title.strip() == sheet)
+        wb = openpyxl.load_workbook(original)
+        old = [ws for ws in wb.worksheets if ws.title.strip() == sheet]
+        index = wb.index(old[0]) if old else len(wb.worksheets)
+        for ws in old:
+            wb.remove(ws)
+        _copy_sheet(src, wb.create_sheet(sheet, index))
+        wb.save(draft)
+        _check(original, draft, datetime.strptime(sheet, "%d%m%Y").date(), {})
+        copied = next(ws for ws in openpyxl.load_workbook(draft).worksheets if ws.title == sheet)
+        want, got = _values(src), _values(copied)
+        if want.keys() != got.keys() or any(not _same(want[key], got[key]) for key in want):
+            raise ValueError("лист скопировался не полностью, книга не изменена")
+        ensure_free(target)
+        if os.path.getmtime(target) != os.path.getmtime(original):
+            raise ValueError("книгу изменили во время копирования, нажмите «Сформировать» ещё раз")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(original, backup_dir / f"{target.stem} {datetime.now():%Y-%m-%d %H-%M-%S}{target.suffix}")
+        incoming = target.parent / f"~actpass-запись-{os.getpid()}.tmp"
+        try:
+            shutil.copyfile(draft, incoming)
+            os.replace(incoming, target)
+        except PermissionError as exc:
+            raise ValueError(BUSY.format(name=target.name)) from exc
+        finally:
+            if incoming.exists():
+                incoming.unlink()
+    finally:
+        for temp in (original, draft):
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def has_day_sheet(book: Path, day: date) -> bool:

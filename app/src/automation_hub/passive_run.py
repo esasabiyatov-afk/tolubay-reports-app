@@ -19,7 +19,7 @@ from .passive import (
     top_requests,
 )
 from .passive_settings import resolve_paths
-from .passive_safe import create_month_book, ensure_free, has_day_sheet, safe_write
+from .passive_safe import copy_to_book, create_month_book, ensure_free, has_day_sheet, safe_write
 
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
@@ -28,6 +28,15 @@ def book_path(paths: dict[str, str], year: int, month: int) -> Path:
     folder = Path(paths["books_dir"])
     folder = folder.with_name(re.sub(r"20\d\d", str(year), folder.name))
     return folder / paths["book_file"].format(month=MONTHS[month - 1])
+
+
+def find_book(folder: Path, name: str) -> Path | None:
+    """Книга по имени без учёта лишних пробелов и регистра: «Actpass  октябрь.xlsx», «Actpass  июль .xlsx»."""
+    def norm(text: str) -> str:
+        return " ".join(re.sub(r"\s*\.xlsx$", ".xlsx", text, flags=re.I).split()).casefold()
+
+    wanted = norm(name)
+    return next((p for p in folder.glob("*.xlsx") if not p.name.startswith("~") and norm(p.name) == wanted), None)
 
 
 def income_cells(client: Any, template: Path, day: datetime, work_dir: Path) -> dict[str, float]:
@@ -153,6 +162,18 @@ def run_passive(
 
     sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir, writer=rules.get("writer", "python"))
     step("запись книги")
+    if paths.get("actpass_file"):
+        actpass_name = str(paths["actpass_file"]).format(month=MONTHS[day.month - 1])
+        actpass = find_book(book.parent, actpass_name)
+        if actpass is None:
+            notes.append(f"Книги «{actpass_name}» нет в папке — лист в Actpass не скопирован.")
+        else:
+            try:
+                copy_to_book(book, sheet, actpass, work_dir, backup_dir)
+                notes.append(f"Лист скопирован в «{actpass.name}».")
+            except Exception as exc:  # noqa: BLE001 — пассив уже записан; про Actpass только предупреждаем
+                notes.append(f"Лист в «{actpass.name}» не скопирован: {exc}")
+        step("копия в Actpass")
     if rules.get("open_after", True):
         try:
             os.startfile(book)  # noqa: S606 — открыть готовую книгу в Excel на новом листе
