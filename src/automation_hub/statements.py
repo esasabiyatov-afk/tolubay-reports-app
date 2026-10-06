@@ -16,7 +16,9 @@ from typing import Any
 PRINT_SCRIPT = Path(__file__).with_name("print_images.ps1")
 FOOTER = "Дата печати"  # подвал сводной выписки внизу страницы — не считается содержимым
 HALF_GAP = 6  # пт: запас под линию отреза
-INTERNAL_GROUP_PREFIX = "20"  # счёт-корреспондент клиента банка (группа 20…: физ. и юр. лица) = перевод между клиентами; 21199 транзит и 60603 комиссия — нет
+# Балансовые группы счетов клиентов (юр. и физ. лица): счёт-корреспондент из них = перевод между клиентами банка.
+# Меняются на вкладке «Выписки»; 21199 (транзит гросс/клиринг), 60603 (комиссия), 10001 (касса) сюда не входят.
+TRANSFER_GROUPS = ["20002", "20003", "20004", "20507", "20201", "20202", "20203", "20204", "20212", "20303", "20512"]
 
 
 def _osv(client: Any, rules: dict[str, Any], groups: list[str], start: str, end: str, work: Path) -> list[dict[str, Any]]:
@@ -207,7 +209,7 @@ def printers() -> dict[str, Any]:
 
 def run_statements(
     client: Any, *, rules: dict[str, Any], groups: list[str], clients: list[dict[str, Any]], day_text: str,
-    printer: str, preview: Path | None = None,
+    printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None,
 ) -> dict[str, Any]:
     """Выписки и платёжки за день по клиентам шаблона ([{name, accounts}]). preview — не печатать, а сохранить PDF туда."""
     import pymupdf as fitz
@@ -215,6 +217,7 @@ def run_statements(
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     owner = {str(a).strip(): c["name"] for c in clients for a in c.get("accounts", []) if str(a).strip()}
     wanted = set(owner)
+    transfer_groups = {g.strip() for g in (transfer_groups or TRANSFER_GROUPS) if g.strip()}
     if not wanted:
         raise ValueError("Выберите клиентов (или шаблон)")
     work = Path(tempfile.mkdtemp(prefix="tolubay-vypiski-"))
@@ -236,7 +239,7 @@ def run_statements(
                 spravka = client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work)
                 pieces += _pieces(spravka)
                 for row in statement_rows(spravka):  # строка справки: № док, дата, счёт-корреспондент
-                    if row["corr"][3:8].startswith(INTERNAL_GROUP_PREFIX):
+                    if row["corr"][3:8] in transfer_groups:
                         found = [t for t in client.find_transactions(row["date"], document_no=row["doc"])
                                  if {str(t.get("DebetAccount") or "").strip(), str(t.get("CreditAccount") or "").strip()}
                                  == {item["account"], row["corr"]}]

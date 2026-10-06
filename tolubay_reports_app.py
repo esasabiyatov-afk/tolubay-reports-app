@@ -24,7 +24,7 @@ if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
-from automation_hub.statements import load_clients, printers, run_statements  # noqa: E402
+from automation_hub.statements import TRANSFER_GROUPS, load_clients, printers, run_statements  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     AuthenticationError,
@@ -312,7 +312,8 @@ class ReportService:
             except ValueError as exc:
                 raise ValueError(f"Файл {STATEMENTS_FILE.name} повреждён: {exc}") from exc
         groups = data.get("groups") or load_settings(PASSIVE_SETTINGS_FILE)["rules"]["client_groups"]
-        return {"groups": [str(g) for g in groups], "templates": data.get("templates") or {}}
+        return {"groups": [str(g) for g in groups], "transfer_groups": [str(g) for g in data.get("transfer_groups") or TRANSFER_GROUPS],
+                "templates": data.get("templates") or {}}
 
     def _statements_write(self, data: dict[str, Any]) -> None:
         temp = STATEMENTS_FILE.with_suffix(".tmp")
@@ -352,12 +353,20 @@ class ReportService:
         self._statements_write(data)
         return data
 
-    def statements_run(self, day_text: str, clients: list[dict[str, Any]], printer: str, preview: bool) -> dict[str, Any]:
+    def statements_run(self, day_text: str, clients: list[dict[str, Any]], printer: str, preview: bool,
+                       transfer_groups: list[str]) -> dict[str, Any]:
         rules = load_settings(PASSIVE_SETTINGS_FILE)["rules"]
+        data = self._statements_data()
+        transfer_groups = [g.strip() for g in transfer_groups if g.strip()]
+        if not transfer_groups:
+            raise ValueError("Укажите балансовые группы счетов клиентов для переводов")
+        if transfer_groups != data["transfer_groups"]:
+            data["transfer_groups"] = transfer_groups
+            self._statements_write(data)
         target = Path(tempfile.gettempdir()) / "tolubay-vypiski-preview.pdf" if preview else None
         result = self.with_relogin(lambda: run_statements(
-            self.require_client(), rules=rules, groups=self._statements_data()["groups"], clients=clients,
-            day_text=day_text.strip(), printer=printer, preview=target,
+            self.require_client(), rules=rules, groups=data["groups"], clients=clients,
+            day_text=day_text.strip(), printer=printer, preview=target, transfer_groups=transfer_groups,
         ))
         if target is not None and result.get("pages"):
             self.statements_preview = target.read_bytes()
@@ -657,9 +666,10 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px"></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <div class="two"><section><h2>Настройка шаблона</h2><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups"></label>
 <div class="row" style="margin-top:6px"><button onclick="stLoadClients()">Загрузить клиентов из АБС</button></div>
+<label>Группы счетов клиентов для переводов (счёт-корреспондент в справке)<input id="st_tgroups"></label>
 <label>Название шаблона<input id="st_name" placeholder="Например: Забирают выписки"></label>
 <div class="row" style="margin-top:6px"><button onclick="stSave()"><b>Сохранить шаблон</b></button><button onclick="stDelete()">Удалить шаблон</button></div>
-<p class="note">Печатается по клиентам с движением за день: сводная выписка по их счетам верхняя копия платёжки каждого перевода гросс/клиринг и платёжка каждого перевода на счёт другого клиента банка (опердневник, кредит на группу 20…). Половинки — по две на лист, с линией отреза.</p></section>
+<p class="note">Печатается по клиентам с движением за день: сводная выписка по их счетам верхняя копия платёжки каждого перевода гросс/клиринг и платёжка каждого перевода с/на счёт другого клиента банка (строка справки, где счёт-корреспондент из групп ниже → проводка в опердневнике). Половинки — по две на лист, с линией отреза.</p></section>
 <section><h2>Клиенты <span id="st_count" class="note"></span></h2><input id="st_filter" placeholder="Поиск клиента" oninput="stRender()"><div id="st_clients" class="users"></div></section></div></div>
 <div id="tab_passive" class="hidden"><section><h2>Пассив</h2><div class="row"><label>Дата<input id="passive_date"></label><button onclick="runPassive()"><b>Сформировать Пассив</b></button><span id="passive_result" class="note"></span></div>
 <p class="note">Всё берётся из АБС и файла «ву» само. Заявки: два самых крупных поступления через корсчёт. Внутренние проплаты и «неработающие системы» впишите в готовый лист.</p></section>
@@ -707,7 +717,7 @@ const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
 let stClients=[],stSel={},stTemplates={},stLoaded=false;
-async function stInit(){if(stLoaded)return;stLoaded=true;document.getElementById('st_date').value=today();try{let x=await api('/api/statements-state');stTemplates=x.templates;document.getElementById('st_groups').value=x.groups.join(', ');let p=document.getElementById('st_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;let saved=null;try{saved=localStorage.getItem('st_printer')}catch(e){}if(saved&&x.printers.includes(saved))p.value=saved;stFillTemplates()}catch(e){stMsg(e.message,'error')}}
+async function stInit(){if(stLoaded)return;stLoaded=true;document.getElementById('st_date').value=today();try{let x=await api('/api/statements-state');stTemplates=x.templates;document.getElementById('st_groups').value=x.groups.join(', ');document.getElementById('st_tgroups').value=x.transfer_groups.join(', ');let p=document.getElementById('st_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;let saved=null;try{saved=localStorage.getItem('st_printer')}catch(e){}if(saved&&x.printers.includes(saved))p.value=saved;stFillTemplates()}catch(e){stMsg(e.message,'error')}}
 function stMsg(t,c='note'){let e=document.getElementById('st_result');e.className=c;e.textContent=t}
 function stFillTemplates(sel){let s=document.getElementById('st_tpl');s.innerHTML='';let names=Object.keys(stTemplates);names.forEach(n=>s.add(new Option(n,n)));if(!names.length)s.add(new Option('— шаблонов пока нет —',''));if(sel)s.value=sel;stPickTemplate()}
 function stPickTemplate(){let n=v('st_tpl'),t=stTemplates[n];if(!t)return;document.getElementById('st_name').value=n;stSel={};for(const c of t)stSel[c.name]=c.accounts;let known=new Set(stClients.map(c=>c.name));stClients=[...stClients,...t.filter(c=>!known.has(c.name))];stRender()}
@@ -717,7 +727,7 @@ function stChosen(){return Object.entries(stSel).map(([name,accounts])=>({name,a
 async function stLoadClients(){try{stMsg('Загружаю клиентов из АБС (ведомость с начала года)…');let x=await api('/api/statements-clients',{groups:v('st_groups').split(/[,;\s]+/).filter(Boolean)});let fresh=new Map(x.clients.map(c=>[c.name,c]));for(const n in stSel)if(fresh.has(n))stSel[n]=fresh.get(n).accounts;stClients=x.clients.concat(stClients.filter(c=>!fresh.has(c.name)&&stSel[c.name]));stRender();stMsg('Клиентов: '+x.clients.length)}catch(e){stMsg(e.message,'error')}}
 async function stSave(){try{let n=v('st_name');let x=await api('/api/statements-template-save',{name:n,clients:stChosen()});stTemplates=x.templates;stFillTemplates(n);stMsg('Шаблон «'+n+'» сохранён','ok')}catch(e){stMsg(e.message,'error')}}
 async function stDelete(){let n=v('st_tpl');if(!n||!confirm('Удалить шаблон «'+n+'»?'))return;try{let x=await api('/api/statements-template-delete',{name:n});stTemplates=x.templates;stFillTemplates();stMsg('Шаблон удалён','ok')}catch(e){stMsg(e.message,'error')}}
-async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. — выписок '+x.statements+', платёжек гросс/клиринг '+x.payments+', внутренних переводов '+x.internal+' (клиентов: '+x.clients+').'+(x.quiet.length?' Без движения: '+x.quiet.length+' — '+x.quiet.join(', '):'');stMsg(t,'ok');if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
+async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview,transfer_groups:v('st_tgroups').split(/[,;\s]+/).filter(Boolean)});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. — выписок '+x.statements+', платёжек гросс/клиринг '+x.payments+', внутренних переводов '+x.internal+' (клиентов: '+x.clients+').'+(x.quiet.length?' Без движения: '+x.quiet.length+' — '+x.quiet.join(', '):'');stMsg(t,'ok');if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
 function showTab(n){if(n==='statements')stInit();for(const t of ['memorial','passive','statements']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -901,7 +911,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.statements_template_delete(str(data.get("name", "")))
                 elif path == "/api/statements-run":
                     payload = service.statements_run(str(data.get("date", "")), data.get("clients", []),
-                                                     str(data.get("printer", "")), bool(data.get("preview", False)))
+                                                     str(data.get("printer", "")), bool(data.get("preview", False)),
+                                                     [str(g) for g in data.get("transfer_groups", [])])
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
