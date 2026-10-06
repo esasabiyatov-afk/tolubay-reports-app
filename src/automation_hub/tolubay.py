@@ -850,8 +850,10 @@ class TolubayClient:
             raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
         return [t for t in payload["Transactions"] if isinstance(t, dict)]
 
-    def transaction_document_pdf(self, transaction: dict[str, Any], output_dir: Path, kind: str = "Платежное поручение") -> Path:
-        """Кнопка «Документ» опердневника по проводке: PDF платёжного поручения."""
+    def transaction_document_pdf(
+        self, transaction: dict[str, Any], output_dir: Path, kinds: tuple[str, ...] = ("Платежное поручение", "Мемориальный ордер"),
+    ) -> Path:
+        """Кнопка «Документ» опердневника по проводке: первый найденный из kinds (iBank даёт платёжку, ручная проводка — ордер)."""
         def flat(value: Any, prefix: str) -> dict[str, Any]:  # как jQuery.param: Currency[ID]=417
             if isinstance(value, dict):
                 return {k: v for key, item in value.items() for k, v in flat(item, f"{prefix}[{key}]" if prefix else key).items()}
@@ -860,9 +862,11 @@ class TolubayClient:
         result = self._general_book_post(GENERAL_BOOK_PRINT, flat(transaction, ""))
         if result.get("State"):
             raise ProtocolError(str(result.get("Message") or "АБС не выдала документ проводки"))
-        document = next((d for d in result.get("Documents") or [] if kind.casefold() in str(d.get("FileName", "")).casefold()), None)
+        documents = result.get("Documents") or []
+        document = next((d for kind in kinds for d in documents if kind.casefold() in str(d.get("FileName", "")).casefold()), None)
         if document is None:
-            raise ProtocolError(f"В документах проводки {str(transaction.get('DocumentNo', '')).strip()} нет «{kind}»")
+            names = ", ".join(str(d.get("FileName", "")) for d in documents) or "нет документов"
+            raise ProtocolError(f"проводка {str(transaction.get('DocumentNo', '')).strip()}: нет платёжки/ордера ({names})")
         body, _, _ = self._request("GET", document["Url"])
         if not body.startswith(b"%PDF"):
             raise ProtocolError("Документ проводки пришёл не в PDF")

@@ -13,6 +13,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from .tolubay import ProtocolError
+
 PRINT_SCRIPT = Path(__file__).with_name("print_images.ps1")
 FOOTER = "Дата печати"  # подвал сводной выписки внизу страницы — не считается содержимым
 HALF_GAP = 6  # пт: запас под линию отреза
@@ -232,6 +234,7 @@ def run_statements(
             if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
                 transfers.setdefault(owner[account], []).append(t)
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
+        notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
         pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки по его счетам, затем платёжки его переводов
         for name in sorted(set(moved) | set(transfers), key=str.casefold):
             documents: list[Path] = []
@@ -243,17 +246,25 @@ def run_statements(
                         found = [t for t in client.find_transactions(row["date"], document_no=row["doc"])
                                  if {str(t.get("DebetAccount") or "").strip(), str(t.get("CreditAccount") or "").strip()}
                                  == {item["account"], row["corr"]}]
+                        if not found:
+                            notes.append(f"{name}: проводка № {row['doc']} не найдена в опердневнике")
                         for t in found[:1]:
-                            internal.setdefault(name, []).append(t)
-                            documents.append(client.transaction_document_pdf(t, work))
+                            try:
+                                documents.append(client.transaction_document_pdf(t, work))
+                                internal.setdefault(name, []).append(t)
+                            except (ProtocolError, ValueError) as exc:  # один документ не должен срывать всю печать
+                                notes.append(f"{name}: {exc}")
             for t in sorted(transfers.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
-                pieces += _pieces(client.payment_order_pdf(t, work), top_half=True)
+                try:
+                    pieces += _pieces(client.payment_order_pdf(t, work), top_half=True)
+                except (ProtocolError, ValueError) as exc:
+                    notes.append(f"{name}: перевод {t.get('PaymentID')}: {exc}")
             for document in documents:
                 pieces += _pieces(document)
         active = set(moved) | set(transfers)
         summary = {"statements": sum(len(v) for v in moved.values()), "payments": sum(len(v) for v in transfers.values()),
                    "internal": sum(len(v) for v in internal.values()),
-                   "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active)}
+                   "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active), "notes": notes}
         if not pieces:
             return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."}
         out = fitz.open()
