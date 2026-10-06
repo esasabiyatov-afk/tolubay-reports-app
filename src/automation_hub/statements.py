@@ -1,0 +1,228 @@
+﻿"""Вкладка «Выписки»: клиенты из шаблона → сводные выписки по счетам с движением за день и платёжки их переводов.
+
+Всё печатается из PDF без Excel: половинки (короткая выписка, одна копия платёжки) собираются по две на лист А4
+с линией отреза посередине. Скачанные файлы — во временной папке и удаляются сразу после сборки.
+"""
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+PRINT_SCRIPT = Path(__file__).with_name("print_images.ps1")
+FOOTER = "Дата печати"  # подвал сводной выписки внизу страницы — не считается содержимым
+HALF_GAP = 6  # пт: запас под линию отреза
+
+
+def _osv(client: Any, rules: dict[str, Any], groups: list[str], start: str, end: str, work: Path) -> list[dict[str, Any]]:
+    """Счета из оборотно-сальдовой ведомости: номер, название, валюта, есть ли обороты за период."""
+    import xlrd
+
+    path = client.execute_report(
+        "TurnoverBalanceSheetByAccountsReport",
+        {
+            "Branch.All": "True", "Branch.Value": rules["branch_id"], "Office.All": "False", "Office.Value": rules["office_id"],
+            "Currency.All": "True", "Currency.Value": rules["currency_id"], "BalanceGroups.Value": ",".join(groups),
+            "AccountGroups.Value": "", "IncludeFinalTurnovers.Value": "false", "IncludeSummariesByAllAccounts.Value": "",
+            "DisplayCalculationsInNationalCurrency.Value": "false",
+            "Period.StartDate": start, "Period.EndDate": end, "Value": "XLS",
+        },
+        work,
+        fallback_name="osv",
+    ).path
+    sheet = xlrd.open_workbook(str(path)).sheet_by_index(0)
+    header = " ".join(str(c.value) for index in range(min(sheet.nrows, 10)) for c in sheet.row(index))
+    if "Обороты" not in header or "Дебет" not in header:
+        raise ValueError("Ведомость АБС изменила формат: не найдены колонки «Обороты / Дебет / Кредит»")
+    accounts = []
+    for index in range(sheet.nrows):
+        row = [cell.value for cell in sheet.row(index)]
+        number = str(row[0]).strip()
+        if len(number) >= 15 and number[:4].isdigit() and str(row[2]).strip():
+            moved = any(isinstance(row[col], float) and abs(row[col]) > 0.004 for col in (5, 6))
+            accounts.append({"account": number, "name": client_name(str(row[2])), "moved": moved})
+    return accounts
+
+
+def client_name(account_name: str) -> str:
+    """«ОсОО "Хаустер Трейдинг", Расчетный счет для коммерческих организаций, KGS» → «ОсОО "Хаустер Трейдинг"»."""
+    parts = [p.strip() for p in " ".join(account_name.split()).split(",")]
+    if len(parts) >= 3 and re.fullmatch(r"[A-Z]{3}", parts[-1]) and re.search(r"сч[её]т", parts[-2], re.I):
+        parts = parts[:-2]
+    return ", ".join(parts)
+
+
+def load_clients(client: Any, rules: dict[str, Any], groups: list[str], day: date) -> list[dict[str, Any]]:
+    """Клиенты для списка с галочками: все счета групп с остатком или движением с начала года."""
+    with tempfile.TemporaryDirectory(prefix="tolubay-") as work:
+        accounts = _osv(client, rules, groups, f"01.01.{day.year}", day.strftime("%d.%m.%Y"), Path(work))
+    clients: dict[str, list[str]] = {}
+    for item in accounts:
+        clients.setdefault(item["name"], [])
+        if item["account"] not in clients[item["name"]]:
+            clients[item["name"]].append(item["account"])
+    return [{"name": name, "accounts": accounts} for name, accounts in sorted(clients.items(), key=lambda kv: kv[0].casefold())]
+
+
+def _content_bottom(page: Any) -> float:
+    """Нижняя граница содержимого страницы (без подвала «Дата печати…»)."""
+    import pymupdf as fitz
+
+    box = fitz.Rect()
+    for block in page.get_text("blocks"):
+        if not str(block[4]).strip().startswith(FOOTER):
+            box |= fitz.Rect(block[:4])
+    for drawing in page.get_drawings():
+        box |= drawing["rect"]
+    return box.y1 if not box.is_empty else 0.0
+
+
+MIN_SCALE = 0.85  # чуть длиннее половины — ужимаем до 85%, чтобы влезло в половинку
+
+
+def _second_copy_top(page: Any) -> float | None:
+    """Платёжка — две одинаковые копии на листе: где начинается вторая (повтор первой строки текста)."""
+    blocks = sorted((b for b in page.get_text("blocks") if str(b[4]).strip()), key=lambda b: (b[1], b[0]))
+    if not blocks:
+        return None
+    first = str(blocks[0][4]).strip()
+    again = [b[1] for b in blocks[1:] if str(b[4]).strip() == first and b[1] > page.rect.height / 4]
+    return min(again) if again else None
+
+
+def _pieces(pdf: Path, *, top_half: bool = False) -> list[tuple[Any, Any, bool]]:
+    """Куски для печати: (страница, область, половинка ли). top_half — только верхняя копия платёжки."""
+    import pymupdf as fitz
+
+    doc = fitz.open(pdf)
+    result = []
+    for page in doc:
+        half = page.rect.height / 2
+        if top_half:
+            cut = _second_copy_top(page) or half
+            result.append((page, fitz.Rect(0, 0, page.rect.width, min(cut - 2, page.rect.height)), True))
+            continue
+        bottom = _content_bottom(page) + 4
+        if len(doc) == 1 and bottom * MIN_SCALE <= half - HALF_GAP:
+            result.append((page, fitz.Rect(0, 0, page.rect.width, bottom), True))
+        else:
+            result.append((page, page.rect, False))
+    return result
+
+
+def _place(sheet: Any, page: Any, clip: Any, top: float) -> None:
+    """Кусок — в половину листа начиная с top: по ширине как есть, а если длинноват — ужать пропорционально."""
+    import pymupdf as fitz
+
+    room = sheet.rect.height / 2 - HALF_GAP
+    scale = min(1.0, room / clip.height)
+    width, height = clip.width * scale, clip.height * scale
+    left = (sheet.rect.width - width) / 2
+    sheet.show_pdf_page(fitz.Rect(left, top, left + width, top + height), page.parent, page.number, clip=clip)
+
+
+def compose(pieces: list[tuple[Any, Any, bool]], out: Any) -> int:
+    """Раскладывает куски на листы А4 (ориентация — по исходной странице): половинки по две, с линией отреза."""
+    pending: Any = None  # лист, у которого занята только верхняя половина
+    for page, clip, is_half in pieces:
+        width, height = page.rect.width, page.rect.height
+        if is_half:
+            if pending is not None and (pending.rect.width, pending.rect.height) == (width, height):
+                _place(pending, page, clip, height / 2 + HALF_GAP)
+                pending = None
+                continue
+            sheet = out.new_page(width=width, height=height)
+            _place(sheet, page, clip, 0)
+            sheet.draw_line((20, height / 2), (width - 20, height / 2), color=(0.5, 0.5, 0.5), width=0.6, dashes="[4 4] 0")
+            pending = sheet
+        else:
+            pending = None
+            out.new_page(width=width, height=height).show_pdf_page(page.rect, page.parent, page.number)
+    return len(out)
+
+
+def print_pdf(pdf: Path, printer: str, work: Path) -> None:
+    """Печать без Excel и без программы для PDF: страницы рисуются в картинки 300 dpi и уходят на принтер."""
+    import pymupdf as fitz
+
+    images = []
+    for page in fitz.open(pdf):
+        image = work / f"page-{page.number + 1:03}.png"
+        page.get_pixmap(dpi=300).save(str(image))
+        images.append(str(image))
+    listing = work / "pages.txt"
+    listing.write_text("\n".join(images), encoding="utf-8")
+    completed = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PRINT_SCRIPT),
+         "-List", str(listing), "-Printer", printer, "-Title", pdf.stem],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+    )
+    if completed.returncode or "OK" not in completed.stdout:
+        raise ValueError(f"Печать не удалась: {(completed.stderr or completed.stdout).strip()[:300]}")
+
+
+def printers() -> dict[str, Any]:
+    script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Drawing; $d=(New-Object System.Drawing.Printing.PrinterSettings).PrinterName;"
+              "[System.Drawing.Printing.PrinterSettings]::InstalledPrinters | % { ($(if($_ -eq $d){'*'}else{' '})) + $_ }")
+    out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                         text=True, encoding="utf-8", errors="replace", timeout=60,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False).stdout
+    names = [line[1:] for line in out.splitlines() if line.strip()]
+    default = next((line[1:] for line in out.splitlines() if line.startswith("*")), names[0] if names else "")
+    return {"printers": names, "default": default}
+
+
+def run_statements(
+    client: Any, *, rules: dict[str, Any], groups: list[str], clients: list[dict[str, Any]], day_text: str,
+    printer: str, preview: Path | None = None,
+) -> dict[str, Any]:
+    """Выписки и платёжки за день по клиентам шаблона ([{name, accounts}]). preview — не печатать, а сохранить PDF туда."""
+    import pymupdf as fitz
+
+    day = datetime.strptime(day_text, "%d.%m.%Y").date()
+    owner = {str(a).strip(): c["name"] for c in clients for a in c.get("accounts", []) if str(a).strip()}
+    wanted = set(owner)
+    if not wanted:
+        raise ValueError("Выберите клиентов (или шаблон)")
+    work = Path(tempfile.mkdtemp(prefix="tolubay-vypiski-"))
+    try:
+        moved: dict[str, list[str]] = {}
+        for item in _osv(client, rules, groups, day_text, day_text, work):
+            if item["account"] in wanted and item["moved"]:
+                moved.setdefault(owner[item["account"]], []).append(item["account"])
+        transfers = [t for t in client.list_clearing_gross(day)
+                     if str(t.get("AccountNo") or "").strip() in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]]
+        statement_pieces, payment_pieces = [], []
+        for name, numbers in sorted(moved.items(), key=lambda kv: kv[0].casefold()):
+            pdf = client.execute_report("AccountsStatementReport", {
+                "AccountNos.Value": ",".join(numbers), "Period.StartDate": day_text, "Period.EndDate": day_text,
+                "Currency.All": "True", "DisplaySummaryBalancesEachDay.Value": "false", "DisplaySummaryTurnoversEachDay.Value": "false",
+                "ExcludeAccountsWithoutTurnovers.Value": "true", "ExcludeRevaluationTransactions.Value": "true", "Value": "PDF",
+            }, work, fallback_name="vypiska").path
+            statement_pieces += _pieces(Path(pdf))
+        transfers.sort(key=lambda t: (owner[str(t["AccountNo"]).strip()].casefold(), str(t.get("OperationDate") or "")))
+        for transfer in transfers:
+            payment_pieces += _pieces(client.payment_order_pdf(transfer, work), top_half=True)
+        active = set(moved) | {owner[str(t["AccountNo"]).strip()] for t in transfers}
+        summary = {"statements": len(moved), "payments": len(transfers), "clients": len(active),
+                   "quiet": sorted({c["name"] for c in clients} - active)}
+        if not statement_pieces and not payment_pieces:
+            return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."}
+        out = fitz.open()
+        compose(statement_pieces, out)
+        compose(payment_pieces, out)
+        pages = len(out)
+        combined = work / f"Выписки {day_text}.pdf"
+        out.save(str(combined))
+        if preview is not None:
+            shutil.copyfile(combined, preview)
+        else:
+            print_pdf(combined, printer, work)
+        return {**summary, "pages": pages}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

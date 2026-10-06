@@ -38,6 +38,7 @@ ADDITIONAL_REPORT = f"{ROOT}/Management/AdditionalReport"
 ADDITIONAL_REPORT_LOAD = f"{ADDITIONAL_REPORT}/Load"
 CLEARING_GROSS_JOURNAL = f"{ROOT}/ClearingGross/ClearingGross/Journal"
 CLEARING_GROSS_LOAD = f"{ROOT}/ClearingGross/ClearingGross/LoadData"
+CLEARING_GROSS_PRINT = f"{ROOT}/ClearingGross/ClearingGross/PaymentApplication"  # печатная форма платёжки (только печать)
 ADDITIONAL_REPORT_JOB = f"{ROOT}/Management/AdditionalReportJob"
 ADDITIONAL_CHECK_SERVICE = f"{ADDITIONAL_REPORT_JOB}/CheckService"
 ADDITIONAL_RUN_JOB = f"{ADDITIONAL_REPORT_JOB}/Run"
@@ -448,6 +449,7 @@ class TolubayClient:
                     CUSTOMER_SEARCH_RESULT,
                     ADDITIONAL_REPORT_LOAD,
                     CLEARING_GROSS_LOAD,
+                    CLEARING_GROSS_PRINT,
                     ADDITIONAL_REPORT_JOB,
                     ADDITIONAL_CHECK_SERVICE,
                     ADDITIONAL_RUN_JOB,
@@ -808,6 +810,25 @@ class TolubayClient:
         if not isinstance(items, list):
             raise ProtocolError("Clearing/gross journal does not contain Items")
         return [item for item in items if isinstance(item, dict)]
+    def payment_order_pdf(self, transfer: dict[str, Any], output_dir: Path, kind: str = "Платежное поручение") -> Path:
+        """Печатная форма перевода из журнала клиринг/гросс (кнопка «Печать»): PDF платёжного поручения."""
+        self._require_authenticated()
+        result = self._post_json(CLEARING_GROSS_PRINT, {
+            "paymentID": transfer["PaymentID"], "summa": transfer["TransferSumm"],
+            "recallReasonCodeForRBO": None, "reasonForDelete": None,
+        })
+        if result.get("State"):
+            raise ProtocolError(str(result.get("Message") or "АБС не выдала печатную форму перевода"))
+        document = next((d for d in result.get("Documents") or [] if kind.casefold() in str(d.get("FileName", "")).casefold()), None)
+        if document is None:
+            raise ProtocolError(f"В печатных формах перевода {transfer['PaymentID']} нет «{kind}»")
+        body, _, _ = self._request("GET", document["Url"])
+        if not body.startswith(b"%PDF"):
+            raise ProtocolError("Печатная форма перевода пришла не в PDF")
+        path = Path(output_dir) / f"payment-{transfer['PaymentID']}.pdf"
+        path.write_bytes(body)
+        return path
+
     def list_memorial_order_users(self, branch_id: str) -> list[MemorialOrderUser]:
         """Read the current branch's employee directory used by the report form."""
         self._require_authenticated()

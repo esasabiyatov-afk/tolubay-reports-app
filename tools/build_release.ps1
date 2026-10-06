@@ -17,6 +17,10 @@ Add-Content -LiteralPath $pth.FullName -Value 'Lib\site-packages' -Encoding Asci
 foreach ($package in 'openpyxl', 'et_xmlfile', 'xlrd') {
     Copy-Item -LiteralPath (Join-Path $sitePackages $package) -Destination "$out\runtime\Lib\site-packages\$package" -Recurse
 }
+# PyMuPDF (PDF для вкладки «Выписки»): готовая 32-битная сборка из build-cache — wheel это zip, распаковываем как есть
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$wheel = Get-ChildItem $cache -Filter 'pymupdf-*-win32.whl' | Sort-Object Name | Select-Object -Last 1
+[IO.Compression.ZipFile]::ExtractToDirectory($wheel.FullName, "$out\runtime\Lib\site-packages")
 Get-ChildItem "$out\runtime\Lib" -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
 # в исходной папке библиотеки помечены «скрытыми» — снимаем, иначе архив и Проводник их не видят
 Get-ChildItem "$out\runtime\Lib" -Recurse -Force | ForEach-Object { $_.Attributes = $_.Attributes -band -bnot ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System) }
@@ -30,6 +34,9 @@ Copy-Item -LiteralPath (Join-Path $repo 'specs\tolubay-report-forms.json') -Dest
 Copy-Item -LiteralPath (Join-Path $repo 'passive-templates\вал.xlsx') -Destination "$out\app\passive-templates\"
 $settings = Join-Path $repo 'passive-settings.json'
 if (Test-Path $settings) { Copy-Item -LiteralPath $settings -Destination "$out\app\" }
+
+$stTemplates = Join-Path $repo 'statements-templates.json'
+if (Test-Path $stTemplates) { Copy-Item -LiteralPath $stTemplates -Destination "$out\app\" }
 
 # 3. Среда выполнения Microsoft (UCRT) — ставится сама при первом запуске, если её нет
 Copy-Item -LiteralPath (Join-Path $cache 'vc_redist.x86.exe') -Destination "$out\install\"
@@ -55,7 +62,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README_release.txt') -Destinati
 
 # 5. Проверка: все модули импортируются встроенным Python
 $checkFile = Join-Path $env:TEMP 'tolubay_release_check.py'
-$checkCode = "import sys`nsys.path.insert(0, r'$out\app\src')`nimport openpyxl, xlrd, automation_hub.passive_run, automation_hub.passive_safe`nprint('modules OK', sys.version.split()[0])`n"
+$checkCode = "import sys`nsys.path.insert(0, r'$out\app\src')`nimport openpyxl, xlrd, pymupdf as fitz, automation_hub.passive_run, automation_hub.passive_safe, automation_hub.statements`nd = fitz.open(); d.new_page().insert_text((50, 50), 'ok'); assert d.tobytes()[:4] == b'%PDF'`nprint('modules OK', sys.version.split()[0])`n"
 [IO.File]::WriteAllText($checkFile, $checkCode, [Text.UTF8Encoding]::new($false))
 & "$out\runtime\python.exe" -X utf8 $checkFile
 if ($LASTEXITCODE) { throw 'Проверка модулей не прошла' }

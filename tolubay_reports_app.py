@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -23,6 +24,7 @@ if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
+from automation_hub.statements import load_clients, printers, run_statements  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     AuthenticationError,
@@ -37,6 +39,7 @@ MEMORIAL_ORDER_REPORT = "Сводный мемориальный ордер"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 TEMPLATES_FILE = APP_DIR / "templates.json"
 PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
+STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
 
 
 def load_env(path: Path) -> None:
@@ -229,6 +232,7 @@ class ReportService:
         self.memorial_branch_id: str | None = None
         self.lock = threading.RLock()
         self.login_error = ""
+        self.statements_preview = b""  # последний собранный PDF «Выписок» для просмотра (только в памяти)
 
     def connect(self, login: str, password: str, *, remember: bool = False) -> None:
         if not login.strip() or not password:
@@ -299,6 +303,66 @@ class ReportService:
     def passive_users(self) -> list[dict[str, str]]:
         branch_id = str(load_settings(PASSIVE_SETTINGS_FILE)["rules"]["branch_id"])
         return self.load_memorial_users(branch_id)
+
+    def _statements_data(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if STATEMENTS_FILE.is_file():
+            try:
+                data = json.loads(STATEMENTS_FILE.read_text(encoding="utf-8-sig"))
+            except ValueError as exc:
+                raise ValueError(f"Файл {STATEMENTS_FILE.name} повреждён: {exc}") from exc
+        groups = data.get("groups") or load_settings(PASSIVE_SETTINGS_FILE)["rules"]["client_groups"]
+        return {"groups": [str(g) for g in groups], "templates": data.get("templates") or {}}
+
+    def _statements_write(self, data: dict[str, Any]) -> None:
+        temp = STATEMENTS_FILE.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(STATEMENTS_FILE)
+
+    def statements_state(self) -> dict[str, Any]:
+        return {**self._statements_data(), **printers()}
+
+    def statements_clients(self, groups: list[str]) -> list[dict[str, Any]]:
+        groups = [g.strip() for g in groups if g.strip()]
+        if not groups:
+            raise ValueError("Укажите балансовые группы")
+        rules = load_settings(PASSIVE_SETTINGS_FILE)["rules"]
+        clients = self.with_relogin(lambda: load_clients(self.require_client(), rules, groups, date.today()))
+        data = self._statements_data()
+        data["groups"] = groups
+        self._statements_write(data)
+        return clients
+
+    def statements_template_save(self, name: str, clients: list[dict[str, Any]]) -> dict[str, Any]:
+        name = name.strip()
+        if not name:
+            raise ValueError("Введите название шаблона")
+        clean = [{"name": str(c.get("name", "")).strip(), "accounts": [str(a).strip() for a in c.get("accounts", []) if str(a).strip()]}
+                 for c in clients if str(c.get("name", "")).strip()]
+        if not clean:
+            raise ValueError("Отметьте хотя бы одного клиента")
+        data = self._statements_data()
+        data["templates"][name] = clean
+        self._statements_write(data)
+        return data
+
+    def statements_template_delete(self, name: str) -> dict[str, Any]:
+        data = self._statements_data()
+        data["templates"].pop(name, None)
+        self._statements_write(data)
+        return data
+
+    def statements_run(self, day_text: str, clients: list[dict[str, Any]], printer: str, preview: bool) -> dict[str, Any]:
+        rules = load_settings(PASSIVE_SETTINGS_FILE)["rules"]
+        target = Path(tempfile.gettempdir()) / "tolubay-vypiski-preview.pdf" if preview else None
+        result = self.with_relogin(lambda: run_statements(
+            self.require_client(), rules=rules, groups=self._statements_data()["groups"], clients=clients,
+            day_text=day_text.strip(), printer=printer, preview=target,
+        ))
+        if target is not None and result.get("pages"):
+            self.statements_preview = target.read_bytes()
+            target.unlink(missing_ok=True)
+        return result
 
     def run_passive_report(self, day_text: str, skip_vu: bool = False, overwrite: bool = False) -> dict[str, Any]:
         """Лист «Пассив» за день по сохранённым настройкам (по умолчанию пишет в тестовую папку passive-test)."""
@@ -585,11 +649,18 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 .tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
 details>summary{cursor:pointer;color:#56616f}
 .modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
-.passive-only .tabs,.passive-only #tab_memorial,.passive-only .top details{display:none!important}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
+.passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only .top details{display:none!important}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button></div>
+<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button></div>
+<div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px"></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
+<div class="two"><section><h2>Настройка шаблона</h2><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups"></label>
+<div class="row" style="margin-top:6px"><button onclick="stLoadClients()">Загрузить клиентов из АБС</button></div>
+<label>Название шаблона<input id="st_name" placeholder="Например: Забирают выписки"></label>
+<div class="row" style="margin-top:6px"><button onclick="stSave()"><b>Сохранить шаблон</b></button><button onclick="stDelete()">Удалить шаблон</button></div>
+<p class="note">Печатается по клиентам с движением за день: сводная выписка по их счетам и верхняя копия платёжки каждого перевода (гросс/клиринг). Половинки — по две на лист, с линией отреза.</p></section>
+<section><h2>Клиенты <span id="st_count" class="note"></span></h2><input id="st_filter" placeholder="Поиск клиента" oninput="stRender()"><div id="st_clients" class="users"></div></section></div></div>
 <div id="tab_passive" class="hidden"><section><h2>Пассив</h2><div class="row"><label>Дата<input id="passive_date"></label><button onclick="runPassive()"><b>Сформировать Пассив</b></button><span id="passive_result" class="note"></span></div>
 <p class="note">Всё берётся из АБС и файла «ву» само. Заявки: два самых крупных поступления через корсчёт. Внутренние проплаты и «неработающие системы» впишите в готовый лист.</p></section>
 <section><details id="passive_cfg" ontoggle="if(this.open)loadPassiveSettings()"><summary>Настройки Пассива (пути, сотрудники, правила)</summary>
@@ -630,12 +701,24 @@ for(const id of ['statement_start','statement_end','template_date','additional_s
 async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(r.status===401&&path!=='/api/login')showLogin(x.error);if(!r.ok)throw Error(x.error||'Ошибка');return x}
 function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
 async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
-if(document.body.classList.contains('passive-only')){showTab('passive');document.querySelector('h1').textContent='Tolubay: Пассив';document.title='Tolubay — Пассив'}
+if(document.body.classList.contains('passive-only')){showTab('passive');document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
 const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping();setInterval(ping,20000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)msg('АБС: '+s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
-function showTab(n){for(const t of ['memorial','passive']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+let stClients=[],stSel={},stTemplates={},stLoaded=false;
+async function stInit(){if(stLoaded)return;stLoaded=true;document.getElementById('st_date').value=today();try{let x=await api('/api/statements-state');stTemplates=x.templates;document.getElementById('st_groups').value=x.groups.join(', ');let p=document.getElementById('st_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;let saved=null;try{saved=localStorage.getItem('st_printer')}catch(e){}if(saved&&x.printers.includes(saved))p.value=saved;stFillTemplates()}catch(e){stMsg(e.message,'error')}}
+function stMsg(t,c='note'){let e=document.getElementById('st_result');e.className=c;e.textContent=t}
+function stFillTemplates(sel){let s=document.getElementById('st_tpl');s.innerHTML='';let names=Object.keys(stTemplates);names.forEach(n=>s.add(new Option(n,n)));if(!names.length)s.add(new Option('— шаблонов пока нет —',''));if(sel)s.value=sel;stPickTemplate()}
+function stPickTemplate(){let n=v('st_tpl'),t=stTemplates[n];if(!t)return;document.getElementById('st_name').value=n;stSel={};for(const c of t)stSel[c.name]=c.accounts;let known=new Set(stClients.map(c=>c.name));stClients=[...stClients,...t.filter(c=>!known.has(c.name))];stRender()}
+function stRender(){let q=v('st_filter').toLowerCase(),box=document.getElementById('st_clients');box.innerHTML='';[...stClients].sort((a,b)=>(stSel[b.name]?1:0)-(stSel[a.name]?1:0)||a.name.localeCompare(b.name)).forEach(c=>{if(q&&!c.name.toLowerCase().includes(q)&&!stSel[c.name])return;let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=!!stSel[c.name];i.onchange=()=>{if(i.checked)stSel[c.name]=c.accounts;else delete stSel[c.name];stCount()};l.title=c.accounts.join(', ');l.append(i,' '+c.name);box.append(l)});stCount()}
+function stCount(){document.getElementById('st_count').textContent='отмечено: '+Object.keys(stSel).length+' из '+stClients.length}
+function stChosen(){return Object.entries(stSel).map(([name,accounts])=>({name,accounts}))}
+async function stLoadClients(){try{stMsg('Загружаю клиентов из АБС (ведомость с начала года)…');let x=await api('/api/statements-clients',{groups:v('st_groups').split(/[,;\s]+/).filter(Boolean)});let fresh=new Map(x.clients.map(c=>[c.name,c]));for(const n in stSel)if(fresh.has(n))stSel[n]=fresh.get(n).accounts;stClients=x.clients.concat(stClients.filter(c=>!fresh.has(c.name)&&stSel[c.name]));stRender();stMsg('Клиентов: '+x.clients.length)}catch(e){stMsg(e.message,'error')}}
+async function stSave(){try{let n=v('st_name');let x=await api('/api/statements-template-save',{name:n,clients:stChosen()});stTemplates=x.templates;stFillTemplates(n);stMsg('Шаблон «'+n+'» сохранён','ok')}catch(e){stMsg(e.message,'error')}}
+async function stDelete(){let n=v('st_tpl');if(!n||!confirm('Удалить шаблон «'+n+'»?'))return;try{let x=await api('/api/statements-template-delete',{name:n});stTemplates=x.templates;stFillTemplates();stMsg('Шаблон удалён','ok')}catch(e){stMsg(e.message,'error')}}
+async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. — выписок '+x.statements+', платёжек '+x.payments+' (клиентов: '+x.clients+').'+(x.quiet.length?' Без движения: '+x.quiet.length+' — '+x.quiet.join(', '):'');stMsg(t,'ok');if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
+function showTab(n){if(n==='statements')stInit();for(const t of ['memorial','passive','statements']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -727,6 +810,13 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif urlparse(self.path).path == "/statements-preview.pdf" and service.statements_preview:
+                body = service.statements_preview
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -801,6 +891,17 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.with_relogin(lambda: service.run_passive_report(
                         str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
                     ))
+                elif path == "/api/statements-state":
+                    payload = service.statements_state()
+                elif path == "/api/statements-clients":
+                    payload = {"clients": service.statements_clients([str(g) for g in data.get("groups", [])])}
+                elif path == "/api/statements-template-save":
+                    payload = service.statements_template_save(str(data.get("name", "")), data.get("clients", []))
+                elif path == "/api/statements-template-delete":
+                    payload = service.statements_template_delete(str(data.get("name", "")))
+                elif path == "/api/statements-run":
+                    payload = service.statements_run(str(data.get("date", "")), data.get("clients", []),
+                                                     str(data.get("printer", "")), bool(data.get("preview", False)))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
