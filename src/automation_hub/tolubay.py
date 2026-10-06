@@ -2,6 +2,7 @@
 
 import base64
 import gzip
+import html
 import json
 import re
 import ssl
@@ -39,6 +40,7 @@ ADDITIONAL_REPORT_LOAD = f"{ADDITIONAL_REPORT}/Load"
 CLEARING_GROSS_JOURNAL = f"{ROOT}/ClearingGross/ClearingGross/Journal"
 CLEARING_GROSS_LOAD = f"{ROOT}/ClearingGross/ClearingGross/LoadData"
 CLEARING_GROSS_PRINT = f"{ROOT}/ClearingGross/ClearingGross/PaymentApplication"  # печатная форма платёжки (только печать)
+MAIN_STATEMENT_FORM = f"{ROOT}/Deposits/MainAccountStatementCommand/Index"  # окно «Справка по счету» (POST открывает форму)
 ADDITIONAL_REPORT_JOB = f"{ROOT}/Management/AdditionalReportJob"
 ADDITIONAL_CHECK_SERVICE = f"{ADDITIONAL_REPORT_JOB}/CheckService"
 ADDITIONAL_RUN_JOB = f"{ADDITIONAL_REPORT_JOB}/Run"
@@ -450,6 +452,7 @@ class TolubayClient:
                     ADDITIONAL_REPORT_LOAD,
                     CLEARING_GROSS_LOAD,
                     CLEARING_GROSS_PRINT,
+                    MAIN_STATEMENT_FORM,
                     ADDITIONAL_REPORT_JOB,
                     ADDITIONAL_CHECK_SERVICE,
                     ADDITIONAL_RUN_JOB,
@@ -827,6 +830,27 @@ class TolubayClient:
             raise ProtocolError("Печатная форма перевода пришла не в PDF")
         path = Path(output_dir) / f"payment-{transfer['PaymentID']}.pdf"
         path.write_bytes(body)
+        return path
+
+    def account_statement_pdf(self, account_no: str, currency_id: int | str, day_from: str, day_to: str, output_dir: Path) -> Path:
+        """«Справка по счету» из карточки клиента (Сводная выписка по счету, PDF): форма отправляется на свой action."""
+        self._require_authenticated()
+        query = urlencode({"AccountNo": account_no, "CurrencyID": currency_id, "AttorneysUserID": 0,
+                           "IsNewDeposit": "False", "DepositDate": "01/01/0001 00:00:00"})
+        body, _, final_url = self._post_form(f"{ROOT}/Deposits/MainAccountStatementCommand/Execute?{query}", {
+            "Deposit.AccountNo": account_no, "Deposit.CurrencyName": "", "Deposit.CurrencyID": currency_id,
+            "Period.StartDate": day_from, "Period.EndDate": day_to, "FileFormat.Value": "PDF",
+        }, headers={"X-Requested-With": "XMLHttpRequest"})
+        text = body.decode("utf-8", errors="replace")
+        match = re.search(r'href="([^"]*/MainAccountStatementCommand/Report\?reportID=[^"]+)"', text)
+        if not match:
+            message = re.search(r'"Message":"([^"]*)"', text)
+            raise ProtocolError(f"Справка по счёту {account_no} не сформирована: {message.group(1) if message else 'нет ссылки'}")
+        pdf, _, _ = self._request("GET", html.unescape(match.group(1)))
+        if not pdf.startswith(b"%PDF"):
+            raise ProtocolError(f"Справка по счёту {account_no} пришла не в PDF")
+        path = Path(output_dir) / f"spravka-{account_no}.pdf"
+        path.write_bytes(pdf)
         return path
 
     def list_memorial_order_users(self, branch_id: str) -> list[MemorialOrderUser]:

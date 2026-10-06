@@ -44,7 +44,8 @@ def _osv(client: Any, rules: dict[str, Any], groups: list[str], start: str, end:
         number = str(row[0]).strip()
         if len(number) >= 15 and number[:4].isdigit() and str(row[2]).strip():
             moved = any(isinstance(row[col], float) and abs(row[col]) > 0.004 for col in (5, 6))
-            accounts.append({"account": number, "name": client_name(str(row[2])), "moved": moved})
+            currency = int(float(row[1])) if isinstance(row[1], float) or str(row[1]).replace(".0", "").isdigit() else 417
+            accounts.append({"account": number, "name": client_name(str(row[2])), "moved": moved, "currency": currency})
     return accounts
 
 
@@ -82,6 +83,11 @@ def _content_bottom(page: Any) -> float:
 
 
 MIN_SCALE = 0.85  # чуть длиннее половины — ужимаем до 85%, чтобы влезло в половинку
+A4 = (595.28, 841.89)  # лист печати, пт (справка АБС приходит в Letter — вписываем по ширине)
+
+
+def _sheet_size(page: Any) -> tuple[float, float]:
+    return (A4[1], A4[0]) if page.rect.width > page.rect.height else A4
 
 
 def _second_copy_top(page: Any) -> float | None:
@@ -107,7 +113,9 @@ def _pieces(pdf: Path, *, top_half: bool = False) -> list[tuple[Any, Any, bool]]
             result.append((page, fitz.Rect(0, 0, page.rect.width, min(cut - 2, page.rect.height)), True))
             continue
         bottom = _content_bottom(page) + 4
-        if len(doc) == 1 and bottom * MIN_SCALE <= half - HALF_GAP:
+        width, height = _sheet_size(page)
+        fit = min(1.0, width / page.rect.width)  # ужатие по ширине листа A4
+        if len(doc) == 1 and bottom * fit * MIN_SCALE <= height / 2 - HALF_GAP:
             result.append((page, fitz.Rect(0, 0, page.rect.width, bottom), True))
         else:
             result.append((page, page.rect, False))
@@ -119,7 +127,7 @@ def _place(sheet: Any, page: Any, clip: Any, top: float) -> None:
     import pymupdf as fitz
 
     room = sheet.rect.height / 2 - HALF_GAP
-    scale = min(1.0, room / clip.height)
+    scale = min(1.0, room / clip.height, sheet.rect.width / clip.width)
     width, height = clip.width * scale, clip.height * scale
     left = (sheet.rect.width - width) / 2
     sheet.show_pdf_page(fitz.Rect(left, top, left + width, top + height), page.parent, page.number, clip=clip)
@@ -127,11 +135,13 @@ def _place(sheet: Any, page: Any, clip: Any, top: float) -> None:
 
 def compose(pieces: list[tuple[Any, Any, bool]], out: Any) -> int:
     """Раскладывает куски на листы А4 (ориентация — по исходной странице): половинки по две, с линией отреза."""
+    import pymupdf as fitz
+
     pending: Any = None  # лист, у которого занята только верхняя половина
     for page, clip, is_half in pieces:
-        width, height = page.rect.width, page.rect.height
+        width, height = _sheet_size(page)
         if is_half:
-            if pending is not None and (pending.rect.width, pending.rect.height) == (width, height):
+            if pending is not None and (pending.rect.width > pending.rect.height) == (width > height):
                 _place(pending, page, clip, height / 2 + HALF_GAP)
                 pending = None
                 continue
@@ -141,7 +151,7 @@ def compose(pieces: list[tuple[Any, Any, bool]], out: Any) -> int:
             pending = sheet
         else:
             pending = None
-            out.new_page(width=width, height=height).show_pdf_page(page.rect, page.parent, page.number)
+            out.new_page(width=width, height=height).show_pdf_page(fitz.Rect(0, 0, width, height), page.parent, page.number)
     return len(out)
 
 
@@ -191,31 +201,28 @@ def run_statements(
         raise ValueError("Выберите клиентов (или шаблон)")
     work = Path(tempfile.mkdtemp(prefix="tolubay-vypiski-"))
     try:
-        moved: dict[str, list[str]] = {}
+        moved: dict[str, list[dict[str, Any]]] = {}  # клиент → его счета с оборотами за день
         for item in _osv(client, rules, groups, day_text, day_text, work):
             if item["account"] in wanted and item["moved"]:
-                moved.setdefault(owner[item["account"]], []).append(item["account"])
-        transfers = [t for t in client.list_clearing_gross(day)
-                     if str(t.get("AccountNo") or "").strip() in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]]
-        statement_pieces, payment_pieces = [], []
-        for name, numbers in sorted(moved.items(), key=lambda kv: kv[0].casefold()):
-            pdf = client.execute_report("AccountsStatementReport", {
-                "AccountNos.Value": ",".join(numbers), "Period.StartDate": day_text, "Period.EndDate": day_text,
-                "Currency.All": "True", "DisplaySummaryBalancesEachDay.Value": "false", "DisplaySummaryTurnoversEachDay.Value": "false",
-                "ExcludeAccountsWithoutTurnovers.Value": "true", "ExcludeRevaluationTransactions.Value": "true", "Value": "PDF",
-            }, work, fallback_name="vypiska").path
-            statement_pieces += _pieces(Path(pdf))
-        transfers.sort(key=lambda t: (owner[str(t["AccountNo"]).strip()].casefold(), str(t.get("OperationDate") or "")))
-        for transfer in transfers:
-            payment_pieces += _pieces(client.payment_order_pdf(transfer, work), top_half=True)
-        active = set(moved) | {owner[str(t["AccountNo"]).strip()] for t in transfers}
-        summary = {"statements": len(moved), "payments": len(transfers), "clients": len(active),
-                   "quiet": sorted({c["name"] for c in clients} - active)}
-        if not statement_pieces and not payment_pieces:
+                moved.setdefault(owner[item["account"]], []).append(item)
+        transfers: dict[str, list[dict[str, Any]]] = {}
+        for t in client.list_clearing_gross(day):
+            account = str(t.get("AccountNo") or "").strip()
+            if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
+                transfers.setdefault(owner[account], []).append(t)
+        pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки по его счетам, за ними его платёжки
+        for name in sorted(set(moved) | set(transfers), key=str.casefold):
+            for item in moved.get(name, []):
+                pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work))
+            for t in sorted(transfers.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
+                pieces += _pieces(client.payment_order_pdf(t, work), top_half=True)
+        active = set(moved) | set(transfers)
+        summary = {"statements": sum(len(v) for v in moved.values()), "payments": sum(len(v) for v in transfers.values()),
+                   "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active)}
+        if not pieces:
             return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."}
         out = fitz.open()
-        compose(statement_pieces, out)
-        compose(payment_pieces, out)
+        compose(pieces, out)
         pages = len(out)
         combined = work / f"Выписки {day_text}.pdf"
         out.save(str(combined))
