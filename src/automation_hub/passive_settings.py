@@ -12,6 +12,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "vu_file": "ву {date}.xlsx",  # {date} → ДД.ММ.ГГГГ
         "books_dir": "",  # папка с книгами «пассив <месяц>.xlsx»; пусто = passive-test рядом с приложением (тест)
         "book_file": "пассив {month}.xlsx",  # {month} → январь…декабрь
+        "actpass_file": "Actpass {month}.xlsx",  # готовый лист копируется и сюда (та же папка); пусто — не копировать
         "rates_template": "",  # шаблон вал.xlsx; пусто = passive-templates/вал.xlsx
         "backup_dir": "",  # резервные копии книги; пусто = passive-test/backup
         "work_dir": "",  # временные скачанные отчёты; пусто = passive-work
