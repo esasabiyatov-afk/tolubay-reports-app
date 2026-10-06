@@ -35,7 +35,8 @@
       "евостребован"
     ],
     "requests_top": 2,
-    "open_after": true
+    "open_after": true,
+    "writer": "python"
   },
   "rko": [
     {
