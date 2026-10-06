@@ -33,6 +33,32 @@ def ensure_free(book: Path) -> None:
         raise ValueError(BUSY.format(name=book.name)) from exc
 
 
+def create_month_book(prev: Path, book: Path, work_dir: Path) -> None:
+    """Книга нового месяца = копия книги прошлого месяца, где оставлен только последний лист (образец для первого дня).
+    Прошлую книгу не меняем; новую кладём одним действием и только если её ещё нет."""
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    draft = work_dir / f"new-month-{stamp}.xlsx"
+    incoming = book.with_name(f"~new-{stamp}-{book.name}")
+    wb = openpyxl.load_workbook(prev)
+    try:
+        for ws in wb.worksheets[:-1]:
+            wb.remove(ws)
+        wb.active = 0
+        wb.save(draft)
+    finally:
+        wb.close()
+    try:
+        book.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(draft, incoming)
+        if book.exists():  # пока готовили, книгу создал коллега — её не трогаем
+            return
+        os.replace(incoming, book)
+    finally:
+        for temp in (draft, incoming):
+            if temp.exists():
+                temp.unlink()
+
+
 def has_day_sheet(book: Path, day: date) -> bool:
     wb = openpyxl.load_workbook(book, read_only=True)
     try:

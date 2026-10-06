@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import threading
+import time
 import webbrowser
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
@@ -630,6 +631,7 @@ async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{
 function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
 async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
 if(document.body.classList.contains('passive-only')){showTab('passive');document.querySelector('h1').textContent='Tolubay: Пассив';document.title='Tolubay — Пассив'}
+const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping();setInterval(ping,20000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)msg('АБС: '+s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
@@ -670,7 +672,34 @@ async function download(){try{msg('Скачивание…');let x=await api('/a
 </script></body></html>"""
 
 
-def make_handler(service: ReportService, passive_only: bool = False) -> type[BaseHTTPRequestHandler]:
+class Presence:
+    """Закрывает приложение, когда страница закрыта: вкладка шлёт ping раз в 20 с и /api/bye при закрытии."""
+
+    AFTER_BYE = 25  # с: больше интервала ping, чтобы обновление страницы или вторая вкладка не закрыли приложение
+    SILENCE = 150  # с: браузер может реже будить фоновую вкладку (до раза в минуту)
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.deadline = 0.0  # 0 — страница ещё не открывалась, не закрываем
+        self.busy = 0  # запросы в работе (формирование отчёта, выбор папки) — не прерываем
+
+    def seen(self, bye: bool = False) -> None:
+        with self.lock:
+            self.deadline = time.monotonic() + (self.AFTER_BYE if bye else self.SILENCE)
+
+    def watch(self, server: ThreadingHTTPServer) -> None:
+        while True:
+            time.sleep(2)
+            with self.lock:
+                if self.deadline and not self.busy and time.monotonic() > self.deadline:
+                    break
+        print(f"--- страница закрыта, выход {datetime.now():%d.%m.%Y %H:%M:%S}")
+        server.shutdown()
+
+
+def make_handler(service: ReportService, passive_only: bool = False, presence: Presence | None = None) -> type[BaseHTTPRequestHandler]:
+    presence = presence or Presence()
+
     class Handler(BaseHTTPRequestHandler):
         def _json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -702,8 +731,21 @@ def make_handler(service: ReportService, passive_only: bool = False) -> type[Bas
                 self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path in ("/api/ping", "/api/bye"):
+                presence.seen(bye=path == "/api/bye")
+                self._json(HTTPStatus.OK, {"ok": True})
+                return
+            with presence.lock:
+                presence.busy += 1
             try:
-                path = urlparse(self.path).path
+                self._post(path)
+            finally:
+                with presence.lock:
+                    presence.busy -= 1
+
+        def _post(self, path: str) -> None:
+            try:
                 data = self._body()
                 if path == "/api/forms":
                     memorial = service.forms[MEMORIAL_ORDER_REPORT]
@@ -799,7 +841,9 @@ def main() -> None:
     load_env(APP_DIR / ".env")
     service = ReportService(insecure=args.insecure)
     service.auto_connect()
-    server.RequestHandlerClass = make_handler(service, args.passive_only)
+    presence = Presence()
+    server.RequestHandlerClass = make_handler(service, args.passive_only, presence)
+    threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
     if not args.no_browser:
         webbrowser.open(url)

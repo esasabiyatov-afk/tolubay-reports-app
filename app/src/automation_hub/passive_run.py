@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -18,9 +19,16 @@ from .passive import (
     top_requests,
 )
 from .passive_settings import resolve_paths
-from .passive_safe import ensure_free, has_day_sheet, safe_write
+from .passive_safe import create_month_book, ensure_free, has_day_sheet, safe_write
 
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
+
+def book_path(paths: dict[str, str], year: int, month: int) -> Path:
+    """Книга месяца. Год в имени папки (Actpass_2026) подставляется по дате: в январе — Actpass_2027."""
+    folder = Path(paths["books_dir"])
+    folder = folder.with_name(re.sub(r"20\d\d", str(year), folder.name))
+    return folder / paths["book_file"].format(month=MONTHS[month - 1])
+
 
 def income_cells(client: Any, template: Path, day: datetime, work_dir: Path) -> dict[str, float]:
     """Курсы (D1:F1) и доходы за обнал./п\\п/сейфы (I95..I105) — как есть из отчёта по шаблону вал.xlsx на дату листа.
@@ -73,9 +81,13 @@ def run_passive(
     vu_path = Path(paths["vu_dir"]) / paths["vu_file"].format(date=day_text)
     if not skip_vu and not vu_path.is_file():
         raise ValueError(f"Нет файла «{vu_path.name}» в {vu_path.parent}. Его присылает другой отдел (или поменяйте путь в настройках).")
-    book = Path(paths["books_dir"]) / paths["book_file"].format(month=MONTHS[day.month - 1])
-    if not book.is_file():
-        raise ValueError(f"Нет книги {book}. Проверьте папку и имя книги в настройках.")
+    book = book_path(paths, day.year, day.month)
+    if not book.is_file():  # новый месяц: книга — копия прошлого месяца, где оставлен только последний лист
+        prev = book_path(paths, day.year - (day.month == 1), (day.month - 2) % 12 + 1)
+        if not prev.is_file():
+            raise ValueError(f"Нет книги {book} и книги прошлого месяца {prev}. Проверьте папку и имя книги в настройках.")
+        create_month_book(prev, book, work_dir)
+        print(f"[Пассив {day_text}] создана книга {book} из {prev.name}", flush=True)
     ensure_free(book)  # книга открыта в Excel — сказать сразу, а не после минуты скачивания
     if not overwrite and has_day_sheet(book, day.date()):
         return {"confirm": f"Лист за {day_text} уже есть в книге «{book.name}». Перезаписать его данные? "
