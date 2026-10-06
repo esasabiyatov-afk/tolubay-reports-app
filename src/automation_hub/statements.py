@@ -16,6 +16,7 @@ from typing import Any
 PRINT_SCRIPT = Path(__file__).with_name("print_images.ps1")
 FOOTER = "Дата печати"  # подвал сводной выписки внизу страницы — не считается содержимым
 HALF_GAP = 6  # пт: запас под линию отреза
+INTERNAL_GROUP_PREFIX = "20"  # кредит на счёт клиента банка (20…: физ. и юр. лица) = внутренний перевод; 21199 транзит и 60603 комиссия — нет
 
 
 def _osv(client: Any, rules: dict[str, Any], groups: list[str], start: str, end: str, work: Path) -> list[dict[str, Any]]:
@@ -210,14 +211,24 @@ def run_statements(
             account = str(t.get("AccountNo") or "").strip()
             if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
                 transfers.setdefault(owner[account], []).append(t)
-        pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки по его счетам, за ними его платёжки
+        internal: dict[str, list[dict[str, Any]]] = {}  # переводы на счета других клиентов банка (опердневник)
+        for name, items in moved.items():
+            for item in items:
+                for t in client.transactions_by_debit(item["account"], day_text):
+                    if str(t.get("DebetAccount") or "").strip() == item["account"] and \
+                            str(t.get("CtBalanceGroup") or "").strip().startswith(INTERNAL_GROUP_PREFIX):
+                        internal.setdefault(name, []).append(t)
+        pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки по его счетам, затем платёжки его переводов
         for name in sorted(set(moved) | set(transfers), key=str.casefold):
             for item in moved.get(name, []):
                 pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work))
             for t in sorted(transfers.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
                 pieces += _pieces(client.payment_order_pdf(t, work), top_half=True)
+            for t in sorted(internal.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
+                pieces += _pieces(client.transaction_document_pdf(t, work))
         active = set(moved) | set(transfers)
         summary = {"statements": sum(len(v) for v in moved.values()), "payments": sum(len(v) for v in transfers.values()),
+                   "internal": sum(len(v) for v in internal.values()),
                    "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active)}
         if not pieces:
             return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."}

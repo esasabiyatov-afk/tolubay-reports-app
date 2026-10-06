@@ -48,6 +48,7 @@ MEMORIAL_ORDER_REPORT = f"{ROOT}/MemorialOrderReport"
 BRANCH_USERS_SELECT_OPTIONS = f"{ROOT}/Common/CommonParams/GetBranchUsersParamSelectOptions"
 GENERAL_BOOK_TRANSACTIONS = f"{ROOT}/GeneralBook/Transactions"
 GENERAL_BOOK_TRANSACTIONS_LIST = f"{GENERAL_BOOK_TRANSACTIONS}/List"
+GENERAL_BOOK_PRINT = f"{GENERAL_BOOK_TRANSACTIONS}/PrintDocument"  # кнопка «Документ» опердневника (только печать)
 MEMORIAL_ORDER_PAGE_HEADERS = {
     # ABS returns the populated report form to its ordinary browser navigation.
     # Supplying these non-sensitive representation headers keeps the HTTP adapter
@@ -457,6 +458,7 @@ class TolubayClient:
                     ADDITIONAL_CHECK_SERVICE,
                     ADDITIONAL_RUN_JOB,
                     GENERAL_BOOK_TRANSACTIONS_LIST,
+                    GENERAL_BOOK_PRINT,
                     *REPORT_EXECUTE_PATHS,
                 }
             )
@@ -831,6 +833,55 @@ class TolubayClient:
         path = Path(output_dir) / f"payment-{transfer['PaymentID']}.pdf"
         path.write_bytes(body)
         return path
+
+    def transactions_by_debit(self, account_no: str, day: str) -> list[dict[str, Any]]:
+        """Проводки опердневника за день, где счёт — в дебете (все, не только неподтверждённые)."""
+        self._require_authenticated()
+        fields = {
+            "PagingInfo.Page": "1", "Branch.All": "True", "Branch.Value": "", "Office.All": "True", "Office.Value": "",
+            "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
+            "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
+            "AllAccounts": "True", "trnsactionParam.DebetAccountNo": account_no, "trnsactionParam.CreditAccountNo": "",
+            "trnsactionParam.Sumn": "", "trnsactionParam.Position": "", "trnsactionParam.DocumentNo": "", "trnsactionParam.Comment": "",
+        }
+        payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
+        if payload.get("State") != 0 or not isinstance(payload.get("Transactions"), list):
+            raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
+        return [t for t in payload["Transactions"] if isinstance(t, dict)]
+
+    def transaction_document_pdf(self, transaction: dict[str, Any], output_dir: Path, kind: str = "Платежное поручение") -> Path:
+        """Кнопка «Документ» опердневника по проводке: PDF платёжного поручения."""
+        def flat(value: Any, prefix: str) -> dict[str, Any]:  # как jQuery.param: Currency[ID]=417
+            if isinstance(value, dict):
+                return {k: v for key, item in value.items() for k, v in flat(item, f"{prefix}[{key}]" if prefix else key).items()}
+            return {prefix: "" if value is None else str(value).lower() if isinstance(value, bool) else value}
+
+        result = self._general_book_post(GENERAL_BOOK_PRINT, flat(transaction, ""))
+        if result.get("State"):
+            raise ProtocolError(str(result.get("Message") or "АБС не выдала документ проводки"))
+        document = next((d for d in result.get("Documents") or [] if kind.casefold() in str(d.get("FileName", "")).casefold()), None)
+        if document is None:
+            raise ProtocolError(f"В документах проводки {str(transaction.get('DocumentNo', '')).strip()} нет «{kind}»")
+        body, _, _ = self._request("GET", document["Url"])
+        if not body.startswith(b"%PDF"):
+            raise ProtocolError("Документ проводки пришёл не в PDF")
+        path = Path(output_dir) / f"doc-{transaction.get('Position')}-{transaction.get('Positionn')}.pdf"
+        path.write_bytes(body)
+        return path
+
+    def _general_book_post(self, path: str, fields: dict[str, Any]) -> dict[str, Any]:
+        body, _, _ = self._post_form(path, fields, headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": urljoin(self.config.base_url, GENERAL_BOOK_TRANSACTIONS),
+        })
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolError("АБС вернула некорректный ответ опердневника") from exc
+        if not isinstance(payload, dict):
+            raise ProtocolError("АБС вернула некорректный ответ опердневника")
+        return payload
 
     def account_statement_pdf(self, account_no: str, currency_id: int | str, day_from: str, day_to: str, output_dir: Path) -> Path:
         """«Справка по счету» из карточки клиента (Сводная выписка по счету, PDF): форма отправляется на свой action."""
