@@ -834,15 +834,16 @@ class TolubayClient:
         path.write_bytes(body)
         return path
 
-    def transactions_by_debit(self, account_no: str, day: str) -> list[dict[str, Any]]:
-        """Проводки опердневника за день, где счёт — в дебете (все, не только неподтверждённые)."""
+    def find_transactions(self, day: str, *, document_no: str = "", debit: str = "", credit: str = "") -> list[dict[str, Any]]:
+        """Поиск проводок опердневника за день (все, не только неподтверждённые): по № документа и/или счетам."""
         self._require_authenticated()
         fields = {
             "PagingInfo.Page": "1", "Branch.All": "True", "Branch.Value": "", "Office.All": "True", "Office.Value": "",
             "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
             "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
-            "AllAccounts": "True", "trnsactionParam.DebetAccountNo": account_no, "trnsactionParam.CreditAccountNo": "",
-            "trnsactionParam.Sumn": "", "trnsactionParam.Position": "", "trnsactionParam.DocumentNo": "", "trnsactionParam.Comment": "",
+            "AllAccounts": "True", "trnsactionParam.DebetAccountNo": debit, "trnsactionParam.CreditAccountNo": credit,
+            "trnsactionParam.Sumn": "", "trnsactionParam.Position": "", "trnsactionParam.DocumentNo": document_no,
+            "trnsactionParam.Comment": "",
         }
         payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
         if payload.get("State") != 0 or not isinstance(payload.get("Transactions"), list):

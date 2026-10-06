@@ -16,7 +16,7 @@ from typing import Any
 PRINT_SCRIPT = Path(__file__).with_name("print_images.ps1")
 FOOTER = "Дата печати"  # подвал сводной выписки внизу страницы — не считается содержимым
 HALF_GAP = 6  # пт: запас под линию отреза
-INTERNAL_GROUP_PREFIX = "20"  # кредит на счёт клиента банка (20…: физ. и юр. лица) = внутренний перевод; 21199 транзит и 60603 комиссия — нет
+INTERNAL_GROUP_PREFIX = "20"  # счёт-корреспондент клиента банка (группа 20…: физ. и юр. лица) = перевод между клиентами; 21199 транзит и 60603 комиссия — нет
 
 
 def _osv(client: Any, rules: dict[str, Any], groups: list[str], start: str, end: str, work: Path) -> list[dict[str, Any]]:
@@ -68,6 +68,23 @@ def load_clients(client: Any, rules: dict[str, Any], groups: list[str], day: dat
         if item["account"] not in clients[item["name"]]:
             clients[item["name"]].append(item["account"])
     return [{"name": name, "accounts": accounts} for name, accounts in sorted(clients.items(), key=lambda kv: kv[0].casefold())]
+
+
+def statement_rows(pdf: Path) -> list[dict[str, str]]:
+    """Строки операций из PDF «Справки по счету»: № документа, дата проводки, счёт-корреспондент."""
+    import pymupdf as fitz
+
+    rows = []
+    for page in fitz.open(pdf):
+        lines: dict[int, list[Any]] = {}
+        for word in page.get_text("words"):
+            lines.setdefault(round(word[1]), []).append(word)
+        for words in lines.values():
+            text = [w[4] for w in sorted(words, key=lambda w: w[0])]
+            if len(text) >= 4 and text[0].isdigit() and re.fullmatch(r"\d\d\.\d\d\.\d{4}", text[1]) \
+                    and re.fullmatch(r"\d{16}", text[3]):
+                rows.append({"doc": text[0], "date": text[2], "corr": text[3]})
+    return rows
 
 
 def _content_bottom(page: Any) -> float:
@@ -211,21 +228,25 @@ def run_statements(
             account = str(t.get("AccountNo") or "").strip()
             if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
                 transfers.setdefault(owner[account], []).append(t)
-        internal: dict[str, list[dict[str, Any]]] = {}  # переводы на счета других клиентов банка (опердневник)
-        for name, items in moved.items():
-            for item in items:
-                for t in client.transactions_by_debit(item["account"], day_text):
-                    if str(t.get("DebetAccount") or "").strip() == item["account"] and \
-                            str(t.get("CtBalanceGroup") or "").strip().startswith(INTERNAL_GROUP_PREFIX):
-                        internal.setdefault(name, []).append(t)
+        internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки по его счетам, затем платёжки его переводов
         for name in sorted(set(moved) | set(transfers), key=str.casefold):
+            documents: list[Path] = []
             for item in moved.get(name, []):
-                pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work))
+                spravka = client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work)
+                pieces += _pieces(spravka)
+                for row in statement_rows(spravka):  # строка справки: № док, дата, счёт-корреспондент
+                    if row["corr"][3:8].startswith(INTERNAL_GROUP_PREFIX):
+                        found = [t for t in client.find_transactions(row["date"], document_no=row["doc"])
+                                 if {str(t.get("DebetAccount") or "").strip(), str(t.get("CreditAccount") or "").strip()}
+                                 == {item["account"], row["corr"]}]
+                        for t in found[:1]:
+                            internal.setdefault(name, []).append(t)
+                            documents.append(client.transaction_document_pdf(t, work))
             for t in sorted(transfers.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
                 pieces += _pieces(client.payment_order_pdf(t, work), top_half=True)
-            for t in sorted(internal.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
-                pieces += _pieces(client.transaction_document_pdf(t, work))
+            for document in documents:
+                pieces += _pieces(document)
         active = set(moved) | set(transfers)
         summary = {"statements": sum(len(v) for v in moved.values()), "payments": sum(len(v) for v in transfers.values()),
                    "internal": sum(len(v) for v in internal.values()),
