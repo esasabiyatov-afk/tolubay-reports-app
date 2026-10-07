@@ -66,12 +66,19 @@ def load_clients(client: Any, rules: dict[str, Any], groups: list[str], day: dat
     """Клиенты для списка с галочками: все счета групп с остатком или движением с начала года."""
     with tempfile.TemporaryDirectory(prefix="tolubay-") as work:
         accounts = _osv(client, rules, groups, f"01.01.{day.year}", day.strftime("%d.%m.%Y"), Path(work))
-    clients: dict[str, list[str]] = {}
+    clients: dict[str, dict[str, Any]] = {}  # один клиент, записанный по-разному («ОСОО ФПГ БИЗНЕС ПАРТНЕР Т» = «ОсОО ФПГ Бизнес-Партнер Т»)
     for item in accounts:
-        clients.setdefault(item["name"], [])
-        if item["account"] not in clients[item["name"]]:
-            clients[item["name"]].append(item["account"])
-    return [{"name": name, "accounts": accounts} for name, accounts in sorted(clients.items(), key=lambda kv: kv[0].casefold())]
+        entry = clients.setdefault(_name_key(item["name"]), {"name": item["name"], "accounts": []})
+        if item["name"] != item["name"].upper() and entry["name"] == entry["name"].upper():
+            entry["name"] = item["name"]  # показываем вариант в обычном регистре, а не капслоком
+        if item["account"] not in entry["accounts"]:
+            entry["accounts"].append(item["account"])
+    return sorted(clients.values(), key=lambda c: c["name"].casefold())
+
+
+def _name_key(name: str) -> str:
+    """Ключ для склейки клиента: без регистра, кавычек, дефисов, пробелов; ё = е."""
+    return re.sub(r"[\W_]+", "", name.casefold().replace("ё", "е"))
 
 
 def statement_rows(pdf: Path) -> list[dict[str, str]]:
@@ -235,7 +242,11 @@ def run_statements(
     printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None, month: str = "",
 ) -> dict[str, Any]:
     """Выписки и платёжки за день по клиентам шаблона ([{name, accounts}]). preview — не печатать, а сохранить PDF туда."""
-    import pymupdf as fitz
+    try:
+        import pymupdf as fitz
+    except (ImportError, OSError) as exc:  # на старой Windows без библиотек Visual C++ — понятное сообщение вместо «DLL not found»
+        raise ValueError("Не загрузилась библиотека PDF (нужны msvcp140.dll и vcruntime140.dll в папке runtime "
+                         f"или Visual C++ 2015–2022 x86): {exc}") from exc
 
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     owner = {str(a).strip(): c["name"] for c in clients for a in c.get("accounts", []) if str(a).strip()}

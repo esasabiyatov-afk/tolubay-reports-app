@@ -38,6 +38,14 @@ if (Test-Path $settings) { Copy-Item -LiteralPath $settings -Destination "$out\a
 $stTemplates = Join-Path $repo 'statements-templates.json'
 if (Test-Path $stTemplates) { Copy-Item -LiteralPath $stTemplates -Destination "$out\app\" }
 
+# 2б. Библиотеки Visual C++ для PyMuPDF (msvcp140.dll нет во встроенном Python, а на Windows 8.1 часто нет и в системе —
+#     иначе «DLL not found»). Кладём рядом с python.exe 32-битные из SysWOW64 (VC++ 2015–2022, app-local).
+foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll') {
+    $from = Join-Path $env:SystemRoot "SysWOW64\$dll"
+    if (-not (Test-Path $from)) { throw "Нет $from — установите Visual C++ 2015–2022 x86 на этом ПК" }
+    Copy-Item -LiteralPath $from -Destination "$out\runtime\$dll" -Force
+}
+
 # 3. Среда выполнения Microsoft (UCRT) — ставится сама при первом запуске, если её нет
 Copy-Item -LiteralPath (Join-Path $cache 'vc_redist.x86.exe') -Destination "$out\install\"
 
