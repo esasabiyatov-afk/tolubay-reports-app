@@ -207,7 +207,7 @@ def printers() -> dict[str, Any]:
 
 def run_statements(
     client: Any, *, rules: dict[str, Any], groups: list[str], clients: list[dict[str, Any]], day_text: str,
-    printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None,
+    printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None, month_end: bool = False,
 ) -> dict[str, Any]:
     """Выписки и платёжки за день по клиентам шаблона ([{name, accounts}]). preview — не печатать, а сохранить PDF туда."""
     import pymupdf as fitz
@@ -229,10 +229,18 @@ def run_statements(
             account = str(t.get("AccountNo") or "").strip()
             if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
                 transfers.setdefault(owner[account], []).append(t)
+        monthly: dict[str, list[dict[str, Any]]] = {}  # конец месяца: счета «месячных» клиентов с движением за месяц
+        month_start = day.replace(day=1).strftime("%d.%m.%Y")
+        if month_end:
+            month_clients = {c["name"] for c in clients if c.get("monthly")}
+            if month_clients:
+                for item in _osv(client, rules, groups, month_start, day_text, work):
+                    if item["account"] in wanted and item["moved"] and owner[item["account"]] in month_clients:
+                        monthly.setdefault(owner[item["account"]], []).append(item)
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
-        pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки по его счетам, затем платёжки его переводов
-        for name in sorted(set(moved) | set(transfers), key=str.casefold):
+        pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
+        for name in sorted(set(moved) | set(transfers) | set(monthly), key=str.casefold):
             documents: list[Path] = []
             for item in moved.get(name, []):
                 spravka = client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work)
@@ -257,12 +265,18 @@ def run_statements(
                     notes.append(f"{name}: перевод {t.get('PaymentID')}: {exc}")
             for document in documents:
                 pieces += _pieces(document)
-        active = set(moved) | set(transfers)
+            for item in monthly.get(name, []):
+                try:
+                    pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], month_start, day_text, work))
+                except (ProtocolError, ValueError) as exc:
+                    notes.append(f"{name}: справка за месяц по {item['account']}: {exc}")
+        active = set(moved) | set(transfers) | set(monthly)
         summary = {"statements": sum(len(v) for v in moved.values()), "payments": sum(len(v) for v in transfers.values()),
-                   "internal": sum(len(v) for v in internal.values()),
+                   "internal": sum(len(v) for v in internal.values()), "monthly": sum(len(v) for v in monthly.values()),
                    "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active), "notes": notes}
         if not pieces:
-            return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."}
+            return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."
+                    + (" Справки за месяц тоже не нужны (движений за месяц не было)." if month_end else "")}
         out = fitz.open()
         compose(pieces, out)
         pages = len(out)
