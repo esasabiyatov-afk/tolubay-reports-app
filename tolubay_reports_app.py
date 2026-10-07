@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import sys
@@ -931,6 +932,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 message = str(exc) if isinstance(exc, NeedLogin) else "Сессия АБС закончилась, войдите заново"
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": message, "need_login": True})
             except Exception as exc:
+                print(f"[{datetime.now():%H:%M:%S}] ошибка {path}: {type(exc).__name__}: {exc}", flush=True)
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         def log_message(self, format: str, *args: Any) -> None:
@@ -950,6 +952,7 @@ def main() -> None:
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
         log = open(APP_DIR / "app.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115 — открыт на всё время работы
         sys.stdout = sys.stderr = log
+        faulthandler.enable(file=log)  # если процесс упадёт в нативной библиотеке — след останется в app.log
         print(f"--- запуск {datetime.now():%d.%m.%Y %H:%M:%S}")
     try:
         ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт

@@ -5,9 +5,12 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -205,15 +208,69 @@ def compose(pieces: list[Piece], out: Any) -> int:
     return len(out)
 
 
-def print_pdf(pdf: Path, printer: str, work: Path) -> None:
-    """Печать без Excel и без программы для PDF: страницы рисуются в картинки 300 dpi и уходят на принтер."""
+# --- Работа с PDF — в отдельном процессе-помощнике -------------------------------------------------------------
+# Библиотека PDF (PyMuPDF) — нативная; если на какой-то Windows (8.1) она падает целиком, падает только помощник,
+# а приложение остаётся живым и показывает код ошибки (иначе в браузере просто «Failed to fetch»).
+
+CRASH_CODES = {0xC0000135: "не найдена DLL", 0xC0000139: "в DLL нет нужной функции (слишком старая Windows/библиотека)",
+               0xC000001D: "процессор не поддерживает нужные инструкции", 0xC0000005: "ошибка доступа к памяти",
+               0xC0000409: "аварийное завершение библиотеки"}
+
+
+def _python() -> str:
+    exe = Path(sys.executable)
+    console = exe.with_name("python.exe")  # pythonw не отдаёт вывод; окна не будет — CREATE_NO_WINDOW
+    return str(console if exe.name.lower() == "pythonw.exe" and console.exists() else exe)
+
+
+def _worker(*args: str, timeout: int = 600) -> Any:
+    # встроенный Python (._pth) не читает PYTHONPATH — путь к src добавляем сами
+    boot = (f"import sys, runpy; sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r}); "
+            "runpy.run_module('automation_hub.statements', run_name='__main__')")
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    done = subprocess.run([_python(), "-X", "utf8", "-c", boot, *args], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+    if done.returncode:
+        code = done.returncode & 0xFFFFFFFF
+        why = CRASH_CODES.get(code, "")
+        tail = (done.stderr or done.stdout).strip().splitlines()[-1:] or [""]
+        raise ValueError(f"Библиотека PDF не сработала (код 0x{code:08X}{', ' + why if why else ''}). {tail[0][:300]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def _worker_main(argv: list[str]) -> None:
     import pymupdf as fitz
 
-    images = []
-    for page in fitz.open(pdf):
-        image = work / f"page-{page.number + 1:03}.png"
-        page.get_pixmap(dpi=300).save(str(image))
-        images.append(str(image))
+    command, *rest = argv
+    if command == "check":
+        doc = fitz.open()
+        doc.new_page().insert_text((50, 50), "ok")
+        result: Any = len(doc.tobytes())
+    elif command == "rows":
+        result = statement_rows(Path(rest[0]))
+    elif command == "compose":  # job.json: [{"pdf": путь, "top_half": bool}] по порядку → один PDF
+        out = fitz.open()
+        pieces: list[Piece] = []
+        for item in json.loads(Path(rest[0]).read_text(encoding="utf-8")):
+            pieces += _pieces(Path(item["pdf"]), top_half=item["top_half"])
+        compose(pieces, out)
+        out.save(rest[1])
+        result = len(out)
+    elif command == "render":  # страницы → PNG 300 dpi для печати
+        result = []
+        for page in fitz.open(rest[0]):
+            image = Path(rest[1]) / f"page-{page.number + 1:03}.png"
+            page.get_pixmap(dpi=300).save(str(image))
+            result.append(str(image))
+    else:
+        raise SystemExit(f"неизвестная команда {command}")
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def print_pdf(pdf: Path, printer: str, work: Path) -> None:
+    """Печать без Excel и без программы для PDF: страницы рисуются в картинки 300 dpi и уходят на принтер."""
+    images = _worker("render", str(pdf), str(work))
     listing = work / "pages.txt"
     listing.write_text("\n".join(images), encoding="utf-8")
     completed = subprocess.run(
@@ -242,12 +299,7 @@ def run_statements(
     printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None, month: str = "",
 ) -> dict[str, Any]:
     """Выписки и платёжки за день по клиентам шаблона ([{name, accounts}]). preview — не печатать, а сохранить PDF туда."""
-    try:
-        import pymupdf as fitz
-    except (ImportError, OSError) as exc:  # на старой Windows без библиотек Visual C++ — понятное сообщение вместо «DLL not found»
-        raise ValueError("Не загрузилась библиотека PDF (нужны msvcp140.dll и vcruntime140.dll в папке runtime "
-                         f"или Visual C++ 2015–2022 x86): {exc}") from exc
-
+    _worker("check", timeout=120)  # библиотека PDF работает на этом ПК — проверяем до долгих запросов к АБС
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     owner = {str(a).strip(): c["name"] for c in clients for a in c.get("accounts", []) if str(a).strip()}
     # «день» — дневные документы; «месяц» — справка за выбранный месяц. Старые шаблоны без флагов = только день.
@@ -282,13 +334,13 @@ def run_statements(
                     monthly.setdefault(owner[item["account"]], []).append(item)
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
-        pieces: list[Piece] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
+        jobs: list[dict[str, Any]] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
         for name in sorted(set(moved) | set(transfers) | set(monthly), key=str.casefold):
             documents: list[Path] = []
             for item in moved.get(name, []):
                 spravka = client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work)
-                pieces += _pieces(spravka)
-                for row in statement_rows(spravka):  # строка справки: № док, дата, счёт-корреспондент
+                jobs.append({"pdf": str(spravka), "top_half": False})
+                for row in _worker("rows", str(spravka)):  # строка справки: № док, дата, счёт-корреспондент
                     if row["corr"][3:8] in transfer_groups:
                         found = [t for t in client.find_transactions(row["date"], document_no=row["doc"])
                                  if {str(t.get("DebetAccount") or "").strip(), str(t.get("CreditAccount") or "").strip()}
@@ -303,28 +355,27 @@ def run_statements(
                                 notes.append(f"{name}: {exc}")
             for t in sorted(transfers.get(name, []), key=lambda t: str(t.get("OperationDate") or "")):
                 try:
-                    pieces += _pieces(client.payment_order_pdf(t, work), top_half=True)
+                    jobs.append({"pdf": str(client.payment_order_pdf(t, work)), "top_half": True})
                 except (ProtocolError, ValueError) as exc:
                     notes.append(f"{name}: перевод {t.get('PaymentID')}: {exc}")
-            for document in documents:
-                pieces += _pieces(document)
+            jobs += [{"pdf": str(document), "top_half": False} for document in documents]
             for item in monthly.get(name, []):
                 try:
-                    pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], month_start, month_end, work))
+                    jobs.append({"pdf": str(client.account_statement_pdf(item["account"], item["currency"], month_start,
+                                                                         month_end, work)), "top_half": False})
                 except (ProtocolError, ValueError) as exc:
                     notes.append(f"{name}: справка за месяц по {item['account']}: {exc}")
         active = set(moved) | set(transfers) | set(monthly)
         summary = {"statements": sum(len(v) for v in moved.values()), "payments": sum(len(v) for v in transfers.values()),
                    "internal": sum(len(v) for v in internal.values()), "monthly": sum(len(v) for v in monthly.values()),
                    "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active), "notes": notes}
-        if not pieces:
+        if not jobs:
             return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."
                     + (" Справки за месяц тоже не нужны (движений за месяц не было)." if month else "")}
-        out = fitz.open()
-        compose(pieces, out)
-        pages = len(out)
+        job_file = work / "job.json"
+        job_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
         combined = work / f"Выписки {day_text}.pdf"
-        out.save(str(combined))
+        pages = _worker("compose", str(job_file), str(combined))
         if preview is not None:
             shutil.copyfile(combined, preview)
         else:
@@ -332,3 +383,7 @@ def run_statements(
         return {**summary, "pages": pages}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":  # процесс-помощник для PDF: python -m automation_hub.statements <команда> ...
+    _worker_main(sys.argv[1:])
