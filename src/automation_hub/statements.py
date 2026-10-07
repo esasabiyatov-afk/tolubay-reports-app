@@ -93,15 +93,11 @@ def statement_rows(pdf: Path) -> list[dict[str, str]]:
 
 def _content_bottom(page: Any) -> float:
     """Нижняя граница содержимого страницы (без подвала «Дата печати…»)."""
-    import pymupdf as fitz
-
-    box = fitz.Rect()
-    for block in page.get_text("blocks"):
-        if not str(block[4]).strip().startswith(FOOTER):
-            box |= fitz.Rect(block[:4])
-    for drawing in page.get_drawings():
-        box |= drawing["rect"]
-    return box.y1 if not box.is_empty else 0.0
+    # Берём y1 напрямую: горизонтальная линия — прямоугольник нулевой высоты, при объединении Rect он теряется
+    # (и нижняя рамка таблицы обрезалась).
+    bottoms = [block[3] for block in page.get_text("blocks") if not str(block[4]).strip().startswith(FOOTER)]
+    bottoms += [drawing["rect"].y1 + (drawing.get("width") or 0) for drawing in page.get_drawings()]
+    return max(bottoms, default=0.0)
 
 
 MIN_SCALE = 0.85  # чуть длиннее половины — ужимаем до 85%, чтобы влезло в половинку
