@@ -122,7 +122,7 @@ def _pieces(pdf: Path, *, top_half: bool = False) -> list[tuple[Any, Any, bool]]
     """Куски для печати: (страница, область, половинка ли). top_half — только верхняя копия платёжки."""
     import pymupdf as fitz
 
-    doc = fitz.open(pdf)
+    doc = fitz.open(stream=pdf.read_bytes(), filetype="pdf")  # целиком в память: файл потом можно перезаписать/удалить
     result = []
     for page in doc:
         half = page.rect.height / 2
