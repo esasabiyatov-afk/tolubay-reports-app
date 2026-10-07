@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -207,36 +207,43 @@ def printers() -> dict[str, Any]:
 
 def run_statements(
     client: Any, *, rules: dict[str, Any], groups: list[str], clients: list[dict[str, Any]], day_text: str,
-    printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None, month_end: bool = False,
+    printer: str, preview: Path | None = None, transfer_groups: list[str] | None = None, month: str = "",
 ) -> dict[str, Any]:
     """Выписки и платёжки за день по клиентам шаблона ([{name, accounts}]). preview — не печатать, а сохранить PDF туда."""
     import pymupdf as fitz
 
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     owner = {str(a).strip(): c["name"] for c in clients for a in c.get("accounts", []) if str(a).strip()}
-    wanted = set(owner)
+    # «день» — дневные документы; «месяц» — справка за выбранный месяц. Старые шаблоны без флагов = только день.
+    wanted = {a for a, name in owner.items() if next(c for c in clients if c["name"] == name).get("daily", True)}
+    month_clients = {c["name"] for c in clients if c.get("monthly")}
+    month_start = month_end = ""
+    if month:
+        first = datetime.strptime("01." + month, "%d.%m.%Y").date()
+        last = (first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        if first > day:
+            raise ValueError(f"Месяц {month} ещё не начался на дату {day_text}")
+        month_start, month_end = first.strftime("%d.%m.%Y"), min(last, day).strftime("%d.%m.%Y")
     transfer_groups = {g.strip() for g in (transfer_groups or TRANSFER_GROUPS) if g.strip()}
-    if not wanted:
-        raise ValueError("Выберите клиентов (или шаблон)")
+    if not wanted and not (month and month_clients):
+        raise ValueError("Выберите клиентов (или шаблон)" if not owner else
+                         "У выбранных клиентов только «месяц» — выберите месяц вверху")
     work = Path(tempfile.mkdtemp(prefix="tolubay-vypiski-"))
     try:
         moved: dict[str, list[dict[str, Any]]] = {}  # клиент → его счета с оборотами за день
-        for item in _osv(client, rules, groups, day_text, day_text, work):
+        for item in _osv(client, rules, groups, day_text, day_text, work) if wanted else []:
             if item["account"] in wanted and item["moved"]:
                 moved.setdefault(owner[item["account"]], []).append(item)
         transfers: dict[str, list[dict[str, Any]]] = {}
-        for t in client.list_clearing_gross(day):
+        for t in client.list_clearing_gross(day) if wanted else []:
             account = str(t.get("AccountNo") or "").strip()
             if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
                 transfers.setdefault(owner[account], []).append(t)
-        monthly: dict[str, list[dict[str, Any]]] = {}  # конец месяца: счета «месячных» клиентов с движением за месяц
-        month_start = day.replace(day=1).strftime("%d.%m.%Y")
-        if month_end:
-            month_clients = {c["name"] for c in clients if c.get("monthly")}
-            if month_clients:
-                for item in _osv(client, rules, groups, month_start, day_text, work):
-                    if item["account"] in wanted and item["moved"] and owner[item["account"]] in month_clients:
-                        monthly.setdefault(owner[item["account"]], []).append(item)
+        monthly: dict[str, list[dict[str, Any]]] = {}  # выбранный месяц: счета «месячных» клиентов с движением за месяц
+        if month and month_clients:
+            for item in _osv(client, rules, groups, month_start, month_end, work):
+                if item["account"] in owner and item["moved"] and owner[item["account"]] in month_clients:
+                    monthly.setdefault(owner[item["account"]], []).append(item)
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
         pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
@@ -267,7 +274,7 @@ def run_statements(
                 pieces += _pieces(document)
             for item in monthly.get(name, []):
                 try:
-                    pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], month_start, day_text, work))
+                    pieces += _pieces(client.account_statement_pdf(item["account"], item["currency"], month_start, month_end, work))
                 except (ProtocolError, ValueError) as exc:
                     notes.append(f"{name}: справка за месяц по {item['account']}: {exc}")
         active = set(moved) | set(transfers) | set(monthly)
@@ -276,7 +283,7 @@ def run_statements(
                    "clients": len(active), "quiet": sorted({c["name"] for c in clients} - active), "notes": notes}
         if not pieces:
             return {**summary, "pages": 0, "message": f"За {day_text} у выбранных клиентов движений не было — печатать нечего."
-                    + (" Справки за месяц тоже не нужны (движений за месяц не было)." if month_end else "")}
+                    + (" Справки за месяц тоже не нужны (движений за месяц не было)." if month else "")}
         out = fitz.open()
         compose(pieces, out)
         pages = len(out)

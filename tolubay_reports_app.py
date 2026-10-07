@@ -339,8 +339,8 @@ class ReportService:
         if not name:
             raise ValueError("Введите название шаблона")
         clean = [{"name": str(c.get("name", "")).strip(), "accounts": [str(a).strip() for a in c.get("accounts", []) if str(a).strip()],
-                  "monthly": bool(c.get("monthly"))}
-                 for c in clients if str(c.get("name", "")).strip()]
+                  "daily": bool(c.get("daily", True)), "monthly": bool(c.get("monthly"))}
+                 for c in clients if str(c.get("name", "")).strip() and (c.get("daily", True) or c.get("monthly"))]
         if not clean:
             raise ValueError("Отметьте хотя бы одного клиента")
         data = self._statements_data()
@@ -355,7 +355,7 @@ class ReportService:
         return data
 
     def statements_run(self, day_text: str, clients: list[dict[str, Any]], printer: str, preview: bool,
-                       transfer_groups: list[str], month_end: bool = False) -> dict[str, Any]:
+                       transfer_groups: list[str], month: str = "") -> dict[str, Any]:
         rules = load_settings(PASSIVE_SETTINGS_FILE)["rules"]
         data = self._statements_data()
         transfer_groups = [g.strip() for g in transfer_groups if g.strip()]
@@ -367,7 +367,7 @@ class ReportService:
         target = Path(tempfile.gettempdir()) / "tolubay-vypiski-preview.pdf" if preview else None
         result = self.with_relogin(lambda: run_statements(
             self.require_client(), rules=rules, groups=data["groups"], clients=clients,
-            day_text=day_text.strip(), printer=printer, preview=target, transfer_groups=transfer_groups, month_end=month_end,
+            day_text=day_text.strip(), printer=printer, preview=target, transfer_groups=transfer_groups, month=month.strip(),
         ))
         if target is not None and result.get("pages"):
             self.statements_preview = target.read_bytes()
@@ -655,7 +655,7 @@ input,select,textarea,button{font:inherit;padding:3px 6px}input,select,textarea{
 button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row>*{width:auto}
 .top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 8px}
 .note{color:#56616f;margin:2px 0}.ok{color:#187342}.error{color:#b42318}ol{padding-left:22px;margin:4px 0}li{margin:2px 0}
-.users{border:1px solid #d6dce5;height:300px;overflow-y:auto;overflow-x:hidden;padding:4px;columns:2;column-gap:12px}.users label{padding:1px 2px;margin:0;break-inside:avoid;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.users input{width:auto}.st-row{display:flex;align-items:center;break-inside:avoid}.st-row>label:first-child{flex:1;min-width:0}.users .st-month{flex:none;font-size:11px;color:#667;overflow:visible}
+.users{border:1px solid #d6dce5;height:300px;overflow-y:auto;overflow-x:hidden;padding:4px;columns:2;column-gap:12px}.users label{padding:1px 2px;margin:0;break-inside:avoid;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.users input{width:auto}.st-row{display:flex;align-items:center;gap:4px;break-inside:avoid;padding:1px 2px}.users .st-flag{flex:none;font-size:11px;color:#667;overflow:visible;padding:0}.st-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
 details>summary{cursor:pointer;color:#56616f}
 .modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
@@ -664,7 +664,7 @@ details>summary{cursor:pointer;color:#56616f}
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button></div>
-<div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="Включается сама в последний рабочий день месяца" style="display:flex;align-items:center;gap:4px;white-space:nowrap"><input type="checkbox" id="st_month" style="width:auto"> + выписки за месяц</label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
+<div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <div class="two"><section><h2>Настройка шаблона</h2><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups"></label>
 <div class="row" style="margin-top:6px"><button onclick="stLoadClients()">Загрузить клиентов из АБС</button></div>
 <label>Группы счетов клиентов для переводов (счёт-корреспондент в справке)<input id="st_tgroups"></label>
@@ -721,16 +721,18 @@ let stClients=[],stSel={},stTemplates={},stLoaded=false;
 async function stInit(){if(stLoaded)return;stLoaded=true;document.getElementById('st_date').value=today();stDateChanged();try{let x=await api('/api/statements-state');stTemplates=x.templates;document.getElementById('st_groups').value=x.groups.join(', ');document.getElementById('st_tgroups').value=x.transfer_groups.join(', ');let p=document.getElementById('st_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;let saved=null;try{saved=localStorage.getItem('st_printer')}catch(e){}if(saved&&x.printers.includes(saved))p.value=saved;stFillTemplates()}catch(e){stMsg(e.message,'error')}}
 function stMsg(t,c='note'){let e=document.getElementById('st_result');e.className=c;e.textContent=t}
 function stFillTemplates(sel){let s=document.getElementById('st_tpl');s.innerHTML='';let names=Object.keys(stTemplates);names.forEach(n=>s.add(new Option(n,n)));if(!names.length)s.add(new Option('— шаблонов пока нет —',''));if(sel)s.value=sel;stPickTemplate()}
-function stPickTemplate(){let n=v('st_tpl'),t=stTemplates[n];if(!t)return;document.getElementById('st_name').value=n;stSel={};for(const c of t)stSel[c.name]={accounts:c.accounts,monthly:!!c.monthly};let known=new Set(stClients.map(c=>c.name));stClients=[...stClients,...t.filter(c=>!known.has(c.name))];stRender()}
-function stRender(){let q=v('st_filter').toLowerCase(),box=document.getElementById('st_clients');box.innerHTML='';[...stClients].sort((a,b)=>(stSel[b.name]?1:0)-(stSel[a.name]?1:0)||a.name.localeCompare(b.name)).forEach(c=>{if(q&&!c.name.toLowerCase().includes(q)&&!stSel[c.name])return;let row=document.createElement('div'),l=document.createElement('label'),i=document.createElement('input'),ml=document.createElement('label'),m=document.createElement('input');row.className='st-row';i.type='checkbox';i.checked=!!stSel[c.name];m.type='checkbox';m.checked=!!(stSel[c.name]&&stSel[c.name].monthly);m.disabled=!i.checked;i.onchange=()=>{if(i.checked)stSel[c.name]={accounts:c.accounts,monthly:false};else delete stSel[c.name];m.checked=false;m.disabled=!i.checked;stCount()};m.onchange=()=>{if(stSel[c.name])stSel[c.name].monthly=m.checked;stCount()};l.title=c.accounts.join(', ');l.append(i,' '+c.name);ml.className='st-month';ml.title='Забирает и выписку за месяц';ml.append(m,' за месяц');row.append(l,ml);box.append(row)});stCount()}
-function stCount(){document.getElementById('st_count').textContent='отмечено: '+Object.keys(stSel).length+' из '+stClients.length+', за месяц: '+Object.values(stSel).filter(s=>s.monthly).length}
-function stChosen(){return Object.entries(stSel).map(([name,s])=>({name,accounts:s.accounts,monthly:s.monthly}))}
-function stMonthEnd(t){let m=/^(\d\d)\.(\d\d)\.(\d{4})$/.exec(t);if(!m)return false;let d=new Date(+m[3],+m[2]-1,+m[1]),n=new Date(d);do n.setDate(n.getDate()+1);while(n.getDay()===0||n.getDay()===6);return n.getMonth()!==d.getMonth()}
-function stDateChanged(){document.getElementById('st_month').checked=stMonthEnd(v('st_date'))}
+function stPickTemplate(){let n=v('st_tpl'),t=stTemplates[n];if(!t)return;document.getElementById('st_name').value=n;stSel={};for(const c of t)stSel[c.name]={accounts:c.accounts,daily:c.daily!==false,monthly:!!c.monthly};let known=new Set(stClients.map(c=>c.name));stClients=[...stClients,...t.filter(c=>!known.has(c.name))];stRender()}
+function stRender(){let q=v('st_filter').toLowerCase(),box=document.getElementById('st_clients');box.innerHTML='';[...stClients].sort((a,b)=>(stSel[b.name]?1:0)-(stSel[a.name]?1:0)||a.name.localeCompare(b.name)).forEach(c=>{if(q&&!c.name.toLowerCase().includes(q)&&!stSel[c.name])return;let row=document.createElement('div'),s=stSel[c.name]||{},box2=(k,txt,tip)=>{let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=!!s[k];i.onchange=()=>{let cur=stSel[c.name]||{accounts:c.accounts,daily:false,monthly:false};cur[k]=i.checked;if(cur.daily||cur.monthly)stSel[c.name]=cur;else delete stSel[c.name];stCount()};l.className='st-flag';l.title=tip;l.append(i,txt);return l},name=document.createElement('span');row.className='st-row';name.className='st-name';name.title=c.accounts.join(', ');name.textContent=c.name;row.append(box2('daily','день','Забирает выписки за день'),box2('monthly','мес.','Забирает выписку за месяц'),name);box.append(row)});stCount()}
+function stCount(){let s=Object.values(stSel);document.getElementById('st_count').textContent='отмечено: '+s.length+' из '+stClients.length+' (день: '+s.filter(x=>x.daily).length+', месяц: '+s.filter(x=>x.monthly).length+')'}
+function stChosen(){return Object.entries(stSel).map(([name,s])=>({name,accounts:s.accounts,daily:!!s.daily,monthly:!!s.monthly}))}
+const MONTHS=['январь','февраль','март','апрель','май','июнь','июль','август','сентябрь','октябрь','ноябрь','декабрь'];
+function stDate(t){let m=/^(\d\d)\.(\d\d)\.(\d{4})$/.exec(t);return m?new Date(+m[3],+m[2]-1,+m[1]):null}
+function stMonthEnd(d){let n=new Date(d);do n.setDate(n.getDate()+1);while(n.getDay()===0||n.getDay()===6);return n.getMonth()!==d.getMonth()}
+function stDateChanged(){let d=stDate(v('st_date')),s=document.getElementById('st_month');s.innerHTML='';s.add(new Option('— нет —',''));if(!d)return;for(let k=0;k<12;k++){let m=new Date(d.getFullYear(),d.getMonth()-k,1);s.add(new Option('за '+MONTHS[m.getMonth()]+' '+m.getFullYear(),String(m.getMonth()+1).padStart(2,'0')+'.'+m.getFullYear()))}s.value=stMonthEnd(d)?s.options[1].value:''}
 async function stLoadClients(){try{stMsg('Загружаю клиентов из АБС (ведомость с начала года)…');let x=await api('/api/statements-clients',{groups:v('st_groups').split(/[,;\s]+/).filter(Boolean)});let fresh=new Map(x.clients.map(c=>[c.name,c]));for(const n in stSel)if(fresh.has(n))stSel[n].accounts=fresh.get(n).accounts;stClients=x.clients.concat(stClients.filter(c=>!fresh.has(c.name)&&stSel[c.name]));stRender();stMsg('Клиентов: '+x.clients.length)}catch(e){stMsg(e.message,'error')}}
 async function stSave(){try{let n=v('st_name');let x=await api('/api/statements-template-save',{name:n,clients:stChosen()});stTemplates=x.templates;stFillTemplates(n);stMsg('Шаблон «'+n+'» сохранён','ok')}catch(e){stMsg(e.message,'error')}}
 async function stDelete(){let n=v('st_tpl');if(!n||!confirm('Удалить шаблон «'+n+'»?'))return;try{let x=await api('/api/statements-template-delete',{name:n});stTemplates=x.templates;stFillTemplates();stMsg('Шаблон удалён','ok')}catch(e){stMsg(e.message,'error')}}
-async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview,transfer_groups:v('st_tgroups').split(/[,;\s]+/).filter(Boolean),month_end:document.getElementById('st_month').checked});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. — выписок '+x.statements+', платёжек гросс/клиринг '+x.payments+', внутренних переводов '+x.internal+' (клиентов: '+x.clients+').'+(x.quiet.length?' Без движения: '+x.quiet.length+' — '+x.quiet.join(', '):'')+(x.notes&&x.notes.length?' Не напечатано: '+x.notes.join('; '):'');stMsg(t,x.notes&&x.notes.length?'error':'ok');if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
+async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview,transfer_groups:v('st_tgroups').split(/[,;\s]+/).filter(Boolean),month:v('st_month')});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. — выписок '+x.statements+', платёжек гросс/клиринг '+x.payments+', внутренних переводов '+x.internal+' (клиентов: '+x.clients+').'+(x.quiet.length?' Без движения: '+x.quiet.length+' — '+x.quiet.join(', '):'')+(x.notes&&x.notes.length?' Не напечатано: '+x.notes.join('; '):'');stMsg(t,x.notes&&x.notes.length?'error':'ok');if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
 function showTab(n){if(n==='statements')stInit();for(const t of ['memorial','passive','statements']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -916,7 +918,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.statements_run(str(data.get("date", "")), data.get("clients", []),
                                                      str(data.get("printer", "")), bool(data.get("preview", False)),
                                                      [str(g) for g in data.get("transfer_groups", [])],
-                                                     bool(data.get("month_end", False)))
+                                                     str(data.get("month", "")))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
