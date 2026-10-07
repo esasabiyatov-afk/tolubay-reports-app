@@ -100,7 +100,7 @@ def _content_bottom(page: Any) -> float:
     return max(bottoms, default=0.0)
 
 
-MIN_SCALE = 0.85  # чуть длиннее половины — ужимаем до 85%, чтобы влезло в половинку
+MIN_SCALE = 0.75  # длиннее половины — ужимаем до 75% (дальше мелко), чтобы влезло в половинку
 A4 = (595.28, 841.89)  # лист печати, пт (справка АБС приходит в Letter — вписываем по ширине)
 
 
@@ -152,23 +152,29 @@ def _place(sheet: Any, page: Any, clip: Any, top: float) -> None:
 
 
 def compose(pieces: list[tuple[Any, Any, bool]], out: Any) -> int:
-    """Раскладывает куски на листы А4 (ориентация — по исходной странице): половинки по две, с линией отреза."""
+    """Раскладывает куски на листы А4 (ориентация — по исходной странице): половинки по две, с линией отреза.
+
+    Половинка ложится в пустой низ самого раннего начатого листа, даже если между ними был целый лист —
+    так бумаги уходит меньше (порядок по клиентам может немного сдвинуться; после отреза каждая половинка — один документ).
+    """
     import pymupdf as fitz
 
-    pending: Any = None  # лист, у которого занята только верхняя половина
+    # номера листов (ссылки на страницы PyMuPDF после new_page становятся недействительными), у которых
+    # занята только верхняя половина; ориентация — альбомная ли
+    open_sheets: list[tuple[int, bool]] = []
     for page, clip, is_half in pieces:
         width, height = _sheet_size(page)
         if is_half:
-            if pending is not None and (pending.rect.width > pending.rect.height) == (width > height):
-                _place(pending, page, clip, height / 2 + HALF_GAP)
-                pending = None
+            spot = next((s for s in open_sheets if s[1] == (width > height)), None)
+            if spot is not None:
+                _place(out[spot[0]], page, clip, height / 2 + HALF_GAP)
+                open_sheets.remove(spot)
                 continue
             sheet = out.new_page(width=width, height=height)
             _place(sheet, page, clip, 0)
             sheet.draw_line((20, height / 2), (width - 20, height / 2), color=(0.5, 0.5, 0.5), width=0.6, dashes="[4 4] 0")
-            pending = sheet
+            open_sheets.append((sheet.number, width > height))
         else:
-            pending = None
             out.new_page(width=width, height=height).show_pdf_page(fitz.Rect(0, 0, width, height), page.parent, page.number)
     return len(out)
 
