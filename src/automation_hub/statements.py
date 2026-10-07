@@ -118,64 +118,83 @@ def _second_copy_top(page: Any) -> float | None:
     return min(again) if again else None
 
 
-def _pieces(pdf: Path, *, top_half: bool = False) -> list[tuple[Any, Any, bool]]:
-    """Куски для печати: (страница, область, половинка ли). top_half — только верхняя копия платёжки."""
+def _content_top(page: Any) -> float:
+    tops = [block[1] for block in page.get_text("blocks") if str(block[4]).strip()]
+    tops += [drawing["rect"].y0 for drawing in page.get_drawings()]
+    return min(tops, default=0.0)
+
+
+Piece = tuple[list[tuple[Any, Any]], bool]  # (части: [(страница, область)] — ставятся одна под другой, половинка ли)
+
+
+def _pieces(pdf: Path, *, top_half: bool = False) -> list[Piece]:
+    """Куски для печати. top_half — только верхняя копия платёжки.
+
+    Одностраничный документ до ~133% половины листа — половинка. Многостраничный: страницы без полей и подвала
+    ставятся друг под другом, если так выходит меньше листов (ужатие не мельче MIN_SCALE) — например,
+    вторая страница справки с одними итогами встаёт под первую.
+    """
     import pymupdf as fitz
 
     doc = fitz.open(stream=pdf.read_bytes(), filetype="pdf")  # целиком в память: файл потом можно перезаписать/удалить
-    result = []
+    width, height = _sheet_size(doc[0])
+    fit = min(1.0, width / doc[0].rect.width)  # ужатие по ширине листа A4
+    if top_half:
+        return [([(page, fitz.Rect(0, 0, page.rect.width, min((_second_copy_top(page) or page.rect.height / 2) - 2,
+                                                               page.rect.height)))], True) for page in doc]
+    parts = []
     for page in doc:
-        half = page.rect.height / 2
-        if top_half:
-            cut = _second_copy_top(page) or half
-            result.append((page, fitz.Rect(0, 0, page.rect.width, min(cut - 2, page.rect.height)), True))
-            continue
-        bottom = _content_bottom(page) + 4
-        width, height = _sheet_size(page)
-        fit = min(1.0, width / page.rect.width)  # ужатие по ширине листа A4
-        if len(doc) == 1 and bottom * fit * MIN_SCALE <= height / 2 - HALF_GAP:
-            result.append((page, fitz.Rect(0, 0, page.rect.width, bottom), True))
-        else:
-            result.append((page, page.rect, False))
-    return result
+        top = 0.0 if page.number == 0 else max(0.0, _content_top(page) - 4)
+        parts.append((page, fitz.Rect(0, top, page.rect.width, min(page.rect.height, _content_bottom(page) + 4))))
+    if len(parts) == 1 and parts[0][1].height * fit * MIN_SCALE <= height / 2 - HALF_GAP:
+        return [(parts, True)]
+    pieces: list[Piece] = []
+    group: list[tuple[Any, Any]] = []
+    for part in parts:  # жадно: страницы подряд на один лист, пока влезают при ужатии не мельче MIN_SCALE
+        if group and (sum(c.height for _, c in group) + part[1].height) * fit * MIN_SCALE > height:
+            pieces.append((group, False))
+            group = []
+        group.append(part)
+    pieces.append((group, False))
+    return pieces
 
 
-def _place(sheet: Any, page: Any, clip: Any, top: float) -> None:
-    """Кусок — в половину листа начиная с top: по ширине как есть, а если длинноват — ужать пропорционально."""
+def _place(sheet: Any, parts: list[tuple[Any, Any]], top: float, room: float) -> None:
+    """Части — одна под другой с позиции top в пределах room: по ширине листа, а если длинно — ужать пропорционально."""
     import pymupdf as fitz
 
-    room = sheet.rect.height / 2 - HALF_GAP
-    scale = min(1.0, room / clip.height, sheet.rect.width / clip.width)
-    width, height = clip.width * scale, clip.height * scale
-    left = (sheet.rect.width - width) / 2
-    sheet.show_pdf_page(fitz.Rect(left, top, left + width, top + height), page.parent, page.number, clip=clip)
+    total = sum(clip.height for _, clip in parts)
+    scale = min(1.0, room / total, min(sheet.rect.width / clip.width for _, clip in parts))
+    for page, clip in parts:
+        width, height = clip.width * scale, clip.height * scale
+        left = (sheet.rect.width - width) / 2
+        sheet.show_pdf_page(fitz.Rect(left, top, left + width, top + height), page.parent, page.number, clip=clip)
+        top += height
 
 
-def compose(pieces: list[tuple[Any, Any, bool]], out: Any) -> int:
+def compose(pieces: list[Piece], out: Any) -> int:
     """Раскладывает куски на листы А4 (ориентация — по исходной странице): половинки по две, с линией отреза.
 
     Половинка ложится в пустой низ самого раннего начатого листа, даже если между ними был целый лист —
     так бумаги уходит меньше (порядок по клиентам может немного сдвинуться; после отреза каждая половинка — один документ).
     """
-    import pymupdf as fitz
-
     # номера листов (ссылки на страницы PyMuPDF после new_page становятся недействительными), у которых
     # занята только верхняя половина; ориентация — альбомная ли
     open_sheets: list[tuple[int, bool]] = []
-    for page, clip, is_half in pieces:
-        width, height = _sheet_size(page)
+    for parts, is_half in pieces:
+        width, height = _sheet_size(parts[0][0])
         if is_half:
             spot = next((s for s in open_sheets if s[1] == (width > height)), None)
             if spot is not None:
-                _place(out[spot[0]], page, clip, height / 2 + HALF_GAP)
+                _place(out[spot[0]], parts, height / 2 + HALF_GAP, height / 2 - HALF_GAP)
                 open_sheets.remove(spot)
                 continue
             sheet = out.new_page(width=width, height=height)
-            _place(sheet, page, clip, 0)
+            _place(sheet, parts, 0, height / 2 - HALF_GAP)
             sheet.draw_line((20, height / 2), (width - 20, height / 2), color=(0.5, 0.5, 0.5), width=0.6, dashes="[4 4] 0")
             open_sheets.append((sheet.number, width > height))
         else:
-            out.new_page(width=width, height=height).show_pdf_page(fitz.Rect(0, 0, width, height), page.parent, page.number)
+            _place(out.new_page(width=width, height=height), parts, 0, height)
     return len(out)
 
 
@@ -252,7 +271,7 @@ def run_statements(
                     monthly.setdefault(owner[item["account"]], []).append(item)
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
-        pieces: list[tuple[Any, Any, bool]] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
+        pieces: list[Piece] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
         for name in sorted(set(moved) | set(transfers) | set(monthly), key=str.casefold):
             documents: list[Path] = []
             for item in moved.get(name, []):
