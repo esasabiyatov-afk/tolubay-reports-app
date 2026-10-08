@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +26,15 @@ from .passive_safe import copy_to_book, create_month_book, ensure_free, has_day_
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
 INTERNAL_ROWS = 20  # в листе под внутренние проплаты строки 91–110
+REQUESTS_DATE_CELL = "I1"  # дата в заголовке «Заявки на …»
+
+
+def next_workday(day: datetime) -> datetime:
+    """Следующий рабочий день (пн–пт): после пятницы — понедельник."""
+    day += timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
 
 
 def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: Path, notes: list[str]) -> list[dict[str, Any]]:
@@ -201,6 +210,7 @@ def run_passive(
 
     # курсы и доходы: отчёт по шаблону вал.xlsx (см. income_cells)
     data["cells"] = income_cells(client, Path(paths["rates_template"]), day, work_dir)
+    data["cells"][REQUESTS_DATE_CELL] = next_workday(day)  # «Заявки на …» — вместо формулы =TODAY()+1
     step("курсы и доходы (шаблон)")
 
     sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir, writer=rules.get("writer", "python"))

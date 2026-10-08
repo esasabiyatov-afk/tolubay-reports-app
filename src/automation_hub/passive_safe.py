@@ -264,6 +264,8 @@ def safe_write(
         for address, has_bold in _input_cells(data):
             value = calc[address].value
             expected[address] = value
+            if isinstance(value, (date, datetime)):  # дата → число дней Excel (формат ячейки из образца сохраняется)
+                value = (datetime(value.year, value.month, value.day) - datetime(1899, 12, 30)).days
             cells.append({"a": address, "v": value, "b": bool(calc[address].font.b) if has_bold else None})
         final = draft  # книга, сохранённая Python (openpyxl)
         if writer == "excel":
