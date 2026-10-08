@@ -13,6 +13,8 @@ from .passive import (
     cash_block,
     cash_lines,
     clearing_blocks,
+    internal_name,
+    internal_transfers,
     memorial_order_count,
     read_vu,
     rko_counts,
@@ -20,8 +22,53 @@ from .passive import (
 )
 from .passive_settings import resolve_paths
 from .passive_safe import copy_to_book, create_month_book, ensure_free, has_day_sheet, safe_write
+from .statements import _osv  # ведомость по группам: номер счёта → название (с очисткой «, Расчетный счет…, KGS»)
 
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
+
+INTERNAL_ROWS = 20  # в листе под внутренние проплаты строки 91–110
+_PRODUCT = re.compile(r"(^[A-Z]{3}$|мес\.?$|депозит|сч[её]т|элкарт|visa|карт|востребовани|вклад|физическое лицо|\(\d)", re.I)
+
+
+def account_owner(name: str) -> str:
+    """Название счёта → владелец: «Элкарт, KGS, 24 мес., Исакова Б.У.» → «Исакова Б.У.»;
+    «ОсДО Ломбард ДАЙЫМ, Срочный депозит VIP ФКУ, KGS, 12 мес.» → «ОсДО Ломбард ДАЙЫМ»."""
+    parts = [p.strip() for p in " ".join(str(name).split()).split(",") if p.strip()]
+    owners = [p for p in parts if not _PRODUCT.search(p)]
+    return owners[0] if owners else " ".join(str(name).split())
+
+
+def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: Path, notes: list[str]) -> list[dict[str, Any]]:
+    """Внутренние проплаты: «Отправитель на Получатель» и сумма; названия счетов — из ведомости за день."""
+    found = internal_transfers(client.day_transactions(day_text), rules)
+    if not found:
+        return []
+    groups = sorted({a[3:8] for t in found for a in (t["debit"], t["credit"])})
+    names = {item["account"]: account_owner(item["name"]) for item in _osv(client, rules, groups, day_text, day_text, work_dir)}
+    persons = set(rules["person_groups"])
+    # один отправитель → несколько физ. лиц (зарплата на карты) — одной строкой с суммой, как вписывали вручную
+    to_persons: dict[str, list[dict[str, Any]]] = {}
+    for t in found:
+        if t["credit"][3:8] in persons:
+            to_persons.setdefault(t["debit"], []).append(t)
+    rows, done = [], set()
+    for t in found:
+        sender = internal_name(t["debit"], names, rules)
+        group = to_persons.get(t["debit"], [])
+        if t["credit"][3:8] in persons and len({g["credit"] for g in group}) > 1:
+            if t["debit"] not in done:
+                done.add(t["debit"])
+                rows.append({"name": f"{sender} на физ. лица ({len({g['credit'] for g in group})})",
+                             "amount": round(sum(g["amount"] for g in group), 2)})
+            continue
+        rows.append({"name": f"{sender} на {internal_name(t['credit'], names, rules)}", "amount": t["amount"]})
+    if len(rows) > INTERNAL_ROWS:  # не влезают — оставляем крупные, остальное в замечание
+        rows.sort(key=lambda r: -r["amount"])
+        notes.append(f"Внутренних проплат {len(rows)}, в лист поместились {INTERNAL_ROWS} крупнейших — "
+                     f"остальные {len(rows) - INTERNAL_ROWS} впишите вручную.")
+        rows = rows[:INTERNAL_ROWS]
+    return rows
+
 
 def book_path(paths: dict[str, str], year: int, month: int) -> Path:
     """Книга месяца. Год в имени папки (Actpass_2026) подставляется по дате: в январе — Actpass_2027."""
@@ -132,8 +179,10 @@ def run_passive(
     data["incoming"], data["outgoing"] = blocks["incoming"], blocks["outgoing"]
     data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
     data["requests"] = top_requests(blocks["incoming"], rules["requests_top"])  # клиент снимет завтра
-    data["internal"] = []  # внутренние проплаты вписывает человек в готовый лист; здесь только очищаем вчерашние
     step("клиринг/гросс")
+    early_notes: list[str] = []  # замечания до записи книги
+    data["internal"] = internal_rows(client, day_text, rules, work_dir, early_notes)
+    step("внутренние проплаты (опердневник)")
 
     cash_fields = {
         "FileFormat.Value": "", "Branch.All": "False", "Branch.Value": rules["branch_id"], "Office.All": "False",
@@ -167,6 +216,7 @@ def run_passive(
     step("курсы и доходы (шаблон)")
 
     sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir, writer=rules.get("writer", "python"))
+    notes = early_notes + notes
     step("запись книги")
     if paths.get("actpass_file"):
         actpass_name = str(paths["actpass_file"]).format(month=MONTHS[day.month - 1])

@@ -13,6 +13,41 @@ def _rules(rules: dict[str, Any] | None) -> dict[str, Any]:
     return {**DEFAULT_RULES, **(rules or {})}
 
 
+def internal_transfers(transactions: Iterable[dict[str, Any]], rules: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Внутренние проплаты из опердневника за день (проводки в сомах, каждая отдельно, по времени).
+
+    Берём проводку, если одна сторона — р/с клиента (client_groups), а другая — счёт клиента (р/с или физ. лицо,
+    person_groups) или счёт банка (bank_groups: расходы 8…, предоплата 11501). Касса, корсчёт, комиссии, кредиты,
+    конвертации и физ.→физ. не попадают. Возвращает проводки с номерами счетов — названия подставляет вызывающий.
+    """
+    rules = _rules(rules)
+    rs, persons = set(rules["client_groups"]), set(rules["person_groups"])
+    bank = tuple(rules["bank_groups"])
+    seen, result = set(), []
+    for t in sorted(transactions, key=lambda t: str(t.get("OperationDate") or "")):
+        key = (t.get("Position"), t.get("Positionn"))
+        currency = (t.get("Currency") or {}).get("ID")
+        if key in seen or str(currency) != str(rules["currency_id"]):
+            continue
+        dt, ct = str(t.get("DtBalanceGroup") or ""), str(t.get("CtBalanceGroup") or "")
+        other = ct if dt in rs else dt if ct in rs else None  # вторая сторона, если хотя бы одна — р/с клиента
+        if other is None or not (other in rs or other in persons or (bank and other.startswith(bank))):
+            continue
+        seen.add(key)
+        result.append({"debit": str(t.get("DebetAccount") or "").strip(), "credit": str(t.get("CreditAccount") or "").strip(),
+                       "amount": round(float(t.get("Summ") or 0), 2)})
+    return result
+
+
+def internal_name(account: str, names: dict[str, str], rules: dict[str, Any] | None = None) -> str:
+    """Название счёта для строки «Отправитель на Получатель»: ИП — с приставкой, неизвестный счёт — номером."""
+    rules = _rules(rules)
+    name = names.get(account) or account
+    if _is_ip(account, rules) and not name.upper().startswith("ИП"):
+        name = "ИП " + name
+    return name
+
+
 def _is_ip(account: Any, rules: dict[str, Any]) -> bool:
     """Номер счёта: 3 цифры префикса, затем 5 цифр балансовой группы (1162000400… → 20004)."""
     return str(account or "")[3:8] == rules["ip_group"]

@@ -22,6 +22,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "balance_threshold": 100000,  # остатки на р/счетах от этой суммы
         "client_groups": ["20002", "20003", "20004", "20507"],  # балансовые группы р/счетов юр. лиц
         "ip_group": "20004",  # группа счетов ИП: к ФИО добавляется «ИП»
+        # внутренние проплаты: перевод с участием р/с клиента (client_groups) — с другого счёта клиента (юр. или физ.)
+        # или со счёта банка (группы, начинающиеся с этих цифр: расходы 8…, предоплата 11501)
+        "person_groups": ["20201", "20202", "20203", "20204", "20212", "20303", "20512"],  # счета клиентов — физ. лиц
+        "bank_groups": ["8", "11501"],
         "branch_id": "5",  # филиал АБС (ЗАО АКБ Толубай)
         "office_id": "19",  # отделение АБС
         "currency_id": "417",  # сом
@@ -83,7 +87,7 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         rules["requests_top"] = max(0, int(str(rules["requests_top"]).strip()))
     except (TypeError, ValueError) as exc:
         raise ValueError("«Сколько заявок брать» должно быть целым числом, например 2") from exc
-    for key in ("client_groups", "branch_order", "statuses", "exclude_balance_names"):
+    for key in ("client_groups", "branch_order", "statuses", "exclude_balance_names", "person_groups", "bank_groups"):
         value = rules[key]
         if isinstance(value, str):
             value = [part.strip() for part in value.replace(";", ",").split(",")]
