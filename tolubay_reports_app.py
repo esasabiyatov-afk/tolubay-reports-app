@@ -43,6 +43,17 @@ PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
 STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
 
 
+def prune_memorial_orders(folder: Path) -> None:
+    """Скачанные мемориальные ордера старше суток удаляем; остальные файлы в папке не трогаем."""
+    limit = time.time() - 86400
+    for old in folder.glob("Сводный мемориальный ордер*.xls*") if folder.is_dir() else []:
+        try:
+            if old.is_file() and old.stat().st_mtime < limit:
+                old.unlink()
+        except OSError:
+            pass  # открыт в Excel — удалим в другой раз
+
+
 def load_env(path: Path) -> None:
     """Читает .env рядом с приложением (строки КЛЮЧ=значение). Уже заданные переменные не трогает."""
     if not path.is_file():
@@ -598,6 +609,7 @@ class ReportService:
         if not output_dir.strip():
             raise ValueError("Выберите папку для отчётов")
         output = Path(output_dir).expanduser()
+        prune_memorial_orders(output)
         client = self.require_client()
         with self.lock:
             tasks = list(self.tasks)
