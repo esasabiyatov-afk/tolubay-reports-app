@@ -661,8 +661,12 @@ class TolubayClient:
                 "нельзя определить, найден клиент или нет"
             )
         results: list[CustomerSummary] = []
+        # колонка «ФИО/Наименование» — по заголовку (при ShowLinks слева есть колонка ссылок, позиции сдвигаются)
+        name_index = next((i for i, header in enumerate(table["headers"]) if "ФИО" in header), 1)
         for cells, links in table["rows"]:
             padded = [*cells, "", "", "", "", "", ""]
+            if len(cells) == len(table["headers"]) and name_index != 1:
+                padded = [padded[0], *padded[name_index:]]  # выравниваем: дальше поля идут как при name_index == 1
             details_url = next((urljoin(self.config.base_url, link) for link in links if "/Customers/Details" in link), None)
             view_url = next((urljoin(self.config.base_url, link) for link in links if "/Customers/Edit" in link), None)
             customer_id = ""
@@ -692,6 +696,14 @@ class TolubayClient:
                 )
             )
         return results
+
+    def account_owner(self, account_no: str) -> tuple[str, str] | None:
+        """Владелец счёта, как в поиске клиента по номеру счёта: (код клиента, ФИО/наименование). Запоминается."""
+        cache = self.__dict__.setdefault("_owner_cache", {})
+        if account_no not in cache:
+            found = self.search_customers({"SearchAccountNo": account_no})
+            cache[account_no] = (found[0].customer_id, " ".join(found[0].name.split())) if found else None
+        return cache[account_no]
 
     def search_customers_batch(
         self,

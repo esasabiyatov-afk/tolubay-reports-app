@@ -22,7 +22,6 @@ from .passive import (
 )
 from .passive_settings import resolve_paths
 from .passive_safe import copy_to_book, create_month_book, ensure_free, has_day_sheet, safe_write
-from .statements import _name_key, _osv, account_owner  # ведомость по группам: номер счёта → название владельца
 
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
@@ -35,15 +34,16 @@ def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: P
     found = internal_transfers(client.day_transactions(day_text), rules)
     if not found:
         return []
-    groups = sorted({a[3:8] for t in found for a in (t["debit"], t["credit"])})
-    names = {item["account"]: account_owner(item["name"]) for item in _osv(client, rules, groups, day_text, day_text, work_dir)}
     rs, bank = set(rules["client_groups"]), tuple(rules["bank_groups"])
+    # пишем владельцев счетов (как в поиске клиента по счёту), а не названия счетов: 80303/11501 → «ЗАО АКБ Толубай»
+    owners = {a: client.account_owner(a) for t in found for a in (t["debit"], t["credit"])}
+    names = {a: o[1] for a, o in owners.items() if o}
     shown = lambda account: account[3:8] in rs or bool(bank and account[3:8].startswith(bank))  # noqa: E731 — физ. лицо не пишем
     totals: dict[tuple[str, str], dict[str, Any]] = {}  # (строка, направление) → сумма; порядок — по первому появлению
     for t in found:
         debit, credit = t["debit"], t["credit"]
-        if names.get(debit) and _name_key(names[debit]) == _name_key(names.get(credit, "")):
-            continue  # открытие/пополнение своего же счёта — не внутренняя проплата
+        if owners[debit] and owners[credit] and owners[debit][0] == owners[credit][0]:
+            continue  # тот же клиент: открытие/пополнение своего же счёта — не внутренняя проплата
         from_rs, to_rs = shown(debit), shown(credit)
         sender, receiver = internal_name(debit, names, rules), internal_name(credit, names, rules)
         label = f"{sender} на {receiver}" if from_rs and to_rs else sender if from_rs else receiver

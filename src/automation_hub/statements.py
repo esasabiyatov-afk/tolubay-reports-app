@@ -47,13 +47,17 @@ def _osv(client: Any, rules: dict[str, Any], groups: list[str], start: str, end:
     if "Обороты" not in header or "Дебет" not in header:
         raise ValueError("Ведомость АБС изменила формат: не найдены колонки «Обороты / Дебет / Кредит»")
     accounts = []
+    branch = ""  # филиал из строки «Филиал | <название>» над его счетами — владелец собственных счетов банка
     for index in range(sheet.nrows):
         row = [cell.value for cell in sheet.row(index)]
         number = str(row[0]).strip()
-        if len(number) >= 15 and number[:4].isdigit() and str(row[2]).strip():
+        if number == "Филиал":
+            branch = next((" ".join(str(v).split()) for v in row[1:] if str(v).strip()), "")
+        elif len(number) >= 15 and number[:4].isdigit() and str(row[2]).strip():
             moved = any(isinstance(row[col], float) and abs(row[col]) > 0.004 for col in (5, 6))
             currency = int(float(row[1])) if isinstance(row[1], float) or str(row[1]).replace(".0", "").isdigit() else 417
-            accounts.append({"account": number, "name": client_name(str(row[2])), "moved": moved, "currency": currency})
+            accounts.append({"account": number, "name": client_name(str(row[2])), "moved": moved, "currency": currency,
+                             "branch": branch})
     return accounts
 
 
@@ -414,14 +418,11 @@ def run_statements(
             for item in _osv(client, rules, groups, month_start, month_end, work):
                 if item["account"] in owner and item["moved"] and owner[item["account"]] in month_clients:
                     monthly.setdefault(owner[item["account"]], []).append(item)
-        owners: dict[str, dict[str, str]] = {}  # балансовая группа → {счёт: владелец} из ведомости за день
-
         def same_owner(account: str, corr: str) -> bool:
-            """Перевод на свой же счёт (открытие/пополнение депозита и т.п.) — документ не печатаем."""
-            for group in {account[3:8], corr[3:8]} - set(owners):
-                owners[group] = {i["account"]: account_owner(i["name"]) for i in _osv(client, rules, [group], day_text, day_text, work)}
-            mine, other = owners[account[3:8]].get(account, ""), owners[corr[3:8]].get(corr, "")
-            return bool(mine) and _name_key(mine) == _name_key(other)
+            """Перевод на свой же счёт (открытие/пополнение депозита и т.п.) — документ не печатаем.
+            Владелец — по коду клиента из поиска клиента по номеру счёта."""
+            mine, other = client.account_owner(account), client.account_owner(corr)
+            return bool(mine and other) and mine[0] == other[0]
 
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
