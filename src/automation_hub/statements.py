@@ -79,6 +79,17 @@ def load_clients(client: Any, rules: dict[str, Any], groups: list[str], day: dat
     return sorted(clients.values(), key=lambda c: c["name"].casefold())
 
 
+_PRODUCT = re.compile(r"(^[A-Z]{3}$|мес\.?$|депозит|сч[её]т|элкарт|visa|карт|востребовани|вклад|физическое лицо|\(\d)", re.I)
+
+
+def account_owner(name: str) -> str:
+    """Название счёта → владелец: «Элкарт, KGS, 24 мес., Исакова Б.У.» → «Исакова Б.У.»;
+    «ОсДО Ломбард ДАЙЫМ, Срочный депозит VIP ФКУ, KGS, 12 мес.» → «ОсДО Ломбард ДАЙЫМ»."""
+    parts = [p.strip() for p in " ".join(str(name).split()).split(",") if p.strip()]
+    owners = [p for p in parts if not _PRODUCT.search(p)]
+    return owners[0] if owners else " ".join(str(name).split())
+
+
 def _name_key(name: str) -> str:
     """Ключ для склейки клиента: без регистра, кавычек, дефисов, пробелов; ё = е."""
     return re.sub(r"[\W_]+", "", name.casefold().replace("ё", "е"))
@@ -403,6 +414,15 @@ def run_statements(
             for item in _osv(client, rules, groups, month_start, month_end, work):
                 if item["account"] in owner and item["moved"] and owner[item["account"]] in month_clients:
                     monthly.setdefault(owner[item["account"]], []).append(item)
+        owners: dict[str, dict[str, str]] = {}  # балансовая группа → {счёт: владелец} из ведомости за день
+
+        def same_owner(account: str, corr: str) -> bool:
+            """Перевод на свой же счёт (открытие/пополнение депозита и т.п.) — документ не печатаем."""
+            for group in {account[3:8], corr[3:8]} - set(owners):
+                owners[group] = {i["account"]: account_owner(i["name"]) for i in _osv(client, rules, [group], day_text, day_text, work)}
+            mine, other = owners[account[3:8]].get(account, ""), owners[corr[3:8]].get(corr, "")
+            return bool(mine) and _name_key(mine) == _name_key(other)
+
         internal: dict[str, list[dict[str, Any]]] = {}  # переводы между счетами клиентов банка (из строк справки)
         notes: list[str] = []  # что не удалось напечатать — показываем в итоге, остальное печатаем
         jobs: list[dict[str, Any]] = []  # по клиентам: справки за день, платёжки, затем справки за месяц
@@ -412,7 +432,7 @@ def run_statements(
                 spravka = client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work)
                 jobs.append({"pdf": str(spravka), "top_half": False})
                 for row in [] if name in no_payments else _worker("rows", str(spravka)):  # № док, дата, счёт-корреспондент
-                    if row["corr"][3:8] in transfer_groups:
+                    if row["corr"][3:8] in transfer_groups and not same_owner(item["account"], row["corr"]):
                         found = [t for t in client.find_transactions(row["date"], document_no=row["doc"])
                                  if {str(t.get("DebetAccount") or "").strip(), str(t.get("CreditAccount") or "").strip()}
                                  == {item["account"], row["corr"]}]

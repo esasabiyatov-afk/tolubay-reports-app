@@ -22,46 +22,34 @@ from .passive import (
 )
 from .passive_settings import resolve_paths
 from .passive_safe import copy_to_book, create_month_book, ensure_free, has_day_sheet, safe_write
-from .statements import _osv  # ведомость по группам: номер счёта → название (с очисткой «, Расчетный счет…, KGS»)
+from .statements import _name_key, _osv, account_owner  # ведомость по группам: номер счёта → название владельца
 
 MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
 INTERNAL_ROWS = 20  # в листе под внутренние проплаты строки 91–110
-_PRODUCT = re.compile(r"(^[A-Z]{3}$|мес\.?$|депозит|сч[её]т|элкарт|visa|карт|востребовани|вклад|физическое лицо|\(\d)", re.I)
-
-
-def account_owner(name: str) -> str:
-    """Название счёта → владелец: «Элкарт, KGS, 24 мес., Исакова Б.У.» → «Исакова Б.У.»;
-    «ОсДО Ломбард ДАЙЫМ, Срочный депозит VIP ФКУ, KGS, 12 мес.» → «ОсДО Ломбард ДАЙЫМ»."""
-    parts = [p.strip() for p in " ".join(str(name).split()).split(",") if p.strip()]
-    owners = [p for p in parts if not _PRODUCT.search(p)]
-    return owners[0] if owners else " ".join(str(name).split())
 
 
 def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: Path, notes: list[str]) -> list[dict[str, Any]]:
-    """Внутренние проплаты: «Отправитель на Получатель» и сумма; названия счетов — из ведомости за день."""
+    """Внутренние проплаты: в строке р/с (client_groups) и счета банка (bank_groups) — «А на Б»; если вторая сторона
+    физ. лицо — только «А»; одинаковые строки суммируются. Переводы клиента на свой же счёт не берём."""
     found = internal_transfers(client.day_transactions(day_text), rules)
     if not found:
         return []
     groups = sorted({a[3:8] for t in found for a in (t["debit"], t["credit"])})
     names = {item["account"]: account_owner(item["name"]) for item in _osv(client, rules, groups, day_text, day_text, work_dir)}
-    persons = set(rules["person_groups"])
-    # один отправитель → несколько физ. лиц (зарплата на карты) — одной строкой с суммой, как вписывали вручную
-    to_persons: dict[str, list[dict[str, Any]]] = {}
+    rs, bank = set(rules["client_groups"]), tuple(rules["bank_groups"])
+    shown = lambda account: account[3:8] in rs or bool(bank and account[3:8].startswith(bank))  # noqa: E731 — физ. лицо не пишем
+    totals: dict[tuple[str, str], dict[str, Any]] = {}  # (строка, направление) → сумма; порядок — по первому появлению
     for t in found:
-        if t["credit"][3:8] in persons:
-            to_persons.setdefault(t["debit"], []).append(t)
-    rows, done = [], set()
-    for t in found:
-        sender = internal_name(t["debit"], names, rules)
-        group = to_persons.get(t["debit"], [])
-        if t["credit"][3:8] in persons and len({g["credit"] for g in group}) > 1:
-            if t["debit"] not in done:
-                done.add(t["debit"])
-                rows.append({"name": f"{sender} на физ. лица ({len({g['credit'] for g in group})})",
-                             "amount": round(sum(g["amount"] for g in group), 2)})
-            continue
-        rows.append({"name": f"{sender} на {internal_name(t['credit'], names, rules)}", "amount": t["amount"]})
+        debit, credit = t["debit"], t["credit"]
+        if names.get(debit) and _name_key(names[debit]) == _name_key(names.get(credit, "")):
+            continue  # открытие/пополнение своего же счёта — не внутренняя проплата
+        from_rs, to_rs = shown(debit), shown(credit)
+        sender, receiver = internal_name(debit, names, rules), internal_name(credit, names, rules)
+        label = f"{sender} на {receiver}" if from_rs and to_rs else sender if from_rs else receiver
+        direction = "rs" if from_rs and to_rs else "out" if from_rs else "in"
+        totals.setdefault((label, direction), {"name": label, "amount": 0.0})["amount"] += t["amount"]
+    rows = [{"name": row["name"], "amount": round(row["amount"], 2)} for row in totals.values()]
     if len(rows) > INTERNAL_ROWS:  # не влезают — оставляем крупные, остальное в замечание
         rows.sort(key=lambda r: -r["amount"])
         notes.append(f"Внутренних проплат {len(rows)}, в лист поместились {INTERNAL_ROWS} крупнейших — "
