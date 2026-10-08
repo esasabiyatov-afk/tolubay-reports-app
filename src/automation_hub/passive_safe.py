@@ -139,7 +139,8 @@ def has_day_sheet(book: Path, day: date) -> bool:
 
 
 def _values(ws: Any) -> dict[tuple[int, int], Any]:
-    return {key: cell.value for key, cell in ws._cells.items() if cell.value is not None}  # noqa: SLF001 — только заполненные
+    # только заполненные; ячейка с пустой строкой "" = пустая (openpyxl при сохранении пишет её как пустую — это не изменение)
+    return {key: cell.value for key, cell in ws._cells.items() if cell.value is not None and cell.value != ""}  # noqa: SLF001
 
 
 def _same(a: Any, b: Any) -> bool:

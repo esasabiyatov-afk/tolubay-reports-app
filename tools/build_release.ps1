@@ -21,6 +21,9 @@ foreach ($package in 'openpyxl', 'et_xmlfile', 'xlrd') {
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $wheel = Get-ChildItem $cache -Filter 'pymupdf-*-win32.whl' | Sort-Object Name | Select-Object -Last 1
 [IO.Compression.ZipFile]::ExtractToDirectory($wheel.FullName, "$out\runtime\Lib\site-packages")
+# запасная PyMuPDF 1.22.5 (модуль fitz) отдельно — для Windows 8.1, где новая падает (0xC0000409); её выбирает помощник
+$legacy = Get-ChildItem $cache -Filter 'PyMuPDF-1.22.*-cp311-cp311-win32.whl' | Select-Object -Last 1
+[IO.Compression.ZipFile]::ExtractToDirectory($legacy.FullName, "$out\runtime\Lib\pdf-legacy")
 Get-ChildItem "$out\runtime\Lib" -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
 # в исходной папке библиотеки помечены «скрытыми» — снимаем, иначе архив и Проводник их не видят
 Get-ChildItem "$out\runtime\Lib" -Recurse -Force | ForEach-Object { $_.Attributes = $_.Attributes -band -bnot ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System) }

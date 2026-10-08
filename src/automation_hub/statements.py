@@ -1,4 +1,4 @@
-﻿"""Вкладка «Выписки»: клиенты из шаблона → сводные выписки по счетам с движением за день и платёжки их переводов.
+"""Вкладка «Выписки»: клиенты из шаблона → сводные выписки по счетам с движением за день и платёжки их переводов.
 
 Всё печатается из PDF без Excel: половинки (короткая выписка, одна копия платёжки) собираются по две на лист А4
 с линией отреза посередине. Скачанные файлы — во временной папке и удаляются сразу после сборки.
@@ -86,18 +86,25 @@ def _name_key(name: str) -> str:
 
 def statement_rows(pdf: Path) -> list[dict[str, str]]:
     """Строки операций из PDF «Справки по счету»: № документа, дата проводки, счёт-корреспондент."""
-    import pymupdf as fitz
+    fitz = _fitz()
 
     rows = []
-    for page in fitz.open(pdf):
-        lines: dict[int, list[Any]] = {}
-        for word in page.get_text("words"):
-            lines.setdefault(round(word[1]), []).append(word)
-        for words in lines.values():
+    doc = fitz.open(pdf)  # отдельной переменной: в старой PyMuPDF без живого документа страницы «осиротевают»
+    for page in doc:
+        lines: list[list[Any]] = []  # слова одной строки таблицы: верх отличается не больше чем на 3 пт
+        for word in sorted(page.get_text("words"), key=lambda w: (w[1], w[0])):
+            if lines and abs(lines[-1][0][1] - word[1]) <= 3:
+                lines[-1].append(word)
+            else:
+                lines.append([word])
+        for words in lines:
             text = [w[4] for w in sorted(words, key=lambda w: w[0])]
-            if len(text) >= 4 and text[0].isdigit() and re.fullmatch(r"\d\d\.\d\d\.\d{4}", text[1]) \
-                    and re.fullmatch(r"\d{16}", text[3]):
-                rows.append({"doc": text[0], "date": text[2], "corr": text[3]})
+            # № док, дата вал., дата факт [время — старая PyMuPDF видит скрытое], счёт-корреспондент
+            if len(text) >= 4 and text[0].isdigit() and re.fullmatch(r"\d\d\.\d\d\.\d{4}", text[1]):
+                corr = next((i for i, t in enumerate(text[:6]) if re.fullmatch(r"\d{16}", t)), None)
+                dates = [t for t in text[1:corr] if re.fullmatch(r"\d\d\.\d\d\.\d{4}", t)] if corr else []
+                if corr and dates:
+                    rows.append({"doc": text[0], "date": dates[-1], "corr": text[corr]})
     return rows
 
 
@@ -120,11 +127,12 @@ def _sheet_size(page: Any) -> tuple[float, float]:
 
 def _second_copy_top(page: Any) -> float | None:
     """Платёжка — две одинаковые копии на листе: где начинается вторая (повтор первой строки текста)."""
-    blocks = sorted((b for b in page.get_text("blocks") if str(b[4]).strip()), key=lambda b: (b[1], b[0]))
-    if not blocks:
+    # по словам, а не блокам: разные версии PyMuPDF по-разному режут текст на блоки
+    words = sorted((w for w in page.get_text("words") if str(w[4]).strip()), key=lambda w: (round(w[1]), w[0]))
+    if not words:
         return None
-    first = str(blocks[0][4]).strip()
-    again = [b[1] for b in blocks[1:] if str(b[4]).strip() == first and b[1] > page.rect.height / 4]
+    first = words[0][4]
+    again = [w[1] for w in words[1:] if w[4] == first and w[1] > page.rect.height / 4]
     return min(again) if again else None
 
 
@@ -134,6 +142,7 @@ def _content_top(page: Any) -> float:
     return min(tops, default=0.0)
 
 
+_OPEN_DOCS: list[Any] = []  # исходные PDF, открытые для склейки (живут до конца процесса-помощника)
 Piece = tuple[list[tuple[Any, Any]], bool]  # (части: [(страница, область)] — ставятся одна под другой, половинка ли)
 
 
@@ -144,9 +153,10 @@ def _pieces(pdf: Path, *, top_half: bool = False) -> list[Piece]:
     ставятся друг под другом, если так выходит меньше листов (ужатие не мельче MIN_SCALE) — например,
     вторая страница справки с одними итогами встаёт под первую.
     """
-    import pymupdf as fitz
+    fitz = _fitz()
 
     doc = fitz.open(stream=pdf.read_bytes(), filetype="pdf")  # целиком в память: файл потом можно перезаписать/удалить
+    _OPEN_DOCS.append(doc)  # держим документ: в старой PyMuPDF страницы без живого документа «осиротевают»
     width, height = _sheet_size(doc[0])
     fit = min(1.0, width / doc[0].rect.width)  # ужатие по ширине листа A4
     if top_half:
@@ -171,7 +181,7 @@ def _pieces(pdf: Path, *, top_half: bool = False) -> list[Piece]:
 
 def _place(sheet: Any, parts: list[tuple[Any, Any]], top: float, room: float) -> None:
     """Части — одна под другой с позиции top в пределах room: по ширине листа, а если длинно — ужать пропорционально."""
-    import pymupdf as fitz
+    fitz = _fitz()
 
     total = sum(clip.height for _, clip in parts)
     scale = min(1.0, room / total, min(sheet.rect.width / clip.width for _, clip in parts))
@@ -223,24 +233,76 @@ def _python() -> str:
     return str(console if exe.name.lower() == "pythonw.exe" and console.exists() else exe)
 
 
-def _worker(*args: str, timeout: int = 600) -> Any:
+# Запасная библиотека: PyMuPDF 1.22.5 (2023, модуль fitz) в runtime\Lib\pdf-legacy — для Windows 8.1, где новая
+# падает с 0xC0000409. Выбор запоминается на время работы приложения.
+LEGACY_DIR = Path(sys.executable).parent / "Lib" / "pdf-legacy"
+_mode = {"pdf": ""}  # "" — новая библиотека, "legacy" — запасная
+
+
+def _fitz() -> Any:
+    if os.environ.get("TOLUBAY_PDF") == "legacy":
+        sys.path.insert(0, str(LEGACY_DIR))  # раньше site-packages: там у новой версии есть свой «fitz»-переходник
+        import fitz  # type: ignore[import-not-found]
+        return fitz
+    import pymupdf
+    return pymupdf
+
+
+def _run_worker(args: tuple[str, ...], timeout: int, mode: str) -> subprocess.CompletedProcess[str]:
     # встроенный Python (._pth) не читает PYTHONPATH — путь к src добавляем сами
     boot = (f"import sys, runpy; sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r}); "
             "runpy.run_module('automation_hub.statements', run_name='__main__')")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-    done = subprocess.run([_python(), "-X", "utf8", "-c", boot, *args], capture_output=True,
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "TOLUBAY_PDF": mode}
+    return subprocess.run([_python(), "-X", "utf8", "-X", "faulthandler", "-c", boot, *args], capture_output=True,
                           text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+
+
+def _system_info() -> str:
+    """Для сообщения об ошибке: версия Windows и UCRT (на Windows 8.1 UCRT бывает старой)."""
+    import ctypes
+    import platform
+
+    info = f"Windows {platform.version()}, Python {platform.python_version()} {platform.architecture()[0]}"
+    try:
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetModuleHandleW.restype = ctypes.c_void_p
+        buffer = ctypes.create_unicode_buffer(400)
+        kernel.GetModuleFileNameW(ctypes.c_void_p(kernel.GetModuleHandleW("ucrtbase.dll")), buffer, 400)
+        version = ctypes.WinDLL("version")
+        size = version.GetFileVersionInfoSizeW(buffer.value, None)
+        data = ctypes.create_string_buffer(size)
+        version.GetFileVersionInfoW(buffer.value, 0, size, data)
+        pointer, length = ctypes.c_void_p(), ctypes.c_uint()
+        version.VerQueryValueW(data, "\\", ctypes.byref(pointer), ctypes.byref(length))
+        ms, ls = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32))[2:4]
+        info += f", UCRT {ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF} ({buffer.value})"
+    except Exception:  # noqa: BLE001 — сведения для отладки, не главное
+        pass
+    return info
+
+
+def _worker(*args: str, timeout: int = 600) -> Any:
+    done = _run_worker(args, timeout, _mode["pdf"])
+    if done.returncode and not _mode["pdf"] and LEGACY_DIR.is_dir():  # новая упала — пробуем запасную
+        legacy = _run_worker(args, timeout, "legacy")
+        if not legacy.returncode:
+            _mode["pdf"] = "legacy"
+            print(f"[PDF] новая библиотека упала (0x{done.returncode & 0xFFFFFFFF:08X}), работаем на запасной PyMuPDF 1.22.5",
+                  flush=True)
+            done = legacy
     if done.returncode:
         code = done.returncode & 0xFFFFFFFF
         why = CRASH_CODES.get(code, "")
         tail = (done.stderr or done.stdout).strip().splitlines()[-1:] or [""]
-        raise ValueError(f"Библиотека PDF не сработала (код 0x{code:08X}{', ' + why if why else ''}). {tail[0][:300]}")
+        print(f"[PDF] ошибка 0x{code:08X}: {(done.stderr or done.stdout).strip()[-1500:]}", flush=True)
+        raise ValueError(f"Библиотека PDF не сработала (код 0x{code:08X}{', ' + why if why else ''}). {tail[0][:200]} "
+                         f"[{_system_info()}]")
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
 def _worker_main(argv: list[str]) -> None:
-    import pymupdf as fitz
+    fitz = _fitz()
 
     command, *rest = argv
     if command == "check":
@@ -259,7 +321,8 @@ def _worker_main(argv: list[str]) -> None:
         result = len(out)
     elif command == "render":  # страницы → PNG 300 dpi для печати
         result = []
-        for page in fitz.open(rest[0]):
+        doc = fitz.open(rest[0])
+        for page in doc:
             image = Path(rest[1]) / f"page-{page.number + 1:03}.png"
             page.get_pixmap(dpi=300).save(str(image))
             result.append(str(image))

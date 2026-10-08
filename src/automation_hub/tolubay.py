@@ -15,7 +15,7 @@ from http.cookiejar import CookieJar
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
 
@@ -482,24 +482,30 @@ class TolubayClient:
         field_names: tuple[str, ...] = (),
     ) -> tuple[bytes, Message, str]:
         url = self._policy.validate(method, path, field_names=field_names)
-        request = Request(url, data=data, headers=headers or {}, method=method.upper())
-        try:
-            with self._opener.open(request, timeout=self.config.timeout_seconds) as response:
-                body = response.read()
-                final_url = response.geturl()
-                response_headers = response.headers
-                content_encoding = response_headers.get("Content-Encoding", "").casefold()
-                if content_encoding == "gzip":
-                    body = gzip.decompress(body)
-                elif content_encoding == "deflate":
-                    body = zlib.decompress(body)
-        except HTTPError as exc:
-            payload = exc.read(1024).decode("utf-8", errors="replace")
-            raise ProtocolError(f"HTTP {exc.code} for {url}: {payload[:300]}") from exc
-        except (OSError, zlib.error) as exc:
-            raise ProtocolError(f"Cannot decode response from {url}") from exc
-        except URLError as exc:
-            raise ProtocolError(f"Cannot reach {url}: {exc.reason}") from exc
+        # Ответ АБС иногда обрывается — повторяем. Безопасно: политика пропускает только чтение и формирование отчётов
+        # (вход тоже можно повторить), действий, меняющих данные, здесь нет.
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            request = Request(url, data=data, headers=headers or {}, method=method.upper())
+            try:
+                with self._opener.open(request, timeout=self.config.timeout_seconds) as response:
+                    body = response.read()
+                    final_url = response.geturl()
+                    response_headers = response.headers
+                    content_encoding = response_headers.get("Content-Encoding", "").casefold()
+                    if content_encoding == "gzip":
+                        body = gzip.decompress(body)
+                    elif content_encoding == "deflate":
+                        body = zlib.decompress(body)
+                break
+            except HTTPError as exc:
+                payload = exc.read(1024).decode("utf-8", errors="replace")
+                raise ProtocolError(f"HTTP {exc.code} for {url}: {payload[:300]}") from exc
+            except (OSError, zlib.error) as exc:
+                if attempt < attempts:
+                    self._sleep(1.5 * attempt)
+                    continue
+                raise ProtocolError(f"Cannot decode response from {url}") from exc
 
         final_path = urlparse(final_url).path
         if path != SIGN_IN and final_path == SIGN_IN:
