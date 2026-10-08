@@ -1,0 +1,16 @@
+﻿# Обновление рабочей копии на сервере из собранного выпуска (tools\build_release.ps1 → release\Tolubay-Passive).
+# Заменяются только файлы программы; данные пользователей (логин, настройки, шаблоны, журнал, резервные копии) не трогаются,
+# ничего не удаляется. Запуск:  powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
+param([string]$Target = 'R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive')
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$source = Join-Path $repo 'release\Tolubay-Passive'
+if (-not (Test-Path -LiteralPath $source)) { throw "Нет сборки $source — сначала tools\build_release.ps1" }
+New-Item -ItemType Directory -Force -Path $Target | Out-Null
+$keepFiles = '.env', 'passive-settings.json', 'statements-templates.json', 'templates.json', 'app.log', 'app.log.1'
+$keepDirs = (Join-Path $Target 'app\passive-work'), (Join-Path $Target 'app\passive-test'), (Join-Path $Target 'app\ready-reports')
+# /E — с подпапками, без удаления лишнего; /XF и /XD — данные пользователей; /R /W — занятый файл повторить пару раз
+robocopy $source $Target /E /XF @keepFiles /XD @keepDirs /R:2 /W:3 /NP /NDL /NFL /NJH /NJS
+$code = $LASTEXITCODE
+if ($code -ge 8) { throw "Не все файлы обновлены (robocopy код $code): возможно, программа запущена из этой папки — закройте её у всех и повторите" }
+"Обновлено: $Target (robocopy код $code)"
