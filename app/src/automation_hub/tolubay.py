@@ -2,6 +2,7 @@
 
 import base64
 import gzip
+import html
 import json
 import re
 import ssl
@@ -14,7 +15,7 @@ from http.cookiejar import CookieJar
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
 
@@ -38,6 +39,8 @@ ADDITIONAL_REPORT = f"{ROOT}/Management/AdditionalReport"
 ADDITIONAL_REPORT_LOAD = f"{ADDITIONAL_REPORT}/Load"
 CLEARING_GROSS_JOURNAL = f"{ROOT}/ClearingGross/ClearingGross/Journal"
 CLEARING_GROSS_LOAD = f"{ROOT}/ClearingGross/ClearingGross/LoadData"
+CLEARING_GROSS_PRINT = f"{ROOT}/ClearingGross/ClearingGross/PaymentApplication"  # печатная форма платёжки (только печать)
+MAIN_STATEMENT_FORM = f"{ROOT}/Deposits/MainAccountStatementCommand/Index"  # окно «Справка по счету» (POST открывает форму)
 ADDITIONAL_REPORT_JOB = f"{ROOT}/Management/AdditionalReportJob"
 ADDITIONAL_CHECK_SERVICE = f"{ADDITIONAL_REPORT_JOB}/CheckService"
 ADDITIONAL_RUN_JOB = f"{ADDITIONAL_REPORT_JOB}/Run"
@@ -45,6 +48,7 @@ MEMORIAL_ORDER_REPORT = f"{ROOT}/MemorialOrderReport"
 BRANCH_USERS_SELECT_OPTIONS = f"{ROOT}/Common/CommonParams/GetBranchUsersParamSelectOptions"
 GENERAL_BOOK_TRANSACTIONS = f"{ROOT}/GeneralBook/Transactions"
 GENERAL_BOOK_TRANSACTIONS_LIST = f"{GENERAL_BOOK_TRANSACTIONS}/List"
+GENERAL_BOOK_PRINT = f"{GENERAL_BOOK_TRANSACTIONS}/PrintDocument"  # кнопка «Документ» опердневника (только печать)
 MEMORIAL_ORDER_PAGE_HEADERS = {
     # ABS returns the populated report form to its ordinary browser navigation.
     # Supplying these non-sensitive representation headers keeps the HTTP adapter
@@ -448,10 +452,13 @@ class TolubayClient:
                     CUSTOMER_SEARCH_RESULT,
                     ADDITIONAL_REPORT_LOAD,
                     CLEARING_GROSS_LOAD,
+                    CLEARING_GROSS_PRINT,
+                    MAIN_STATEMENT_FORM,
                     ADDITIONAL_REPORT_JOB,
                     ADDITIONAL_CHECK_SERVICE,
                     ADDITIONAL_RUN_JOB,
                     GENERAL_BOOK_TRANSACTIONS_LIST,
+                    GENERAL_BOOK_PRINT,
                     *REPORT_EXECUTE_PATHS,
                 }
             )
@@ -475,24 +482,30 @@ class TolubayClient:
         field_names: tuple[str, ...] = (),
     ) -> tuple[bytes, Message, str]:
         url = self._policy.validate(method, path, field_names=field_names)
-        request = Request(url, data=data, headers=headers or {}, method=method.upper())
-        try:
-            with self._opener.open(request, timeout=self.config.timeout_seconds) as response:
-                body = response.read()
-                final_url = response.geturl()
-                response_headers = response.headers
-                content_encoding = response_headers.get("Content-Encoding", "").casefold()
-                if content_encoding == "gzip":
-                    body = gzip.decompress(body)
-                elif content_encoding == "deflate":
-                    body = zlib.decompress(body)
-        except HTTPError as exc:
-            payload = exc.read(1024).decode("utf-8", errors="replace")
-            raise ProtocolError(f"HTTP {exc.code} for {url}: {payload[:300]}") from exc
-        except (OSError, zlib.error) as exc:
-            raise ProtocolError(f"Cannot decode response from {url}") from exc
-        except URLError as exc:
-            raise ProtocolError(f"Cannot reach {url}: {exc.reason}") from exc
+        # Ответ АБС иногда обрывается — повторяем. Безопасно: политика пропускает только чтение и формирование отчётов
+        # (вход тоже можно повторить), действий, меняющих данные, здесь нет.
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            request = Request(url, data=data, headers=headers or {}, method=method.upper())
+            try:
+                with self._opener.open(request, timeout=self.config.timeout_seconds) as response:
+                    body = response.read()
+                    final_url = response.geturl()
+                    response_headers = response.headers
+                    content_encoding = response_headers.get("Content-Encoding", "").casefold()
+                    if content_encoding == "gzip":
+                        body = gzip.decompress(body)
+                    elif content_encoding == "deflate":
+                        body = zlib.decompress(body)
+                break
+            except HTTPError as exc:
+                payload = exc.read(1024).decode("utf-8", errors="replace")
+                raise ProtocolError(f"HTTP {exc.code} for {url}: {payload[:300]}") from exc
+            except (OSError, zlib.error) as exc:
+                if attempt < attempts:
+                    self._sleep(1.5 * attempt)
+                    continue
+                raise ProtocolError(f"Cannot decode response from {url}") from exc
 
         final_path = urlparse(final_url).path
         if path != SIGN_IN and final_path == SIGN_IN:
@@ -808,6 +821,100 @@ class TolubayClient:
         if not isinstance(items, list):
             raise ProtocolError("Clearing/gross journal does not contain Items")
         return [item for item in items if isinstance(item, dict)]
+    def payment_order_pdf(self, transfer: dict[str, Any], output_dir: Path, kind: str = "Платежное поручение") -> Path:
+        """Печатная форма перевода из журнала клиринг/гросс (кнопка «Печать»): PDF платёжного поручения."""
+        self._require_authenticated()
+        result = self._post_json(CLEARING_GROSS_PRINT, {
+            "paymentID": transfer["PaymentID"], "summa": transfer["TransferSumm"],
+            "recallReasonCodeForRBO": None, "reasonForDelete": None,
+        })
+        if result.get("State"):
+            raise ProtocolError(str(result.get("Message") or "АБС не выдала печатную форму перевода"))
+        document = next((d for d in result.get("Documents") or [] if kind.casefold() in str(d.get("FileName", "")).casefold()), None)
+        if document is None:
+            raise ProtocolError(f"В печатных формах перевода {transfer['PaymentID']} нет «{kind}»")
+        body, _, _ = self._request("GET", document["Url"])
+        if not body.startswith(b"%PDF"):
+            raise ProtocolError("Печатная форма перевода пришла не в PDF")
+        path = Path(output_dir) / f"payment-{transfer['PaymentID']}.pdf"
+        path.write_bytes(body)
+        return path
+
+    def find_transactions(self, day: str, *, document_no: str = "", debit: str = "", credit: str = "") -> list[dict[str, Any]]:
+        """Поиск проводок опердневника за день (все, не только неподтверждённые): по № документа и/или счетам."""
+        self._require_authenticated()
+        fields = {
+            "PagingInfo.Page": "1", "Branch.All": "True", "Branch.Value": "", "Office.All": "True", "Office.Value": "",
+            "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
+            "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
+            "AllAccounts": "True", "trnsactionParam.DebetAccountNo": debit, "trnsactionParam.CreditAccountNo": credit,
+            "trnsactionParam.Sumn": "", "trnsactionParam.Position": "", "trnsactionParam.DocumentNo": document_no,
+            "trnsactionParam.Comment": "",
+        }
+        payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
+        if payload.get("State") != 0 or not isinstance(payload.get("Transactions"), list):
+            raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
+        return [t for t in payload["Transactions"] if isinstance(t, dict)]
+
+    def transaction_document_pdf(
+        self, transaction: dict[str, Any], output_dir: Path, kinds: tuple[str, ...] = ("Платежное поручение", "Мемориальный ордер"),
+    ) -> Path:
+        """Кнопка «Документ» опердневника по проводке: первый найденный из kinds (iBank даёт платёжку, ручная проводка — ордер)."""
+        def flat(value: Any, prefix: str) -> dict[str, Any]:  # как jQuery.param: Currency[ID]=417
+            if isinstance(value, dict):
+                return {k: v for key, item in value.items() for k, v in flat(item, f"{prefix}[{key}]" if prefix else key).items()}
+            return {prefix: "" if value is None else str(value).lower() if isinstance(value, bool) else value}
+
+        result = self._general_book_post(GENERAL_BOOK_PRINT, flat(transaction, ""))
+        if result.get("State"):
+            raise ProtocolError(str(result.get("Message") or "АБС не выдала документ проводки"))
+        documents = result.get("Documents") or []
+        document = next((d for kind in kinds for d in documents if kind.casefold() in str(d.get("FileName", "")).casefold()), None)
+        if document is None:
+            names = ", ".join(str(d.get("FileName", "")) for d in documents) or "нет документов"
+            raise ProtocolError(f"проводка {str(transaction.get('DocumentNo', '')).strip()}: нет платёжки/ордера ({names})")
+        body, _, _ = self._request("GET", document["Url"])
+        if not body.startswith(b"%PDF"):
+            raise ProtocolError("Документ проводки пришёл не в PDF")
+        path = Path(output_dir) / f"doc-{transaction.get('Position')}-{transaction.get('Positionn')}.pdf"
+        path.write_bytes(body)
+        return path
+
+    def _general_book_post(self, path: str, fields: dict[str, Any]) -> dict[str, Any]:
+        body, _, _ = self._post_form(path, fields, headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": urljoin(self.config.base_url, GENERAL_BOOK_TRANSACTIONS),
+        })
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolError("АБС вернула некорректный ответ опердневника") from exc
+        if not isinstance(payload, dict):
+            raise ProtocolError("АБС вернула некорректный ответ опердневника")
+        return payload
+
+    def account_statement_pdf(self, account_no: str, currency_id: int | str, day_from: str, day_to: str, output_dir: Path) -> Path:
+        """«Справка по счету» из карточки клиента (Сводная выписка по счету, PDF): форма отправляется на свой action."""
+        self._require_authenticated()
+        query = urlencode({"AccountNo": account_no, "CurrencyID": currency_id, "AttorneysUserID": 0,
+                           "IsNewDeposit": "False", "DepositDate": "01/01/0001 00:00:00"})
+        body, _, final_url = self._post_form(f"{ROOT}/Deposits/MainAccountStatementCommand/Execute?{query}", {
+            "Deposit.AccountNo": account_no, "Deposit.CurrencyName": "", "Deposit.CurrencyID": currency_id,
+            "Period.StartDate": day_from, "Period.EndDate": day_to, "FileFormat.Value": "PDF",
+        }, headers={"X-Requested-With": "XMLHttpRequest"})
+        text = body.decode("utf-8", errors="replace")
+        match = re.search(r'href="([^"]*/MainAccountStatementCommand/Report\?reportID=[^"]+)"', text)
+        if not match:
+            message = re.search(r'"Message":"([^"]*)"', text)
+            raise ProtocolError(f"Справка по счёту {account_no} не сформирована: {message.group(1) if message else 'нет ссылки'}")
+        pdf, _, _ = self._request("GET", html.unescape(match.group(1)))
+        if not pdf.startswith(b"%PDF"):
+            raise ProtocolError(f"Справка по счёту {account_no} пришла не в PDF")
+        path = Path(output_dir) / f"spravka-{account_no}-{day_from}-{day_to}.pdf"  # дневная и месячная — разные файлы
+        path.write_bytes(pdf)
+        return path
+
     def list_memorial_order_users(self, branch_id: str) -> list[MemorialOrderUser]:
         """Read the current branch's employee directory used by the report form."""
         self._require_authenticated()

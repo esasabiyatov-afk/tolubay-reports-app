@@ -1,4 +1,4 @@
-"""Аккуратная запись книги «Пассив» (в т.ч. на сетевом диске): ничего не портить в чужих листах и не оставлять полуфайл.
+﻿"""Аккуратная запись книги «Пассив» (в т.ч. на сетевом диске): ничего не портить в чужих листах и не оставлять полуфайл.
 
 Порядок: Python считает лист на черновике (openpyxl) → значения переносятся в копию книги самим Excel
 (книга сохраняется без потерь: настройки печати, формулы, оформление) → проверка, что остальные листы
@@ -21,6 +21,19 @@ from .passive_xlsx import BLOCK1_FIRST, BLOCK1_LAST, BLOCKS, EMPLOYEE_ROWS, _fin
 
 BUSY = "Книга «{name}» занята (открыта в Excel у вас или у коллеги). Закройте её и нажмите «Сформировать» ещё раз."
 EXCEL_SCRIPT = Path(__file__).with_name("passive_excel.ps1")
+
+
+BACKUP_DAYS = 5  # резервные копии книг старше — удаляем (решение пользователя)
+
+
+def prune_backups(backup_dir: Path) -> None:
+    limit = datetime.now().timestamp() - BACKUP_DAYS * 86400
+    for old in backup_dir.glob("*.xlsx"):
+        try:
+            if old.stat().st_mtime < limit:
+                old.unlink()
+        except OSError:
+            pass  # занятый файл удалим в другой раз
 
 
 def ensure_free(book: Path) -> None:
@@ -113,6 +126,7 @@ def copy_to_book(book: Path, sheet: str, target: Path, work_dir: Path, backup_di
             raise ValueError("книгу изменили во время копирования, нажмите «Сформировать» ещё раз")
         backup_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, backup_dir / f"{target.stem} {datetime.now():%Y-%m-%d %H-%M-%S}{target.suffix}")
+        prune_backups(backup_dir)
         incoming = target.parent / f"~actpass-запись-{os.getpid()}.tmp"
         try:
             shutil.copyfile(draft, incoming)
@@ -139,7 +153,8 @@ def has_day_sheet(book: Path, day: date) -> bool:
 
 
 def _values(ws: Any) -> dict[tuple[int, int], Any]:
-    return {key: cell.value for key, cell in ws._cells.items() if cell.value is not None}  # noqa: SLF001 — только заполненные
+    # только заполненные; ячейка с пустой строкой "" = пустая (openpyxl при сохранении пишет её как пустую — это не изменение)
+    return {key: cell.value for key, cell in ws._cells.items() if cell.value is not None and cell.value != ""}  # noqa: SLF001
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -265,6 +280,7 @@ def safe_write(
             raise ValueError("Книгу изменили, пока шло формирование (кто-то сохранил её). Нажмите «Сформировать» ещё раз.")
         backup = backup_dir / f"{book.stem} {datetime.now():%Y-%m-%d %H-%M-%S}{book.suffix}"
         shutil.copy2(original, backup)
+        prune_backups(backup_dir)
         incoming = book.parent / f"~пассив-запись-{os.getpid()}.tmp"
         try:
             shutil.copyfile(final, incoming)

@@ -86,6 +86,12 @@ def run_passive(
     paths = resolve_paths(settings, app_dir)
     work_dir, backup_dir = Path(paths["work_dir"]), Path(paths["backup_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
+    for old in work_dir.iterdir():  # скачанные отчёты нужны только во время сборки — старше суток удаляем
+        try:
+            if old.is_file() and time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
+        except OSError:
+            pass
 
     vu_path = Path(paths["vu_dir"]) / paths["vu_file"].format(date=day_text)
     if not skip_vu and not vu_path.is_file():
