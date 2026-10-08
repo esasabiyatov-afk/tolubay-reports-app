@@ -586,6 +586,18 @@ class ReportService:
                 self.tasks.clear()
         return {"date": day_text, "added": summary["added"], "skipped": summary["skipped"], "saved": len(saved), "missing": missing}
 
+    def prune_all_memorial_orders(self) -> None:
+        """При запуске: ордера старше суток — из всех папок, куда приложение их сохраняет (шаблоны и разовый запуск)."""
+        folders = {APP_DIR / "ready-reports"}
+        try:
+            for template in self.list_templates():
+                folder = Path(str(template.get("output_dir") or "ready-reports")).expanduser()
+                folders.add(folder if folder.is_absolute() else APP_DIR / folder)
+        except ValueError:
+            pass  # повреждённый templates.json — почистим хотя бы папку по умолчанию
+        for folder in folders:
+            prune_memorial_orders(folder)
+
     def move(self, index: int, direction: int) -> None:
         with self.lock:
             target = index + direction
@@ -609,6 +621,8 @@ class ReportService:
         if not output_dir.strip():
             raise ValueError("Выберите папку для отчётов")
         output = Path(output_dir).expanduser()
+        if not output.is_absolute():  # как у шаблонов: относительный путь — от папки приложения
+            output = APP_DIR / output
         prune_memorial_orders(output)
         client = self.require_client()
         with self.lock:
@@ -982,6 +996,7 @@ def main() -> None:
     load_env(APP_DIR / ".env")
     service = ReportService(insecure=args.insecure)
     service.auto_connect()
+    service.prune_all_memorial_orders()
     presence = Presence()
     server.RequestHandlerClass = make_handler(service, args.passive_only, presence)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
