@@ -950,7 +950,13 @@ def main() -> None:
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/"
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
-        log = open(APP_DIR / "app.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115 — открыт на всё время работы
+        log_path = APP_DIR / "app.log"
+        try:  # журнал больше 2 МБ откладываем в app.log.1 и начинаем заново
+            if log_path.stat().st_size > 2_000_000:
+                os.replace(log_path, log_path.with_name("app.log.1"))
+        except OSError:
+            pass
+        log = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115 — открыт на всё время работы
         sys.stdout = sys.stderr = log
         faulthandler.enable(file=log)  # если процесс упадёт в нативной библиотеке — след останется в app.log
         print(f"--- запуск {datetime.now():%d.%m.%Y %H:%M:%S}")

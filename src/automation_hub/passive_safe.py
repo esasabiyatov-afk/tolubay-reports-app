@@ -23,6 +23,19 @@ BUSY = "Книга «{name}» занята (открыта в Excel у вас и
 EXCEL_SCRIPT = Path(__file__).with_name("passive_excel.ps1")
 
 
+BACKUP_DAYS = 30  # резервные копии книг старше — удаляем, иначе за год набегает ~0,5 ГБ
+
+
+def prune_backups(backup_dir: Path) -> None:
+    limit = datetime.now().timestamp() - BACKUP_DAYS * 86400
+    for old in backup_dir.glob("*.xlsx"):
+        try:
+            if old.stat().st_mtime < limit:
+                old.unlink()
+        except OSError:
+            pass  # занятый файл удалим в другой раз
+
+
 def ensure_free(book: Path) -> None:
     """Книга открыта в Excel (у нас или по сети) — сразу сказать, до долгого скачивания."""
     if (book.parent / f"~${book.name}").exists():  # Excel держит такой файл-замок, пока книга открыта
@@ -113,6 +126,7 @@ def copy_to_book(book: Path, sheet: str, target: Path, work_dir: Path, backup_di
             raise ValueError("книгу изменили во время копирования, нажмите «Сформировать» ещё раз")
         backup_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, backup_dir / f"{target.stem} {datetime.now():%Y-%m-%d %H-%M-%S}{target.suffix}")
+        prune_backups(backup_dir)
         incoming = target.parent / f"~actpass-запись-{os.getpid()}.tmp"
         try:
             shutil.copyfile(draft, incoming)
@@ -266,6 +280,7 @@ def safe_write(
             raise ValueError("Книгу изменили, пока шло формирование (кто-то сохранил её). Нажмите «Сформировать» ещё раз.")
         backup = backup_dir / f"{book.stem} {datetime.now():%Y-%m-%d %H-%M-%S}{book.suffix}"
         shutil.copy2(original, backup)
+        prune_backups(backup_dir)
         incoming = book.parent / f"~пассив-запись-{os.getpid()}.tmp"
         try:
             shutil.copyfile(final, incoming)

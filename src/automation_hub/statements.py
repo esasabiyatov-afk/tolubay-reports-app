@@ -380,6 +380,12 @@ def run_statements(
     if not wanted and not (month and month_clients):
         raise ValueError("Выберите клиентов (или шаблон)" if not owner else
                          "У выбранных клиентов только «месяц» — выберите месяц вверху")
+    for old in Path(tempfile.gettempdir()).glob("tolubay-vypiski-*"):  # остатки прерванных сборок (закрыли посреди)
+        try:
+            if old.is_dir() and datetime.now().timestamp() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
     work = Path(tempfile.mkdtemp(prefix="tolubay-vypiski-"))
     try:
         moved: dict[str, list[dict[str, Any]]] = {}  # клиент → его счета с оборотами за день
