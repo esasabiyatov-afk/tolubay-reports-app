@@ -368,6 +368,7 @@ def run_statements(
     # «день» — дневные документы; «месяц» — справка за выбранный месяц. Старые шаблоны без флагов = только день.
     wanted = {a for a, name in owner.items() if next(c for c in clients if c["name"] == name).get("daily", True)}
     month_clients = {c["name"] for c in clients if c.get("monthly")}
+    no_payments = {c["name"] for c in clients if c.get("nopay")}  # исключение: только справки, без платёжек
     month_start = month_end = ""
     if month:
         first = datetime.strptime("01." + month, "%d.%m.%Y").date()
@@ -388,7 +389,8 @@ def run_statements(
         transfers: dict[str, list[dict[str, Any]]] = {}
         for t in client.list_clearing_gross(day) if wanted else []:
             account = str(t.get("AccountNo") or "").strip()
-            if account in wanted and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
+            if account in wanted and owner[account] not in no_payments \
+                    and str(t.get("OperationStatus") or "").strip() in rules["statuses"]:
                 transfers.setdefault(owner[account], []).append(t)
         monthly: dict[str, list[dict[str, Any]]] = {}  # выбранный месяц: счета «месячных» клиентов с движением за месяц
         if month and month_clients:
@@ -403,7 +405,7 @@ def run_statements(
             for item in moved.get(name, []):
                 spravka = client.account_statement_pdf(item["account"], item["currency"], day_text, day_text, work)
                 jobs.append({"pdf": str(spravka), "top_half": False})
-                for row in _worker("rows", str(spravka)):  # строка справки: № док, дата, счёт-корреспондент
+                for row in [] if name in no_payments else _worker("rows", str(spravka)):  # № док, дата, счёт-корреспондент
                     if row["corr"][3:8] in transfer_groups:
                         found = [t for t in client.find_transactions(row["date"], document_no=row["doc"])
                                  if {str(t.get("DebetAccount") or "").strip(), str(t.get("CreditAccount") or "").strip()}
