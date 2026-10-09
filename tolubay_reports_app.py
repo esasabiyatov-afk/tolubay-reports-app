@@ -22,6 +22,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
+from automation_hub import branch_topup  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -404,6 +405,54 @@ class ReportService:
             overwrite=overwrite,
         )
 
+    def topup_branch(self, branch: str, kind: str) -> dict[str, Any]:
+        """Опердень формы АБС, встречные проводки филиала и уже сделанные проводки ГО за этот день."""
+        if branch not in branch_topup.BRANCHES or kind not in branch_topup.KINDS:
+            raise ValueError("Выберите филиал и операцию")
+        client = self.require_client()
+        form = client.transaction_form()
+        day = datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")
+        transactions = client.day_transactions(day)
+        text = branch_topup.comment(branch, kind)
+        head = [{"currency": (t.get("Currency") or {}).get("ID"), "amount": f"{t.get('Summ'):.2f}",
+                 "time": str(t.get("OperationDate", ""))[11:16], "user": t.get("UserFullName"),
+                 "attorney_id": t.get("AttorneyID")}
+                for t in transactions if str(t.get("Comment") or "").strip().lower().replace("\\", "/") == text.lower()
+                and t.get("OfficeID") == 19]
+        return {"day": day, "branch_postings": branch_topup.branch_postings(transactions, branch, kind), "head": head}
+
+    def topup_preview(self, branch: str, kind: str, attorney: str, amounts: dict[str, Any]) -> dict[str, Any]:
+        """Проводки к проведению и тела запросов к АБС — только просмотр, в АБС ничего не отправляется."""
+        rows = branch_topup.plan(branch, kind, amounts)
+        attorney = attorney.strip()
+        if not attorney.isdigit():
+            raise ValueError("Кассир: введите код клиента в АБС (только цифры)")
+        client = self.require_client()
+        found = [c for c in client.search_customers({"SearchCustomerID": attorney}) if c.customer_id == attorney]
+        if len(found) != 1:
+            raise ValueError(f"Кассир с кодом {attorney} в АБС не найден")
+        form = client.transaction_form()
+        if not form["rights"].get("IsCreateTransactionAllowed"):
+            raise ValueError("У этой учётки АБС нет права создавать проводки")
+        accounts = {branch_topup.HEAD_CASH, *(r["debit"] for r in rows), *(r["credit"] for r in rows)}
+        infos = {account: client.account_info(account) for account in sorted(accounts)}
+        day = datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")
+        transactions = client.day_transactions(day)
+        result = []
+        for row in rows:
+            body = branch_topup.payload(row, int(attorney), form, infos)
+            name = lambda acc: next(i["AccountName"].strip() for i in infos[acc] if i["CurrencyID"] == row["currency"])  # noqa: E731
+            result.append({
+                "currency": branch_topup.CURRENCIES[row["currency"]], "amount": str(row["amount"]),
+                "equivalent": body["OperationDebits"]["Data"][0]["AmountAffectedByRate"],
+                "rate": body["OperationDebits"]["Rate"],
+                "debit": row["debit"], "debit_name": name(row["debit"]),
+                "credit": row["credit"], "credit_name": name(row["credit"]),
+                "comment": row["comment"], "cash_symbol": row["cash_symbol"],
+                "duplicates": len(branch_topup.head_duplicates(transactions, row)), "payload": body,
+            })
+        return {"day": day, "today": date.today().strftime("%d.%m.%Y"), "attorney": found[0].name, "rows": result}
+
     def require_client(self) -> TolubayClient:
         with self.lock:
             if self.client is None:
@@ -686,11 +735,17 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 .tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
 details>summary{cursor:pointer;color:#56616f}
 .modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
-.passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only .top details{display:none!important}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
+.passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only #tabbtn_topup,.passive-only #tab_topup,.passive-only .top details{display:none!important}
+.tp{border-collapse:collapse;margin:6px 0}.tp td,.tp th{border:1px solid #d6dce5;padding:3px 6px;text-align:left}.tp td.n{text-align:right;white-space:nowrap}.tp tr.dup td{background:#fdecea}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button></div>
+<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button></div>
+<div id="tab_topup" class="hidden"><section class="run"><div class="row"><label>Филиал<select id="tp_branch" onchange="tpClear()"><option>ФТЗ</option><option>БФ</option></select></label><label>Операция<select id="tp_kind" onchange="tpClear()"><option value="ok">Пополнение о/к (выдача из кассы ГО)</option><option value="ks">Пополнение к/с (приём в кассу ГО)</option></select></label><label>Кассир — код клиента в АБС<input id="tp_att" style="width:120px" inputmode="numeric"></label></div>
+<div class="row" id="tp_amounts"></div>
+<div class="row" style="margin-top:6px"><button onclick="tpBranch()">Проводки филиала за опердень</button><button onclick="tpPreview()"><b>Проверить</b></button></div>
+<div id="tp_info" class="note"></div><div id="tp_result"></div>
+<p class="note">Пока только проверка: кнопки «Провести» ещё нет, в АБС ничего не отправляется.</p></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <div class="two"><section><h2>Настройка шаблона</h2><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups"></label>
 <div class="row" style="margin-top:6px"><button onclick="stLoadClients()">Загрузить клиентов из АБС</button></div>
@@ -762,7 +817,17 @@ async function stLoadClients(){try{stMsg('Загружаю клиентов из
 async function stSave(){try{let n=v('st_name');let x=await api('/api/statements-template-save',{name:n,clients:stChosen()});stTemplates=x.templates;stFillTemplates(n);stMsg('Шаблон «'+n+'» сохранён','ok')}catch(e){stMsg(e.message,'error')}}
 async function stDelete(){let n=v('st_tpl');if(!n||!confirm('Удалить шаблон «'+n+'»?'))return;try{let x=await api('/api/statements-template-delete',{name:n});stTemplates=x.templates;stFillTemplates();stMsg('Шаблон удалён','ok')}catch(e){stMsg(e.message,'error')}}
 async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview,transfer_groups:v('st_tgroups').split(/[,;\s]+/).filter(Boolean),month:v('st_month')});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. (клиентов: '+x.clients+'; выписок '+x.statements+(x.monthly?', за месяц '+x.monthly:'')+', платёжек '+(x.payments+x.internal)+')'+(x.notes&&x.notes.length?'. Не напечатано: '+x.notes.join('; '):'');stMsg(t,x.notes&&x.notes.length?'error':'ok');if(x.quiet.length){let d=document.createElement('details'),s=document.createElement('summary');s.textContent='Без движения: '+x.quiet.length;d.append(s,document.createTextNode(x.quiet.join(', ')));d.style.color='#667';document.getElementById('st_result').append(' ',d)}if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
-function showTab(n){if(n==='statements')stInit();for(const t of ['memorial','passive','statements']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']];
+document.getElementById('tp_amounts').innerHTML=TP_CUR.map(([c,s])=>'<label>'+s+'<input id="tp_a'+c+'" style="width:130px" inputmode="decimal"></label>').join('');
+const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
+const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
+function tpInfo(t,c='note'){let e=document.getElementById('tp_info');e.className=c;e.textContent=t}
+function tpClear(){document.getElementById('tp_result').innerHTML='';tpInfo('')}
+function tpBody(){let amounts={};for(const [c] of TP_CUR){let x=v('tp_a'+c);if(x)amounts[c]=x}return{branch:v('tp_branch'),kind:v('tp_kind'),attorney:v('tp_att'),amounts}}
+async function tpBranch(){let b=tpBody(),box=document.getElementById('tp_result');box.innerHTML='';try{tpInfo('Смотрю опердневник…');let x=await api('/api/topup-branch',{branch:b.branch,kind:b.kind});let h='<p><b>Опердень АБС: '+x.day+'</b></p><b>Филиал '+esc(b.branch)+' уже провёл:</b>';h+=x.branch_postings.length?'<table class="tp"><tr><th>Время</th><th>Валюта</th><th>Сумма</th><th>Кассир (код)</th><th>Кто</th></tr>'+x.branch_postings.map(p=>'<tr><td>'+p.time+'</td><td>'+tpCur(p.currency)+'</td><td class="n">'+tpFmt(p.amount)+'</td><td>'+esc(p.attorney_id)+'</td><td>'+esc(p.user)+'</td></tr>').join('')+'</table><button onclick="tpTake()">Взять эти суммы</button>':' <span class="note">пока ничего</span>';h+='<p><b>ГО уже провёл «'+(b.kind==='ok'?'о/к':'к/с')+' '+esc(b.branch)+'»:</b> '+(x.head.length?x.head.map(p=>p.time+' '+tpCur(p.currency)+' '+tpFmt(p.amount)+' ('+esc(p.user)+')').join('; '):'<span class="note">пока ничего</span>')+'</p>';box.innerHTML=h;window.__tpBranch=x.branch_postings;tpInfo('')}catch(e){tpInfo(e.message,'error')}}
+function tpTake(){let sums={};for(const p of window.__tpBranch||[])sums[p.currency]=(sums[p.currency]||0)+Number(p.amount);for(const [c] of TP_CUR)document.getElementById('tp_a'+c).value=sums[c]?sums[c].toFixed(2):'';tpInfo('Суммы взяты из проводок филиала. Кассира впишите сами.')}
+async function tpPreview(){let box=document.getElementById('tp_result');box.innerHTML='';try{tpInfo('Проверяю в АБС…');let x=await api('/api/topup-preview',tpBody());let dup=x.rows.some(r=>r.duplicates);let h='<p><b>Опердень АБС: '+x.day+'</b>'+(x.day!==x.today?' <span class="error">— не сегодняшний ('+x.today+')! Проводки уйдут датой '+x.day+'.</span>':'')+'</p><p>Кассир: <b>'+esc(x.attorney)+'</b> (код '+esc(v('tp_att'))+')</p>';h+='<table class="tp"><tr><th>Валюта</th><th>Сумма</th><th>Эквивалент, сом</th><th>Дебет</th><th>Кредит</th><th>Назначение</th><th>Символ</th></tr>'+x.rows.map(r=>'<tr'+(r.duplicates?' class="dup" title="Такая проводка уже есть в опердне"':'')+'><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td class="n">'+tpFmt(r.equivalent)+(r.currency!=='KGS'?' <span class="note">(курс '+r.rate+')</span>':'')+'</td><td>'+r.debit+'<br><span class="note">'+esc(r.debit_name)+'</span></td><td>'+r.credit+'<br><span class="note">'+esc(r.credit_name)+'</span></td><td>'+esc(r.comment)+'</td><td>'+r.cash_symbol+'</td></tr>').join('')+'</table>';if(dup)h+='<p class="error">Красные строки: такая проводка (те же счета, валюта и сумма) уже есть в опердне — проводить их повторно не нужно.</p>';h+='<details><summary>Запросы в АБС (для сверки)</summary><textarea readonly style="height:260px">'+esc(x.rows.map(r=>JSON.stringify(r.payload,null,1)).join('\n\n'))+'</textarea></details>';box.innerHTML=h;tpInfo('Проверено проводок: '+x.rows.length+'. В АБС ничего не отправлялось.','ok')}catch(e){tpInfo(e.message,'error')}}
+function showTab(n){if(n==='statements')stInit();for(const t of ['memorial','passive','statements','topup']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -935,6 +1000,12 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.with_relogin(lambda: service.run_passive_report(
                         str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
                     ))
+                elif path == "/api/topup-branch" and not passive_only:
+                    payload = service.with_relogin(lambda: service.topup_branch(str(data.get("branch", "")), str(data.get("kind", ""))))
+                elif path == "/api/topup-preview" and not passive_only:
+                    payload = service.with_relogin(lambda: service.topup_preview(
+                        str(data.get("branch", "")), str(data.get("kind", "")), str(data.get("attorney", "")),
+                        data.get("amounts") or {}))
                 elif path == "/api/statements-state":
                     payload = service.statements_state()
                 elif path == "/api/statements-clients":

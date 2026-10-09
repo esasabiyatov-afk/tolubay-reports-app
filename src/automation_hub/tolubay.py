@@ -49,6 +49,8 @@ BRANCH_USERS_SELECT_OPTIONS = f"{ROOT}/Common/CommonParams/GetBranchUsersParamSe
 GENERAL_BOOK_TRANSACTIONS = f"{ROOT}/GeneralBook/Transactions"
 GENERAL_BOOK_TRANSACTIONS_LIST = f"{GENERAL_BOOK_TRANSACTIONS}/List"
 GENERAL_BOOK_PRINT = f"{GENERAL_BOOK_TRANSACTIONS}/PrintDocument"  # кнопка «Документ» опердневника (только печать)
+GENERAL_BOOK_CREATE = f"{GENERAL_BOOK_TRANSACTIONS}/Create"  # форма «Новая проводка»: только открыть (GET), не отправлять
+GENERAL_BOOK_ACCOUNT_INFO = f"{GENERAL_BOOK_TRANSACTIONS}/GetAccountInfo"  # справка формы по счёту (название, группа, остаток)
 MEMORIAL_ORDER_PAGE_HEADERS = {
     # ABS returns the populated report form to its ordinary browser navigation.
     # Supplying these non-sensitive representation headers keeps the HTTP adapter
@@ -459,6 +461,7 @@ class TolubayClient:
                     ADDITIONAL_RUN_JOB,
                     GENERAL_BOOK_TRANSACTIONS_LIST,
                     GENERAL_BOOK_PRINT,
+                    GENERAL_BOOK_ACCOUNT_INFO,
                     *REPORT_EXECUTE_PATHS,
                 }
             )
@@ -470,6 +473,7 @@ class TolubayClient:
                 (CUSTOMER_VIEW, (("isShow", "true"),)),
                 (ADDITIONAL_REPORT, ()),
             ),
+            form_get_paths=frozenset() if self.config.lookup_only else frozenset({GENERAL_BOOK_CREATE}),
         )
 
     def _request(
@@ -912,6 +916,36 @@ class TolubayClient:
         path = Path(output_dir) / f"doc-{transaction.get('Position')}-{transaction.get('Positionn')}.pdf"
         path.write_bytes(body)
         return path
+
+    def transaction_form(self) -> dict[str, Any]:
+        """Открывает форму «Новая проводка» (только чтение): опердень, учётные курсы и ключ формы."""
+        self._require_authenticated()
+        page = self._get_text(GENERAL_BOOK_CREATE)
+        token = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', page)
+        model = self._extract_js_json(page, "vmTransactionJs")
+        rates = model.get("Rates")
+        if token is None or not isinstance(rates, dict) or not model.get("FinalTurnoverDate"):
+            raise ProtocolError("Форма «Новая проводка» открылась не полностью (нет ключа, курсов или даты)")
+        return {"token": token.group(1), "rates": {int(k): float(v) for k, v in rates.items()},
+                "date": str(model["FinalTurnoverDate"]), "rights": model.get("Rights") or {}}
+
+    def account_info(self, account_no: str) -> list[dict[str, Any]]:
+        """Справка формы по счёту (все валюты счёта): название, балансовая группа, касса ли, отделение, остаток."""
+        self._require_authenticated()
+        body, _, _ = self._post_form(GENERAL_BOOK_ACCOUNT_INFO, {"accountNo": account_no}, headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": urljoin(self.config.base_url, GENERAL_BOOK_CREATE),
+        })
+        try:
+            result = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolError(f"АБС вернула некорректную справку по счёту {account_no}") from exc
+        if isinstance(result, dict) and result.get("error"):
+            raise ProtocolError(f"Счёт {account_no}: {result['error']}")
+        if not isinstance(result, list):
+            raise ProtocolError(f"АБС вернула некорректную справку по счёту {account_no}")
+        return [item for item in result if isinstance(item, dict)]
 
     def _general_book_post(self, path: str, fields: dict[str, Any]) -> dict[str, Any]:
         body, _, _ = self._post_form(path, fields, headers={

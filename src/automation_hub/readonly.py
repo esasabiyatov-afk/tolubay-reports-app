@@ -64,6 +64,8 @@ class ReadOnlyPolicy:
     always_denied_markers: tuple[str, ...] = ALWAYS_DENIED_MARKERS
     approval_required_markers: tuple[str, ...] = APPROVAL_REQUIRED_MARKERS
     view_only_get_routes: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
+    # Страницы форм, которые только открываются (GET), хотя в адресе есть «/Create» и т.п.; POST на них запрещён.
+    form_get_paths: frozenset[str] = field(default_factory=frozenset)
 
     def validate(
         self,
@@ -97,6 +99,8 @@ class ReadOnlyPolicy:
                 if all(expected.casefold() in query.get(key.casefold(), [])
                        for key, expected in requirements):
                     return absolute
+            if path in self.form_get_paths and not target.query:
+                return absolute
 
         requires_approval = (
             normalized_method not in {"GET", "HEAD"}
