@@ -58,6 +58,7 @@ def ip_name(name: str) -> str:
 
 
 ACCOUNT_KIND = re.compile(r",\s*Расч[её]тный\s+сч[её]т\b.*$", re.IGNORECASE)  # «…, Расчетный счет для …, KGS» в ведомости
+ACCOUNT_PREFIX = re.compile(r"^Юридические\s+лица,\s*[A-Z]{3},\s*\d+\s*мес\.?,\s*", re.IGNORECASE)  # 20013: «Юридические лица, KGS, 24 мес., …»
 
 
 def clearing_blocks(items: Iterable[dict[str, Any]], rules: dict[str, Any] | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -200,7 +201,7 @@ def balances_from_xls(path: str, rules: dict[str, Any] | None = None) -> list[di
             groups.setdefault(branch, [])
         elif branch and len(first) >= 15 and first[:4].isdigit() and isinstance(row[8], float):
             full = str(row[2]).strip()
-            name = ACCOUNT_KIND.sub("", full).strip() or full  # только название клиента, без вида счёта
+            name = ACCOUNT_PREFIX.sub("", ACCOUNT_KIND.sub("", full)).strip() or full  # только название клиента, без вида счёта
             if _is_ip(first, rules):
                 name = ip_name(name)  # группы юр. лиц: ФИО на счёте ИП — это ИП, не физлицо
             if row[8] >= rules["balance_threshold"] and not any(part in full for part in rules["exclude_balance_names"]):
