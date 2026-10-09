@@ -9,7 +9,7 @@ import ssl
 import time
 import zlib
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from http.cookiejar import CookieJar
 from html.parser import HTMLParser
@@ -19,7 +19,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
 
-from .readonly import ReadOnlyPolicy
+from .readonly import ActionApproval, ReadOnlyPolicy
 
 
 ROOT = "/OnlineBank.Management.MVC"
@@ -484,11 +484,12 @@ class TolubayClient:
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
         field_names: tuple[str, ...] = (),
+        approval: ActionApproval | None = None,
     ) -> tuple[bytes, Message, str]:
-        url = self._policy.validate(method, path, field_names=field_names)
-        # Ответ АБС иногда обрывается — повторяем. Безопасно: политика пропускает только чтение и формирование отчётов
-        # (вход тоже можно повторить), действий, меняющих данные, здесь нет.
-        attempts = 3
+        url = self._policy.validate(method, path, field_names=field_names, approval=approval)
+        # Ответ АБС иногда обрывается — повторяем чтение и формирование отчётов (вход тоже можно повторить).
+        # Запрос по разовому разрешению (запись) не повторяем никогда: повтор мог бы провести проводку дважды.
+        attempts = 1 if approval is not None else 3
         for attempt in range(1, attempts + 1):
             request = Request(url, data=data, headers=headers or {}, method=method.upper())
             try:
@@ -856,7 +857,8 @@ class TolubayClient:
         path.write_bytes(body)
         return path
 
-    def find_transactions(self, day: str, *, document_no: str = "", debit: str = "", credit: str = "") -> list[dict[str, Any]]:
+    def find_transactions(self, day: str, *, document_no: str = "", debit: str = "", credit: str = "",
+                          position: str = "") -> list[dict[str, Any]]:
         """Поиск проводок опердневника за день (все, не только неподтверждённые): по № документа и/или счетам."""
         self._require_authenticated()
         fields = {
@@ -864,7 +866,7 @@ class TolubayClient:
             "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
             "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
             "AllAccounts": "True", "trnsactionParam.DebetAccountNo": debit, "trnsactionParam.CreditAccountNo": credit,
-            "trnsactionParam.Sumn": "", "trnsactionParam.Position": "", "trnsactionParam.DocumentNo": document_no,
+            "trnsactionParam.Sumn": "", "trnsactionParam.Position": position, "trnsactionParam.DocumentNo": document_no,
             "trnsactionParam.Comment": "",
         }
         payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
@@ -928,6 +930,36 @@ class TolubayClient:
             raise ProtocolError("Форма «Новая проводка» открылась не полностью (нет ключа, курсов или даты)")
         return {"token": token.group(1), "rates": {int(k): float(v) for k, v in rates.items()},
                 "date": str(model["FinalTurnoverDate"]), "rights": model.get("Rights") or {}}
+
+    def create_transaction(self, body: dict[str, Any], token: str) -> dict[str, Any]:
+        """ЗАПИСЬ в АБС: одна проводка «Пополнение о/к|к/с ФТЗ|БФ», как кнопка «Провести проводку» формы.
+
+        Тело сначала проверяется по жёстким правилам branch_topup.validate_payload (только 4 операции,
+        зашитые счета и символы). Разрешение — на один POST этого адреса с этими полями, без повторов.
+        """
+        from .branch_topup import validate_payload  # здесь, чтобы правила записи были рядом с запросом
+
+        self._require_authenticated()
+        validate_payload(body)
+        encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        approval = ActionApproval(
+            "POST", GENERAL_BOOK_CREATE, frozenset(body), datetime.now(timezone.utc) + timedelta(seconds=30),
+            "Пополнение филиала по кнопке «Провести» (подтверждено пользователем)",
+        )
+        response, _, _ = self._request("POST", GENERAL_BOOK_CREATE, data=encoded, approval=approval, field_names=tuple(body), headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "__RequestVerificationToken": token,
+            "Referer": urljoin(self.config.base_url, GENERAL_BOOK_CREATE),
+        })
+        try:
+            result = json.loads(response.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolError("АБС ответила на проводку не JSON — проверьте опердневник") from exc
+        if not isinstance(result, dict):
+            raise ProtocolError("АБС ответила на проводку непонятно — проверьте опердневник")
+        return result
 
     def account_info(self, account_no: str) -> list[dict[str, Any]]:
         """Справка формы по счёту (все валюты счёта): название, балансовая группа, касса ли, отделение, остаток."""

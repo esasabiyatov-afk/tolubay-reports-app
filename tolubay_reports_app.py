@@ -26,7 +26,7 @@ from automation_hub import branch_topup  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
-from automation_hub.statements import TRANSFER_GROUPS, load_clients, printers, run_statements  # noqa: E402
+from automation_hub.statements import TRANSFER_GROUPS, load_clients, print_pdf, printers, run_statements  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     AuthenticationError,
@@ -246,6 +246,7 @@ class ReportService:
         self.lock = threading.RLock()
         self.login_error = ""
         self.statements_preview = b""  # последний собранный PDF «Выписок» для просмотра (только в памяти)
+        self.topup_lock = threading.Lock()  # «Провести» — только один запуск за раз (двойное нажатие)
 
     def connect(self, login: str, password: str, *, remember: bool = False) -> None:
         if not login.strip() or not password:
@@ -452,6 +453,90 @@ class ReportService:
 
     def topup_preview(self, kind: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         """Проводки обоих филиалов и тела запросов к АБС — только просмотр, в АБС ничего не отправляется."""
+        day, _form, rows = self._topup_build(self.require_client(), kind, items)
+        return {"day": day, "rows": rows, "signature": self._topup_signature(day, rows)}
+
+    @staticmethod
+    def _topup_signature(day: str, rows: list[dict[str, Any]]) -> list[str]:
+        return [f"{day}|{r['branch']}|{r['currency']}|{r['amount']}|{r['attorney_id']}|{r['debit']}|{r['credit']}" for r in rows]
+
+    def topup_post(self, kind: str, items: list[dict[str, Any]], signature: list[str], print_orders: bool,
+                   printer: str) -> dict[str, Any]:
+        """ЗАПИСЬ в АБС по кнопке «Провести»: по одной проводке, после каждой — сверка с опердневником и ордер.
+        На первой ошибке останавливается. Повторов нет: при сомнении — «проверьте опердневник»."""
+        if not self.topup_lock.acquire(blocking=False):
+            raise ValueError("Проводки уже проводятся — дождитесь окончания")
+        try:
+            client = self.require_client()
+            day, form, rows = self._topup_build(client, kind, items)
+            if self._topup_signature(day, rows) != list(signature):
+                raise ValueError("После проверки что-то поменялось (суммы, кассир или опердень) — нажмите «Проверить» ещё раз")
+            if any(r["duplicates"] for r in rows):
+                raise ValueError("Часть проводок уже есть в опердне (красные строки) — уберите их суммы и проверьте заново")
+            out_dir = APP_DIR / "ready-reports" / "кассовые ордера"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            order = "Расходный кассовый ордер" if kind == "ok" else "Приходный кассовый ордер"
+            done: list[dict[str, Any]] = []
+            for row in rows:
+                body = row["payload"]
+                item = {"branch": row["branch"], "currency": row["currency"], "amount": row["amount"]}
+                done.append(item)
+                fresh = client.transaction_form()  # новый ключ формы на каждую проводку, как после обновления страницы
+                if fresh["date"] != form["date"] or fresh["rates"].get(body["OperationDebits"]["CurrencyID"]) != body["OperationDebits"]["Rate"]:
+                    item["error"] = "В АБС сменился опердень или курс — остановлено, нажмите «Проверить» ещё раз"
+                    break
+                debit, credit = body["OperationDebits"]["Data"][0]["AccountNo"], body["OperationCredits"]["Data"][0]["AccountNo"]
+                before = client.find_transactions(day, debit=debit, credit=credit)
+                if any(branch_topup.posted_matches(t, body) for t in before):
+                    item["error"] = "Такая проводка уже есть в опердне — остановлено"
+                    break
+                try:
+                    answer = client.create_transaction(body, fresh["token"])
+                except Exception as exc:  # обрыв связи и т.п.: проведена ли — неизвестно
+                    item["error"] = f"Ответ АБС не получен ({exc}). Проверьте эту проводку в опердневнике, остальные не проводились"
+                    break
+                if answer.get("State") != 0:
+                    item["error"] = f"АБС не провела: {answer.get('Message') or answer.get('error') or 'без пояснения'}"
+                    break
+                old = {t.get("Position") for t in before}
+                new = [t for t in client.find_transactions(day, debit=debit, credit=credit)
+                       if t.get("Position") not in old and branch_topup.posted_matches(t, body)]
+                if len(new) != 1:
+                    item["error"] = "АБС ответила «проведено», но проводка не найдена в опердневнике — проверьте вручную; остановлено"
+                    break
+                posted = new[0]
+                item.update(position=posted.get("Position"), document=str(posted.get("DocumentNo") or "").strip(), ok=True)
+                try:
+                    pdf = client.transaction_document_pdf(posted, out_dir, kinds=(order,))
+                    item["pdf"] = str(pdf)
+                    if print_orders:
+                        with tempfile.TemporaryDirectory() as work:
+                            print_pdf(pdf, printer, Path(work))
+                        item["printed"] = True
+                except Exception as exc:  # проводка уже есть — печать можно повторить
+                    item["print_error"] = str(exc)
+            return {"day": day, "results": done, "order": order}
+        finally:
+            self.topup_lock.release()
+
+    def topup_print(self, day: str, positions: list[Any], kind: str, printer: str) -> dict[str, Any]:
+        """Повторная печать ордеров уже проведённых проводок (по номеру проводки)."""
+        client = self.require_client()
+        order = "Расходный кассовый ордер" if kind == "ok" else "Приходный кассовый ордер"
+        out_dir = APP_DIR / "ready-reports" / "кассовые ордера"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        printed = 0
+        for position in positions:
+            found = [t for t in client.find_transactions(day, position=str(position)) if str(t.get("Position")) == str(position)]
+            if len(found) != 1:
+                raise ValueError(f"Проводка {position} за {day} не найдена")
+            pdf = client.transaction_document_pdf(found[0], out_dir, kinds=(order,))
+            with tempfile.TemporaryDirectory() as work:
+                print_pdf(pdf, printer, Path(work))
+            printed += 1
+        return {"printed": printed}
+
+    def _topup_build(self, client: TolubayClient, kind: str, items: list[dict[str, Any]]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
         plans = []
         for item in items:
             branch = str(item.get("branch", ""))
@@ -465,7 +550,6 @@ class ReportService:
             plans.append((branch, attorney, rows))
         if not plans:
             raise ValueError("Введите хотя бы одну сумму")
-        client = self.require_client()
         form = client.transaction_form()
         if not form["rights"].get("IsCreateTransactionAllowed"):
             raise ValueError("У этой учётки АБС нет права создавать проводки")
@@ -489,7 +573,7 @@ class ReportService:
                     "comment": row["comment"], "cash_symbol": row["cash_symbol"],
                     "duplicates": len(branch_topup.head_duplicates(transactions, row)), "payload": body,
                 })
-        return {"day": day, "today": date.today().strftime("%d.%m.%Y"), "rows": result}
+        return day, form, result
 
     def require_client(self) -> TolubayClient:
         with self.lock:
@@ -784,7 +868,7 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="tp_branches"></div>
 <div class="row" style="margin-top:6px"><button onclick="tpBranch()">Проводки филиалов за опердень</button><button onclick="tpPreview()"><b>Проверить</b></button></div>
 <div id="tp_info" class="note"></div><div id="tp_result"></div>
-<p class="note">Пока только проверка: кнопки «Провести» ещё нет, в АБС ничего не отправляется.</p></section></div>
+<p class="note">Сначала «Проверить» — затем появится кнопка «Провести». Проводки уходят по одной; после каждой — сверка с опердневником и кассовый ордер.</p></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <div class="two"><section><h2>Настройка шаблона</h2><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups"></label>
 <div class="row" style="margin-top:6px"><button onclick="stLoadClients()">Загрузить клиентов из АБС</button></div>
@@ -861,7 +945,8 @@ document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class=
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
 function tpInfo(t,c='note'){let e=document.getElementById('tp_info');e.className=c;e.textContent=t}
-function tpClear(){document.getElementById('tp_result').innerHTML='';for(const [k] of TP_BR)document.getElementById('tp_br_'+k).innerHTML='';tpInfo('')}
+document.getElementById('tp_branches').addEventListener('input',()=>{let p=document.getElementById('tp_post');if(p){p.remove();window.__tpPrev=null;tpInfo('Поля поменялись — нажмите «Проверить» ещё раз')}});
+function tpClear(){window.__tpPrev=null;document.getElementById('tp_result').innerHTML='';for(const [k] of TP_BR)document.getElementById('tp_br_'+k).innerHTML='';tpInfo('')}
 function tpRemember(k){let s=document.getElementById('tp_att_'+k),o=s.options[s.selectedIndex];try{if(s.value)localStorage.setItem('tp_att_'+k,JSON.stringify([s.value,o.text]))}catch(e){}}
 for(const [k] of TP_BR){try{let x=JSON.parse(localStorage.getItem('tp_att_'+k)||'null');if(x){let s=document.getElementById('tp_att_'+k);s.add(new Option(x[1],x[0]));s.value=x[0]}}catch(e){}}
 function tpAddCashier(k,id,text){let s=document.getElementById('tp_att_'+k);if(![...s.options].some(o=>o.value===id))s.add(new Option(text,id))}
@@ -869,7 +954,11 @@ async function tpFind(k){let s=document.getElementById('tp_att_'+k);try{tpInfo('
 function tpBody(){return{kind:v('tp_kind'),branches:TP_BR.map(([k,n])=>{let amounts={};for(const [c] of TP_CUR){let x=v('tp_'+k+'_'+c);if(x)amounts[c]=x}return{branch:n,attorney:v('tp_att_'+k),amounts}})}}
 async function tpBranch(){tpClear();try{tpInfo('Смотрю опердневник…');let x=await api('/api/topup-branch',{kind:v('tp_kind')});window.__tpBranch=x.branches;let op=v('tp_kind')==='ok'?'о/к':'к/с';for(const [k,n] of TP_BR){let b=x.branches[n],ok=v('tp_kind')==='ok',list=b.postings.map(p=>p.time+' '+tpCur(p.currency)+' <b>'+tpFmt(p.amount)+'</b>'+(p.attorney_name?' (кассир '+esc(p.attorney_name)+')':'')).join('; '),h=ok?(b.postings.length?'Филиал провёл (после ГО): '+list:'Филиал проводит о/к после ГО — суммы берите из распоряжения'):'Филиал уже провёл: '+(b.postings.length?list+' <button onclick="tpTake(\''+k+'\')">Взять эти суммы</button>':'пока ничего');h+='<br>ГО уже провёл «'+op+' '+n+'»: '+(b.head.length?b.head.map(p=>p.time+' '+tpCur(p.currency)+' '+tpFmt(p.amount)+' ('+esc(p.user)+')').join('; '):'пока ничего');document.getElementById('tp_br_'+k).innerHTML=h;for(const p of b.postings)if(p.attorney_id&&p.attorney_name)tpAddCashier(k,String(p.attorney_id),p.attorney_name+' (код '+p.attorney_id+', кассир филиала)')}tpInfo('Опердень АБС: '+x.day,'ok')}catch(e){tpInfo(e.message,'error')}}
 function tpTake(k){let n=(TP_BR.find(x=>x[0]===k)||[])[1],sums={};for(const p of ((window.__tpBranch||{})[n]||{}).postings||[])sums[p.currency]=(sums[p.currency]||0)+Number(p.amount);for(const [c] of TP_CUR)document.getElementById('tp_'+k+'_'+c).value=sums[c]?sums[c].toFixed(2):'';tpInfo(n+': суммы взяты из проводок филиала. Кассира выберите сами.')}
-async function tpPreview(){let box=document.getElementById('tp_result');box.innerHTML='';try{tpInfo('Проверяю в АБС…');let x=await api('/api/topup-preview',tpBody());let dup=x.rows.some(r=>r.duplicates);let h='<p>Проводки уйдут датой опердня АБС: <b>'+x.day+'</b></p>';h+='<table class="tp"><tr><th>Филиал</th><th>Кассир</th><th>Валюта</th><th>Сумма</th><th>Эквивалент, сом</th><th>Дебет</th><th>Кредит</th><th>Назначение</th><th>Символ</th></tr>'+x.rows.map(r=>'<tr'+(r.duplicates?' class="dup" title="Такая проводка уже есть в опердне"':'')+'><td>'+esc(r.branch)+'</td><td>'+esc(r.attorney)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td class="n">'+tpFmt(r.equivalent)+(r.currency!=='KGS'?' <span class="note">(курс '+r.rate+')</span>':'')+'</td><td>'+r.debit+'<br><span class="note">'+esc(r.debit_name)+'</span></td><td>'+r.credit+'<br><span class="note">'+esc(r.credit_name)+'</span></td><td>'+esc(r.comment)+'</td><td>'+r.cash_symbol+'</td></tr>').join('')+'</table>';if(dup)h+='<p class="error">Красные строки: такая проводка (те же счета, валюта и сумма) уже есть в опердне — проводить их повторно не нужно.</p>';h+='<details><summary>Запросы в АБС (для сверки)</summary><textarea readonly style="height:260px">'+esc(x.rows.map(r=>JSON.stringify(r.payload,null,1)).join('\n\n'))+'</textarea></details>';box.innerHTML=h;tpInfo('Проверено проводок: '+x.rows.length+'. В АБС ничего не отправлялось.','ok')}catch(e){tpInfo(e.message,'error')}}
+async function tpPreview(){let box=document.getElementById('tp_result');box.innerHTML='';try{tpInfo('Проверяю в АБС…');let x=await api('/api/topup-preview',tpBody());let dup=x.rows.some(r=>r.duplicates);let h='<p>Проводки уйдут датой опердня АБС: <b>'+x.day+'</b></p>';h+='<table class="tp"><tr><th>Филиал</th><th>Кассир</th><th>Валюта</th><th>Сумма</th><th>Эквивалент, сом</th><th>Дебет</th><th>Кредит</th><th>Назначение</th><th>Символ</th></tr>'+x.rows.map(r=>'<tr'+(r.duplicates?' class="dup" title="Такая проводка уже есть в опердне"':'')+'><td>'+esc(r.branch)+'</td><td>'+esc(r.attorney)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td class="n">'+tpFmt(r.equivalent)+(r.currency!=='KGS'?' <span class="note">(курс '+r.rate+')</span>':'')+'</td><td>'+r.debit+'<br><span class="note">'+esc(r.debit_name)+'</span></td><td>'+r.credit+'<br><span class="note">'+esc(r.credit_name)+'</span></td><td>'+esc(r.comment)+'</td><td>'+r.cash_symbol+'</td></tr>').join('')+'</table>';if(dup)h+='<p class="error">Красные строки: такая проводка (те же счета, валюта и сумма) уже есть в опердне — проводить их повторно не нужно.</p>';h+='<details><summary>Запросы в АБС (для сверки)</summary><textarea readonly style="height:260px">'+esc(x.rows.map(r=>JSON.stringify(r.payload,null,1)).join('\n\n'))+'</textarea></details>';box.innerHTML=h;tpInfo('Проверено проводок: '+x.rows.length+'. В АБС пока ничего не отправлялось.','ok');if(!dup)tpPostPanel(x)}catch(e){tpInfo(e.message,'error')}}
+function tpPostPanel(x){window.__tpPrev={body:tpBody(),signature:x.signature,day:x.day,n:x.rows.length};let saved=null;try{saved=localStorage.getItem('tp_printer')}catch(e){}let p=document.createElement('div');p.id='tp_post';p.className='row';p.style.margin='8px 0';p.innerHTML='<label><input type="checkbox" id="tp_print" style="width:auto" checked> Печатать ордера</label><label>Принтер<select id="tp_printer"></select></label><button id="tp_go" style="padding:6px 18px;font-size:13px;background:#187342;color:#fff;border:0;border-radius:4px"><b>Провести '+x.rows.length+' пров. датой '+x.day+'</b></button>';document.getElementById('tp_result').prepend(p);let s=document.getElementById('tp_printer');(x.printers.printers||[]).forEach(n=>s.add(new Option(n,n)));s.value=saved&&x.printers.printers.includes(saved)?saved:x.printers.default;document.getElementById('tp_go').onclick=tpPost}
+async function tpPost(){let pr=window.__tpPrev;if(!pr)return;if(JSON.stringify(tpBody())!==JSON.stringify(pr.body)){tpClear();tpInfo('Поля поменялись после проверки — нажмите «Проверить» ещё раз','error');return}let printer=v('tp_printer'),doPrint=document.getElementById('tp_print').checked;try{localStorage.setItem('tp_printer',printer)}catch(e){}if(!confirm('Провести в АБС '+pr.n+' проводок датой '+pr.day+'?\n\nПроводки появятся в балансе сразу; удалить их будет нельзя.'))return;let go=document.getElementById('tp_go');go.disabled=true;go.textContent='Провожу…';window.__tpPrev=null;tpInfo('Провожу по одной, не закрывайте страницу…');try{let x=await api('/api/topup-post',{...pr.body,signature:pr.signature,print:doPrint,printer});tpShowResults(x,printer)}catch(e){tpInfo(e.message+' — ничего не проведено','error');go.textContent='Не проведено'}}
+function tpShowResults(x,printer){let ok=x.results.filter(r=>r.ok),bad=x.results.find(r=>r.error),h='<h2>Результат ('+x.day+')</h2><table class="tp"><tr><th>Филиал</th><th>Валюта</th><th>Сумма</th><th>№ проводки</th><th>№ док.</th><th>Итог</th><th>'+esc(x.order)+'</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.branch)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td>'+(r.position||'')+'</td><td>'+esc(r.document||'')+'</td><td>'+(r.ok?'<span class="ok">проведена, сверена</span>':'<span class="error">'+esc(r.error)+'</span>')+'</td><td>'+(r.printed?'напечатан':r.print_error?'<span class="error">'+esc(r.print_error)+'</span>':r.pdf?'сохранён':'')+'</td></tr>').join('')+'</table>';let rest=window.__tpLast=x.results.length;if(ok.length)h+='<button onclick="tpReprint()">Напечатать ордера ещё раз</button>';document.getElementById('tp_result').innerHTML=h;window.__tpDone={day:x.day,positions:ok.map(r=>r.position),kind:v('tp_kind'),printer};tpInfo(bad?'Проведено: '+ok.length+'. Остановлено на ошибке — остальные не проводились.':'Проведено и сверено: '+ok.length+'.',bad?'error':'ok')}
+async function tpReprint(){let d=window.__tpDone;if(!d)return;try{tpInfo('Печатаю…');let x=await api('/api/topup-print',d);tpInfo('Напечатано ордеров: '+x.printed,'ok')}catch(e){tpInfo(e.message,'error')}}
 function showTab(n){if(n==='statements')stInit();for(const t of ['memorial','passive','statements','topup']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -1050,6 +1139,16 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/topup-preview" and not passive_only:
                     payload = service.with_relogin(lambda: service.topup_preview(
                         str(data.get("kind", "")), list(data.get("branches") or [])))
+                    payload["printers"] = printers()
+                elif path == "/api/topup-post" and not passive_only:
+                    service.with_relogin(lambda: service.require_client().transaction_form())  # сессия жива — дальше без перевхода
+                    payload = service.topup_post(str(data.get("kind", "")), list(data.get("branches") or []),
+                                                 [str(s) for s in data.get("signature") or []],
+                                                 bool(data.get("print", False)), str(data.get("printer", "")))
+                elif path == "/api/topup-print" and not passive_only:
+                    payload = service.with_relogin(lambda: service.topup_print(
+                        str(data.get("day", "")), list(data.get("positions") or []), str(data.get("kind", "")),
+                        str(data.get("printer", ""))))
                 elif path == "/api/statements-state":
                     payload = service.statements_state()
                 elif path == "/api/statements-clients":

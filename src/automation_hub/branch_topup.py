@@ -146,6 +146,68 @@ def payload(row: dict[str, Any], attorney_id: int, form: dict[str, Any],
     }
 
 
+PAYLOAD_KEYS = ["Position", "Positionn", "IsUserTransaction", "UserID", "CashSymbol", "OperCode", "CountryID", "AttorneyId",
+                "ResponsiblePerson", "FinalTurnoverDate", "IndividualCurrencyRate", "OperationDebits", "OperationCredits",
+                "IsNewTransaction", "IsView", "HasContrAccount", "CorrBankTransactionInfo", "NonCashOperationInfo"]
+FIXED = {"Position": None, "Positionn": None, "IsUserTransaction": True, "UserID": None, "OperCode": OPER_CODE,
+         "CountryID": COUNTRY_ID, "ResponsiblePerson": None, "IsNewTransaction": True, "IsView": False,
+         "HasContrAccount": False, "CorrBankTransactionInfo": {}, "NonCashOperationInfo": {"Rate": None}}
+
+
+def validate_payload(body: dict[str, Any]) -> None:
+    """Последний рубеж перед записью в АБС: пропускает ТОЛЬКО проводку одной из 4 операций с нашими счетами."""
+    def fail(why: str) -> None:
+        raise PermissionError(f"Проводка не отправлена: {why}")
+
+    if list(body) != PAYLOAD_KEYS:
+        fail("неожиданный состав полей")
+    for key, value in FIXED.items():
+        if body[key] != value:
+            fail(f"поле {key} не то")
+    if not isinstance(body["AttorneyId"], int) or isinstance(body["AttorneyId"], bool) or body["AttorneyId"] <= 0:
+        fail("нет кассира")
+    sides = body["OperationDebits"], body["OperationCredits"]
+    if any(set(s) != {"CurrencyID", "Rate", "Data"} or len(s["Data"]) != 1 for s in sides):
+        fail("должно быть по одной строке в дебете и кредите")
+    currency = sides[0]["CurrencyID"]
+    if currency not in CURRENCIES or sides[1]["CurrencyID"] != currency:
+        fail("валюта не та")
+    debit, credit = sides[0]["Data"][0], sides[1]["Data"][0]
+    if debit["IsCredit"] is not False or credit["IsCredit"] is not True:
+        fail("стороны перепутаны")
+    allowed = {}
+    for branch, info in BRANCHES.items():
+        other = info["accounts"][currency]
+        allowed[(other, HEAD_CASH)] = ("ok", branch)
+        allowed[(HEAD_CASH, other)] = ("ks", branch)
+    pair = (debit["AccountNo"], credit["AccountNo"])
+    if pair not in allowed:
+        fail(f"счета {pair[0]} → {pair[1]} не из списка пополнений филиалов")
+    kind, branch = allowed[pair]
+    if body["CashSymbol"] != KINDS[kind]["cash_symbol"]:
+        fail("символ кассплана не тот")
+    text = comment(branch, kind)
+    for item in (debit, credit):
+        if item["Comment"] != text or item["AccountInfo"]["AccountNo"] != item["AccountNo"] \
+                or item["AccountInfo"]["CurrencyID"] != currency:
+            fail("назначение или справка по счёту не совпадают")
+    amount = debit["SumV"]
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount <= 0 or credit["SumV"] != amount \
+            or credit["AmountAffectedByRate"] != debit["AmountAffectedByRate"]:
+        fail("суммы дебета и кредита не совпадают")
+    if (currency == NATIONAL) != (body["IndividualCurrencyRate"] is None):
+        fail("курс операции не тот")
+
+
+def posted_matches(t: dict[str, Any], body: dict[str, Any]) -> bool:
+    """Проводка из опердневника — ровно то, что отправили: счета, валюта, сумма, кассир, назначение, символ."""
+    debit, credit = body["OperationDebits"]["Data"][0], body["OperationCredits"]["Data"][0]
+    return (str(t.get("DebetAccount")) == debit["AccountNo"] and str(t.get("CreditAccount")) == credit["AccountNo"]
+            and (t.get("Currency") or {}).get("ID") == body["OperationDebits"]["CurrencyID"]
+            and _money(t.get("Summ")) == _money(debit["SumV"]) and t.get("AttorneyID") == body["AttorneyId"]
+            and str(t.get("Comment") or "").strip() == debit["Comment"] and t.get("CashSymbol") == body["CashSymbol"])
+
+
 def _money(value: Any) -> Decimal:
     return Decimal(str(value)).quantize(Decimal("0.01"))
 
