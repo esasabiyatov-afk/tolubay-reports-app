@@ -4,7 +4,7 @@ param([Parameter(Mandatory = $true)][string]$List, [Parameter(Mandatory = $true)
       [string]$OutFile = '')  # OutFile — только для проверки: печать в файл (Microsoft Print to PDF)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
-$files = [IO.File]::ReadAllLines($List, [Text.Encoding]::UTF8) | Where-Object { $_ }
+$files = @([IO.File]::ReadAllLines($List, [Text.Encoding]::UTF8) | Where-Object { $_ })  # @(): одна страница — тоже список, а не строка
 $script:index = 0
 $doc = New-Object System.Drawing.Printing.PrintDocument
 $doc.DocumentName = $Title
