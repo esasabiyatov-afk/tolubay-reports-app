@@ -138,8 +138,9 @@ def run_passive(
             pass
 
     vu_path = Path(paths["vu_dir"]) / paths["vu_file"].format(date=day_text)
-    if not skip_vu and not vu_path.is_file():
-        raise ValueError(f"Нет файла «{vu_path.name}» в {vu_path.parent}. Его присылает другой отдел (или поменяйте путь в настройках).")
+    if not skip_vu and not vu_path.is_file():  # «ву» ещё не закинули — можно собрать без него, но сначала спросить
+        return {"confirm_vu": f"Нет файла «{vu_path.name}» в {vu_path.parent}.\n\nСформировать Пассив без «ву»? "
+                              "Блок клиентов из «ву» (B4:F29) останется пустым — его можно дописать позже."}
     book = book_path(paths, day.year, day.month)
     if not book.is_file():  # новый месяц: книга — копия прошлого месяца, где оставлен только последний лист
         prev = book_path(paths, day.year - (day.month == 1), (day.month - 2) % 12 + 1)
@@ -152,7 +153,8 @@ def run_passive(
         return {"confirm": f"Лист за {day_text} уже есть в книге «{book.name}». Перезаписать его данные? "
                            "(Остальные листы не трогаются, перед записью делается резервная копия.)"}
 
-    data: dict[str, Any] = {} if skip_vu else {"block1": read_vu(str(vu_path), rules["vu_threshold"])}  # skip_vu — только для тестов
+    # без «ву» блок очищается, иначе в нём остались бы клиенты из листа-образца (прошлого дня)
+    data: dict[str, Any] = {"block1": [] if skip_vu else read_vu(str(vu_path), rules["vu_threshold"])}
     step("проверка книги и файл «ву»")
 
     osv = client.execute_report(
@@ -175,9 +177,9 @@ def run_passive(
     blocks = clearing_blocks(items, rules)
     data["incoming"], data["outgoing"] = blocks["incoming"], blocks["outgoing"]
     data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
-    data["requests"] = top_requests(blocks["incoming"], rules["requests_top"])  # клиент снимет завтра
+    data["requests"] = top_requests(blocks["incoming"], rules["requests_top"], rules.get("requests_exclude", []))  # клиент снимет завтра
     step("клиринг/гросс")
-    early_notes: list[str] = []  # замечания до записи книги
+    early_notes: list[str] = ["Сформировано без «ву»: блок клиентов из «ву» пустой."] if skip_vu else []  # замечания до записи книги
     data["internal"] = internal_rows(client, day_text, rules, work_dir, early_notes)
     step("внутренние проплаты (опердневник)")
 

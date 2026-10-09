@@ -33,6 +33,20 @@ try {
         else { $range.Value2 = [double]$cell.v }  # числа из JSON — всегда как double
         if ($null -ne $cell.b) { $range.Font.Bold = [bool]$cell.b }
     }
+    if ($job.widths) {  # колонки названий — по самому длинному названию
+        foreach ($p in $job.widths.PSObject.Properties) { $ws.Columns($p.Name).ColumnWidth = [double]$p.Value }
+    }
+    if ($job.margin_cm) {  # печать: поля, по центру, вписать в 1 страницу (без принтера Excel может не дать — не мешает записи)
+        try {
+            $m = $excel.CentimetersToPoints([double]$job.margin_cm)
+            $ps = $ws.PageSetup
+            if ($job.print_area) { $ps.PrintArea = [string]$job.print_area }
+            $ps.LeftMargin = $m; $ps.RightMargin = $m; $ps.TopMargin = $m; $ps.BottomMargin = $m
+            $ps.HeaderMargin = 0; $ps.FooterMargin = 0
+            $ps.CenterHorizontally = $true; $ps.CenterVertically = $true
+            $ps.Zoom = $false; $ps.FitToPagesWide = 1; $ps.FitToPagesTall = 1
+        } catch { }
+    }
     $ws.Activate()
     [void]$ws.Range('A1').Select()
     $wb.Save()

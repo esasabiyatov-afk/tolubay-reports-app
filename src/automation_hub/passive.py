@@ -1,6 +1,7 @@
 """Правила отчёта «Пассив»: разбор отчётов АБС и файла «ву». Пороги, группы и списки берутся из настроек (rules)."""
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any, Iterable
 
@@ -43,14 +44,20 @@ def internal_name(account: str, names: dict[str, str], rules: dict[str, Any] | N
     """Название счёта для строки «Отправитель на Получатель»: ИП — с приставкой, неизвестный счёт — номером."""
     rules = _rules(rules)
     name = names.get(account) or account
-    if _is_ip(account, rules) and not name.upper().startswith("ИП"):
-        name = "ИП " + name
-    return name
+    return ip_name(name) if _is_ip(account, rules) else name
 
 
 def _is_ip(account: Any, rules: dict[str, Any]) -> bool:
     """Номер счёта: 3 цифры префикса, затем 5 цифр балансовой группы (1162000400… → 20004)."""
     return str(account or "")[3:8] == rules["ip_group"]
+
+
+def ip_name(name: str) -> str:
+    """ФИО на счёте ИП → «ИП ФИО» (у «ИП …» и «ЧП …» приставка уже есть)."""
+    return name if name.upper().startswith(("ИП", "ЧП")) else "ИП " + name
+
+
+ACCOUNT_KIND = re.compile(r",\s*Расч[её]тный\s+сч[её]т\b.*$", re.IGNORECASE)  # «…, Расчетный счет для …, KGS» в ведомости
 
 
 def clearing_blocks(items: Iterable[dict[str, Any]], rules: dict[str, Any] | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -79,8 +86,8 @@ def clearing_blocks(items: Iterable[dict[str, Any]], rules: dict[str, Any] | Non
                 receiver = " ".join(str(item.get("ReceiverFullName") or "").split())
                 unclear[(block, receiver)] += amount
                 continue
-            if _is_ip(item.get("AccountNo"), rules) and not name.upper().startswith("ИП"):
-                name = "ИП " + name  # счёт ИП: в названии только ФИО
+            if _is_ip(item.get("AccountNo"), rules):
+                name = ip_name(name)  # счёт ИП: в названии только ФИО
             if str(item.get("OfficeName") or "").strip() == rules["head_office"]:
                 rank, kind = (0, "Клиринг") if item.get("PaymentType") == "Клиринг" else (1, "Гросс")
             else:
@@ -97,9 +104,12 @@ def clearing_blocks(items: Iterable[dict[str, Any]], rules: dict[str, Any] | Non
     return result
 
 
-def top_requests(incoming: Iterable[dict[str, Any]], count: int) -> list[dict[str, Any]]:
-    """Заявки на следующий день: самые крупные поступления через корсчёт (клиент снимет их завтра)."""
-    best = sorted(incoming, key=lambda row: -row["amount"])[: max(0, count)]
+def top_requests(incoming: Iterable[dict[str, Any]], count: int, exclude: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """Заявки на следующий день: самые крупные поступления через корсчёт (клиент снимет их завтра).
+    exclude — части названий, которые заявок не оставляют (сам банк, его филиалы)."""
+    parts = [p.casefold() for p in exclude if p]
+    rows = [row for row in incoming if not any(p in row["name"].casefold() for p in parts)]
+    best = sorted(rows, key=lambda row: -row["amount"])[: max(0, count)]
     return [{"name": row["name"], "amount": row["amount"]} for row in best]
 
 
@@ -189,8 +199,11 @@ def balances_from_xls(path: str, rules: dict[str, Any] | None = None) -> list[di
             branch = next(str(v).strip() for v in row[1:] if str(v).strip())
             groups.setdefault(branch, [])
         elif branch and len(first) >= 15 and first[:4].isdigit() and isinstance(row[8], float):
-            name = str(row[2]).strip()
-            if row[8] >= rules["balance_threshold"] and not any(part in name for part in rules["exclude_balance_names"]):
+            full = str(row[2]).strip()
+            name = ACCOUNT_KIND.sub("", full).strip() or full  # только название клиента, без вида счёта
+            if _is_ip(first, rules):
+                name = ip_name(name)  # группы юр. лиц: ФИО на счёте ИП — это ИП, не физлицо
+            if row[8] >= rules["balance_threshold"] and not any(part in full for part in rules["exclude_balance_names"]):
                 groups[branch].append({"name": name, "amount": round(row[8], 2)})
     order = list(rules["branch_order"])
     unknown = [b for b in groups if b not in order and groups[b]]
@@ -236,7 +249,7 @@ def cash_block(lines: Iterable[dict[str, Any]], names: Iterable[str], rules: dic
     for line in lines:
         if line["employee"] in wanted:
             name = line["name"]
-            if line["group"] == rules["ip_group"] and not name.upper().startswith("ИП"):
-                name = "ИП " + name  # счёт ИП: в названии только ФИО
+            if line["group"] == rules["ip_group"]:
+                name = ip_name(name)  # счёт ИП: в названии только ФИО
             totals[name] = totals.get(name, 0.0) + line["amount"]
     return [{"name": k, "amount": round(v, 2)} for k, v in totals.items()]

@@ -17,7 +17,8 @@ from typing import Any
 
 import openpyxl
 
-from .passive_xlsx import BLOCK1_FIRST, BLOCK1_LAST, BLOCKS, EMPLOYEE_ROWS, _find_template, sheet_name, write_day_sheet
+from .passive_xlsx import (BLOCK1_FIRST, BLOCK1_LAST, BLOCKS, EMPLOYEE_ROWS, MARGIN_CM, NAME_COLUMNS, PRINT_AREA,
+                           _find_template, sheet_name, write_day_sheet)
 
 BUSY = "Книга «{name}» занята (открыта в Excel у вас или у коллеги). Закройте её и нажмите «Сформировать» ещё раз."
 EXCEL_SCRIPT = Path(__file__).with_name("passive_excel.ps1")
@@ -271,7 +272,9 @@ def safe_write(
         if writer == "excel":
             try:
                 shutil.copy2(original, result)
-                _excel_write(result, {"sheet": sheet, "template": template, "cells": cells}, plan_path)
+                widths = {col: calc.column_dimensions[col].width for col in NAME_COLUMNS if calc.column_dimensions[col].width}
+                _excel_write(result, {"sheet": sheet, "template": template, "cells": cells, "widths": widths,
+                                      "margin_cm": MARGIN_CM, "print_area": PRINT_AREA}, plan_path)
                 final = result
             except ValueError as exc:  # завис/ошибка Excel — берём книгу, сохранённую Python
                 notes.append(f"{exc}; книга записана без Excel.")

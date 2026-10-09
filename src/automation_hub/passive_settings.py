@@ -38,6 +38,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "statuses": ["Выплачен", "Отправлен"],  # какие переводы берём из «Клиринг/гросс»
         "exclude_balance_names": ["евостребован"],  # такие счета в остатки не берём (по части названия)
         "requests_top": 2,  # заявки: столько самых больших поступлений через корсчёт
+        "requests_exclude": ["Толубай"],  # в заявки не берём (часть названия): сам банк, БФ и ФТЗ заявок не оставляют
         "open_after": True,  # открыть книгу в Excel после формирования
         "writer": "python",  # чем сохранять книгу: python (быстро, без Excel) или excel (через Excel, с запасным Python)
     },
@@ -87,7 +88,8 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         rules["requests_top"] = max(0, int(str(rules["requests_top"]).strip()))
     except (TypeError, ValueError) as exc:
         raise ValueError("«Сколько заявок брать» должно быть целым числом, например 2") from exc
-    for key in ("client_groups", "branch_order", "statuses", "exclude_balance_names", "person_groups", "bank_groups"):
+    for key in ("client_groups", "branch_order", "statuses", "exclude_balance_names", "person_groups", "bank_groups",
+                "requests_exclude"):
         value = rules[key]
         if isinstance(value, str):
             value = [part.strip() for part in value.replace(";", ",").split(",")]

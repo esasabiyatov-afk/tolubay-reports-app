@@ -24,6 +24,41 @@ BLOCK1_FIRST, BLOCK1_LAST = 4, 29  # клиенты из файла «ву»: B 
 RATES_CELLS = ("D1", "E1", "F1")  # курсы USD, EUR, RUB
 COUNT_LABEL_COLUMN = "M"
 COUNT_VALUE_COLUMN = "N"
+NAME_COLUMNS = "ABCDEFGHIJKLMNOP"  # автоподбор ширины (как двойной щелчок между заголовками): только расширяем
+MAX_NAME_WIDTH = 70
+PRINT_AREA = "A1:P111"  # область печати (выбор заказчика 09.10.2026); правее и ниже — служебные расчёты
+MARGIN_CM = 0.6  # печать (как настроил заказчик): поля 0,6 см, колонтитулы 0, по центру, вписать в 1 страницу
+
+
+def name_widths(ws: Worksheet) -> dict[str, float]:
+    """Новая ширина колонок названий: только расширяем под самый длинный текст (строки 4–110)."""
+    merged = {cell for rng in ws.merged_cells.ranges for row in ws.iter_rows(
+        min_row=rng.min_row, max_row=rng.max_row, min_col=rng.min_col, max_col=rng.max_col) for cell in (c.coordinate for c in row)}
+    widths = {}
+    for col in NAME_COLUMNS:
+        need = 0.0
+        for row in range(4, 111):  # ширина Excel — в знаках шрифта 11; в шаблоне Times 12–16, крупнее
+            cell = ws[f"{col}{row}"]
+            value = cell.value
+            if value is None or cell.coordinate in merged or (isinstance(value, str) and value.startswith("=")):
+                continue  # объединённые и формулы автоподбор Excel тоже не учитывает (значение формулы неизвестно)
+            if isinstance(value, bool):
+                continue
+            text = f"{value:,.2f}" if isinstance(value, (int, float)) else str(value)  # сумма: «1 234 567,89»
+            need = max(need, len(text) * (cell.font.sz or 11) / 11 * 0.95 + 1)
+        need = min(MAX_NAME_WIDTH, round(need, 1))
+        if need > (ws.column_dimensions[col].width or 8.43):
+            widths[col] = need
+    return widths
+
+
+def _print_setup(ws: Worksheet) -> None:
+    margin = MARGIN_CM / 2.54  # openpyxl — в дюймах
+    ws.page_margins.left = ws.page_margins.right = ws.page_margins.top = ws.page_margins.bottom = margin
+    ws.page_margins.header = ws.page_margins.footer = 0
+    ws.print_options.horizontalCentered = ws.print_options.verticalCentered = True
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = ws.page_setup.fitToHeight = 1
 
 
 def sheet_name(day: date) -> str:
@@ -144,6 +179,7 @@ def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> tuple[
     else:
         ws = wb.copy_worksheet(template)
         ws.title = name
+    ws.print_area = PRINT_AREA  # openpyxl при копировании листа теряет область печати — ставим всегда
     if "block1" in data:
         _put_block1(ws, data["block1"])
     for key in BLOCKS:
@@ -154,6 +190,9 @@ def write_day_sheet(path: str | Path, day: date, data: dict[str, Any]) -> tuple[
         missing = _put_employees(ws, data["employees"])
     for cell, value in (data.get("cells") or {}).items():  # одиночные ячейки: курсы, доходы за обналичивание и т.п.
         ws[cell].value = value
+    for col, width in name_widths(ws).items():
+        ws.column_dimensions[col].width = width
+    _print_setup(ws)
     wb.active = wb.worksheets.index(ws)  # книга откроется сразу на этом листе
     for other in wb.worksheets:
         other.sheet_view.tabSelected = other is ws
