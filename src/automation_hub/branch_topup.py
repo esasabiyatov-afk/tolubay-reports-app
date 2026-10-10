@@ -199,6 +199,16 @@ def validate_payload(body: dict[str, Any]) -> None:
         fail("курс операции не тот")
 
 
+def same_postings(transactions: list[dict[str, Any]], body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Проводки за день с теми же счетами, валютой и суммой, что в запросе (повторное пополнение — допустимо,
+    но только осознанно: их число фиксируется при «Проверить» и сверяется перед проведением)."""
+    debit, credit = body["OperationDebits"]["Data"][0], body["OperationCredits"]["Data"][0]
+    return [t for t in transactions
+            if str(t.get("DebetAccount")) == debit["AccountNo"] and str(t.get("CreditAccount")) == credit["AccountNo"]
+            and (t.get("Currency") or {}).get("ID") == body["OperationDebits"]["CurrencyID"]
+            and _money(t.get("Summ")) == _money(debit["SumV"])]
+
+
 def posted_matches(t: dict[str, Any], body: dict[str, Any]) -> bool:
     """Проводка из опердневника — ровно то, что отправили: счета, валюта, сумма, кассир, назначение, символ."""
     debit, credit = body["OperationDebits"]["Data"][0], body["OperationCredits"]["Data"][0]
@@ -232,10 +242,3 @@ def branch_postings(transactions: list[dict[str, Any]], branch: str, kind: str) 
                       "time": str(t.get("OperationDate", ""))[11:16], "position": t.get("Position"),
                       "user": t.get("UserFullName"), "comment": str(t.get("Comment") or "").strip()})
     return found
-
-
-def head_duplicates(transactions: list[dict[str, Any]], row: dict[str, Any]) -> list[dict[str, Any]]:
-    """Уже проведённые за день проводки ГО с теми же счетами, валютой и суммой."""
-    return [t for t in transactions
-            if str(t.get("DebetAccount")) == row["debit"] and str(t.get("CreditAccount")) == row["credit"]
-            and (t.get("Currency") or {}).get("ID") == row["currency"] and _money(t.get("Summ")) == row["amount"]]
