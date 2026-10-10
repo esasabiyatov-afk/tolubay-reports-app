@@ -516,10 +516,10 @@ def nbkr_send(names: list[Any], force: bool = False) -> dict[str, Any]:
                     and datetime.fromisoformat(str(u.get("uploadedTime"))) >= since]
             return max(rows, key=lambda u: u.get("id", 0)) if rows else None
 
-        # Сверка до отправки — по загрузкам за ~месяц: отчёт с этим именем «В обработке» — ждём его статус;
+        # Сверка до отправки — по последним 100 загрузкам (~2 недели, как окно плана дат 10 дней): отчёт с этим именем «В обработке» — ждём его статус;
         # уже «Импортирован» — не шлём второй раз (если только не «Сформировать заново» = force), кладём в архив.
         # После «Отказано»/ошибки — отправляем снова (портал в выходные отказывает, в понедельник принимает).
-        history = portal.history(3)
+        history = portal.history(1)
         raw["before"] = history
         archive = nbkr_archive()
         to_upload = []
