@@ -235,6 +235,15 @@ def _run_ps(work: Path, request: dict, pfx: str = "") -> dict:
     return answer
 
 
+def has_signing_cert(work: Path, cert_name: str = CERT_NAME) -> bool:
+    """Есть ли здесь сертификат флешки с ключом (как ищет подпись; пароль не нужен)."""
+    try:
+        _run_ps(work, {"mode": "cert", "name": cert_name})
+        return True
+    except Exception:  # noqa: BLE001 — нет сертификата/флешки
+        return False
+
+
 def sign_files(files: list[Path], out_dir: Path, work: Path, *, cert_name: str = CERT_NAME, pfx: str = "") -> list[dict]:
     """Подписать отчёты: копии с тем же именем в out_dir. Пароль флешки спрашивает драйвер — один раз на все файлы."""
     out_dir.mkdir(parents=True, exist_ok=True)

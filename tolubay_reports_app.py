@@ -164,8 +164,9 @@ _sign_pc = {"checked": 0.0, "value": False}
 
 
 def nbkr_is_sign_pc() -> bool:
-    """ПК подписи — тот, где в хранилище «Личное» Windows есть сертификат флешки BNK116001Rep1 (проверка раз в 10 мин)."""
-    if time.monotonic() - _sign_pc["checked"] < 600 and _sign_pc["checked"]:
+    """ПК подписи — тот, где в хранилище «Личное» Windows есть сертификат флешки BNK116001Rep1 с ключом
+    (сначала быстро по реестру, иначе — как ищет подпись, через Windows). Проверка раз в 3 мин."""
+    if time.monotonic() - _sign_pc["checked"] < 180 and _sign_pc["checked"]:
         return _sign_pc["value"]
     found = False
     try:
@@ -181,6 +182,11 @@ def nbkr_is_sign_pc() -> bool:
                         break
     except OSError:
         pass
+    if not found:  # драйвер флешки может держать сертификат не в реестре — спрашиваем Windows, как при подписи
+        from automation_hub.nbkr_sign import has_signing_cert
+
+        with tempfile.TemporaryDirectory() as work:
+            found = has_signing_cert(Path(work))
     _sign_pc.update(checked=time.monotonic(), value=found)
     return found
 
