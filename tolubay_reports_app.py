@@ -264,6 +264,20 @@ def nbkr_job(job_id: str) -> dict[str, Any]:
     return {"state": "lost", "worker": worker}
 
 
+def nbkr_ensure_autostart() -> None:
+    """ПК подписи: ярлык START.bat в автозагрузке Windows (по просьбе заказчика 10.10.2026) — один раз, если нет."""
+    startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    link, start = startup / "Tolubay.lnk", APP_DIR.parent / "START.bat"
+    if link.exists() or not start.is_file() or not startup.is_dir():
+        return
+    script = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:TB_LINK);$s.TargetPath=$env:TB_START;"
+              "$s.WorkingDirectory=Split-Path $env:TB_START;$s.WindowStyle=7;$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], timeout=60, capture_output=True,
+                   env={**os.environ, "TB_LINK": str(link), "TB_START": str(start)},
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    print(f"[Нацбанк] автозагрузка: {'ярлык создан' if link.exists() else 'ярлык НЕ создан'} {link}", flush=True)
+
+
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
     recovered = False
@@ -286,6 +300,10 @@ def nbkr_worker(presence: "Presence") -> None:
                 os._exit(0)
             NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
             if not recovered:  # задания, прерванные выключением/перезапуском, — снова в очередь
+                try:
+                    nbkr_ensure_autostart()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[Нацбанк] автозагрузка: {exc}", flush=True)
                 for w in NBKR_QUEUE_DIR.glob("*.work.json"):
                     os.replace(w, w.with_name(w.name.replace(".work.json", ".job.json")))
                 recovered = True
