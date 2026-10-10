@@ -80,6 +80,46 @@ def nbkr_files(folder: str) -> dict[str, Any]:
     return {"folder": str(path), "signed_folder": str(signed_dir), "files": files}
 
 
+NBKR_PORTAL = "https://172.16.224.14:8443"
+NBKR_CAPTURE_DIR = APP_DIR / "nbkr-portal"  # снимок страницы входа портала — для разработки загрузки
+
+
+def nbkr_portal_capture() -> dict[str, Any]:
+    """Скачать страницу входа портала и её скрипты/стили (без входа, без логина и пароля) — в папку приложения."""
+    import re
+    import ssl
+    import urllib.request
+    from urllib.parse import urljoin
+
+    ctx = ssl._create_unverified_context()  # noqa: S323 — у портала внутренний сертификат НБКР
+    out = NBKR_CAPTURE_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
+    log = []
+
+    def get(url: str) -> tuple[str, bytes]:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), context=ctx, timeout=20) as r:
+            log.append(f"{r.status} {url} -> {r.geturl()}\n" + "".join(f"  {k}: {v}\n" for k, v in r.getheaders() if k.lower() != "set-cookie"))
+            return r.geturl(), r.read(3_000_000)
+
+    final, page = get(NBKR_PORTAL + "/sp/public/login")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "login.html").write_bytes(page)
+    links = re.findall(rb'(?:src|href)\s*=\s*["\']([^"\'#]+\.(?:js|css)(?:\?[^"\']*)?)["\']', page)
+    saved = 1
+    for i, link in enumerate(dict.fromkeys(links)):
+        url = urljoin(final, link.decode("utf-8", "replace"))
+        if not url.startswith(NBKR_PORTAL):
+            continue
+        try:
+            _, body = get(url)
+            name = re.sub(r"[^\w.-]", "_", url.split("?")[0].rsplit("/", 1)[-1])[:80]
+            (out / f"{i:02d}-{name}").write_bytes(body)
+            saved += 1
+        except Exception as exc:  # noqa: BLE001
+            log.append(f"ошибка {url}: {exc}\n")
+    (out / "log.txt").write_text("".join(log), encoding="utf-8")
+    return {"folder": str(out), "saved": saved}
+
+
 def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
     from automation_hub.nbkr_sign import sign_files
 
@@ -992,7 +1032,8 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="tab_nbkr" class="hidden"><section class="run"><div class="row"><label style="flex:1">Папка с отчётами из АБС<input id="nb_folder" onchange="nbLoad()"></label><button onclick="nbLoad()">Обновить</button></div>
 <div id="nb_files"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
-<div id="nb_info" class="note"></div><div id="nb_result"></div></section></div>
+<div id="nb_info" class="note"></div><div id="nb_result"></div></section>
+<section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Без входа: сохраняет страницу входа портала в папку программы на сервере.</span></div></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <section><details><summary>Настройка шаблона (группы счетов, название, удаление)</summary><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups" onchange="stLoadClients()"></label>
 <label>Группы счетов клиентов для переводов (счёт-корреспондент в справке)<input id="st_tgroups"></label>
@@ -1067,6 +1108,7 @@ const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR
 document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
+async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово: файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
 async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});document.getElementById('nb_folder').value=x.folder;try{localStorage.setItem('nb_folder',x.folder)}catch(e){}
@@ -1279,6 +1321,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     ))
                 elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
                     payload = nbkr_files(str(data.get("folder", "")))
+                elif path == "/api/nbkr-portal-capture":
+                    payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
                     payload = nbkr_sign_files(str(data.get("folder", "")), list(data.get("files") or []))
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
