@@ -46,7 +46,7 @@ TOPUP_CASHIERS_FILE = APP_DIR / "topup-cashiers.json"  # «Ранее выбра
 TOPUP_BRANCH_KEYS = {"ФТЗ": "FTZ", "БФ": "BF"}  # ключи филиалов на странице
 TOPUP_ORDERS_DIR = APP_DIR / "ready-reports" / "кассовые ордера"  # PDF ордеров пополнений — хранятся сутки
 NBKR_DEFAULT_DIR = Path.home() / "Downloads"  # отчёты для Нацбанка из АБС — на ПК подписи лежат в «Загрузках»
-NBKR_SIGNED_SUBDIR = "Подписанные"  # подписанные копии с тем же именем — их и загружаем на портал
+NBKR_SIGNED_DIR = APP_DIR / "ready-reports" / "Нацбанк"  # подписанные копии с тем же именем — их и загружаем на портал
 NBKR_LOCK = threading.Lock()  # «Подписать» — один запуск за раз
 
 
@@ -62,7 +62,7 @@ def nbkr_files(folder: str) -> dict[str, Any]:
     from automation_hub.nbkr_sign import is_signed
 
     path = nbkr_folder(folder)
-    signed_dir = path / NBKR_SIGNED_SUBDIR
+    signed_dir = NBKR_SIGNED_DIR
     limit = time.time() - 7 * 86400
     files = []
     for f in path.glob("R*.BNK.*.xlsx"):
@@ -136,10 +136,10 @@ def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
         raise ValueError("Подпись уже идёт — дождитесь окончания")
     try:
         with tempfile.TemporaryDirectory() as work:
-            results = sign_files(chosen, path / NBKR_SIGNED_SUBDIR, Path(work))
+            results = sign_files(chosen, NBKR_SIGNED_DIR, Path(work))
     finally:
         NBKR_LOCK.release()
-    return {"results": results, "signed_folder": str(path / NBKR_SIGNED_SUBDIR)}
+    return {"results": results, "signed_folder": str(NBKR_SIGNED_DIR)}
 
 
 def prune_memorial_orders(folder: Path, pattern: str = "Сводный мемориальный ордер*.xls*") -> None:
