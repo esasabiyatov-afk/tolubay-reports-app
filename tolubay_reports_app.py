@@ -68,7 +68,11 @@ def nbkr_plan(service: "ReportService") -> dict[str, Any]:
         section, day = nbkr_reports.section_of(f.name), nbkr_reports.name_date(f.name)
         if section and day:
             pending.add((section, day))
-    return {"opday": opday.strftime("%d.%m.%Y"), **nbkr_reports.plan(opday, nbkr_archive(), pending)}
+    plan = nbkr_reports.plan(opday, nbkr_archive(), pending)
+    today = date.today()
+    if not plan["daily"] and today not in nbkr_reports.archive_dates(nbkr_archive(), "1"):
+        plan["daily"] = [today.strftime("%d.%m.%Y")]  # по умолчанию — сегодня (уже отправленный за сегодня не подставляем)
+    return {"opday": opday.strftime("%d.%m.%Y"), **plan}
 
 
 def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
