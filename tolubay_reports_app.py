@@ -4,6 +4,7 @@ import argparse
 import faulthandler
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -72,7 +73,13 @@ def nbkr_plan(service: "ReportService") -> dict[str, Any]:
     today = date.today()
     if not plan["daily"] and today not in nbkr_reports.archive_dates(nbkr_archive(), "1"):
         plan["daily"] = [today.strftime("%d.%m.%Y")]  # по умолчанию — сегодня (уже отправленный за сегодня не подставляем)
-    return {"opday": opday.strftime("%d.%m.%Y"), **plan}
+    worker = None
+    try:
+        hb = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
+        worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0)))}
+    except (OSError, ValueError):
+        pass
+    return {"opday": opday.strftime("%d.%m.%Y"), "sign_pc": nbkr_is_sign_pc(), "worker": worker, **plan}
 
 
 def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
@@ -121,20 +128,137 @@ def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | 
     return {"results": results}
 
 
-def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
-    """Всё одной кнопкой: сформировать в АБС (с правками) → подписать → отправить → ждать статус → архив.
-    Подпись и отправка — для всех неотправленных в папке программы (и только что сформированных, и оставшихся)."""
-    out: dict[str, Any] = {"generated": [], "signed": [], "sent": []}
-    if daily or week:
-        out["generated"] = nbkr_generate(service, daily, week)["results"]
+def nbkr_sign_and_send() -> dict[str, Any]:
+    """Подписать все неподписанные в папке программы и отправить все подписанные (ждать статус → архив)."""
+    out: dict[str, Any] = {"signed": [], "sent": []}
     unsigned = [f["name"] for f in nbkr_files("")["files"] if f["signed"] is False]
     if unsigned:
         out["signed"] = nbkr_sign_files("", unsigned)["results"]  # ошибка флешки — исключение, дальше не идём
     ready = [f["name"] for f in nbkr_ready()["files"]]
-    if not ready:
-        raise ValueError("Нет подписанных файлов для отправки")
-    out["sent"] = nbkr_send(ready)["results"]
+    if ready:
+        out["sent"] = nbkr_send(ready)["results"]
+    elif not out["signed"]:
+        out["note"] = "Нечего подписывать и отправлять — папка программы пуста"
     return out
+
+
+def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
+    """Всё одной кнопкой: сформировать в АБС (с правками) → подписать → отправить → ждать статус → архив.
+    На ПК подписи — сразу здесь; на других ПК — формируем здесь, а подпись и отправку отдаём ПК подписи заданием
+    через папку программы на сервере (nbkr-queue)."""
+    out: dict[str, Any] = {"generated": [], "signed": [], "sent": []}
+    if daily or week:
+        out["generated"] = nbkr_generate(service, daily, week)["results"]
+    if nbkr_is_sign_pc():
+        out.update(nbkr_sign_and_send())
+    else:
+        out["job"] = nbkr_enqueue()
+    return out
+
+
+# ---------- задания для ПК подписи через папку на сервере ----------
+
+NBKR_QUEUE_DIR = APP_DIR / "nbkr-queue"  # <id>.job.json → (ПК подписи берёт) <id>.work.json → <id>.result.json; worker.json — «на связи»
+NBKR_HEARTBEAT = 10  # с: как часто ПК подписи смотрит папку и отмечается
+_sign_pc = {"checked": 0.0, "value": False}
+
+
+def nbkr_is_sign_pc() -> bool:
+    """ПК подписи — тот, где в хранилище «Личное» Windows есть сертификат флешки BNK116001Rep1 (проверка раз в 10 мин)."""
+    if time.monotonic() - _sign_pc["checked"] < 600 and _sign_pc["checked"]:
+        return _sign_pc["value"]
+    found = False
+    try:
+        import winreg
+
+        path = r"Software\Microsoft\SystemCertificates\My\Certificates"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                with winreg.OpenKey(root, winreg.EnumKey(root, i)) as cert:
+                    blob, _ = winreg.QueryValueEx(cert, "Blob")
+                    if b"BNK116001Rep1" in bytes(blob):
+                        found = True
+                        break
+    except OSError:
+        pass
+    _sign_pc.update(checked=time.monotonic(), value=found)
+    return found
+
+
+def nbkr_enqueue() -> str:
+    NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
+    data = {"id": job_id, "created": datetime.now().isoformat(timespec="seconds"),
+            "computer": os.environ.get("COMPUTERNAME", ""), "user": os.environ.get("USERNAME", "")}
+    tmp = NBKR_QUEUE_DIR / f"{job_id}.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, NBKR_QUEUE_DIR / f"{job_id}.job.json")
+    return job_id
+
+
+def nbkr_job(job_id: str) -> dict[str, Any]:
+    """Состояние задания для страницы: ждёт / в работе / готово (+ на связи ли ПК подписи)."""
+    if not re.fullmatch(r"[\w-]{6,40}", job_id):
+        raise ValueError("Неверное задание")
+    worker = None
+    try:
+        hb = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
+        worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0)))}
+    except (OSError, ValueError):
+        pass
+    result = NBKR_QUEUE_DIR / f"{job_id}.result.json"
+    if result.is_file():
+        return {"state": "done", "result": json.loads(result.read_text(encoding="utf-8")), "worker": worker}
+    if (NBKR_QUEUE_DIR / f"{job_id}.work.json").is_file():
+        return {"state": "working", "worker": worker}
+    if (NBKR_QUEUE_DIR / f"{job_id}.job.json").is_file():
+        return {"state": "waiting", "worker": worker}
+    return {"state": "lost", "worker": worker}
+
+
+def nbkr_worker(presence: "Presence") -> None:
+    """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
+    recovered = False
+    while True:
+        time.sleep(NBKR_HEARTBEAT)
+        try:
+            if not nbkr_is_sign_pc():
+                presence.keep_alive = False
+                continue
+            presence.keep_alive = True  # ПК подписи: приложение не закрывается вместе со страницей
+            NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+            if not recovered:  # задания, прерванные выключением/перезапуском, — снова в очередь
+                for w in NBKR_QUEUE_DIR.glob("*.work.json"):
+                    os.replace(w, w.with_name(w.name.replace(".work.json", ".job.json")))
+                recovered = True
+            hb = NBKR_QUEUE_DIR / "worker.tmp"
+            hb.write_text(json.dumps({"computer": os.environ.get("COMPUTERNAME", ""), "time": time.time()}), encoding="utf-8")
+            os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
+            for old in NBKR_QUEUE_DIR.glob("*.result.json"):  # результаты храним 2 дня
+                if time.time() - old.stat().st_mtime > 2 * 86400:
+                    old.unlink(missing_ok=True)
+            for job in sorted(NBKR_QUEUE_DIR.glob("*.job.json")):
+                if NBKR_LOCK.locked():  # здесь сейчас подписывают/отправляют вручную — задание подождёт
+                    break
+                work = job.with_name(job.name.replace(".job.json", ".work.json"))
+                try:
+                    os.replace(job, work)  # взяли задание
+                except OSError:
+                    continue
+                info = json.loads(work.read_text(encoding="utf-8"))
+                try:
+                    res = nbkr_sign_and_send()
+                except Exception as exc:  # noqa: BLE001 — ошибку отдаём на страницу заказавшего
+                    res = {"error": str(exc), "signed": [], "sent": []}
+                res.update(id=info.get("id"), done=datetime.now().isoformat(timespec="seconds"),
+                           computer=os.environ.get("COMPUTERNAME", ""))
+                tmp = work.with_name(work.name.replace(".work.json", ".tmp"))
+                tmp.write_text(json.dumps(res, ensure_ascii=False, default=str), encoding="utf-8")
+                os.replace(tmp, work.with_name(work.name.replace(".work.json", ".result.json")))
+                work.unlink(missing_ok=True)
+                print(f"[Нацбанк] задание {info.get('id')} от {info.get('computer')} выполнено", flush=True)
+        except Exception as exc:  # noqa: BLE001 — фон не должен умирать (сеть моргнула и т.п.)
+            print(f"[Нацбанк] фон: {exc}", flush=True)
 
 
 def nbkr_folder(folder: str) -> Path:
@@ -1310,7 +1434,7 @@ details>summary{cursor:pointer;color:#56616f}
 <div class="row" style="margin-top:6px"><button onclick="tpPreview()"><b>Проверить</b></button></div>
 <div id="tp_info" class="note"></div><div id="tp_result"></div>
 <p class="note">Сначала «Проверить» — затем появится кнопка «Провести». Проводки уходят по одной; после каждой — сверка с опердневником и кассовый ордер.</p></section></div>
-<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div>
+<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div id="nb_pc" class="note"></div>
 <div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="nb_week_on" style="width:auto">Еженедельные (4.9 и 15) за неделю</label><label>с<input id="nb_w1" style="width:100px"></label><label>по<input id="nb_w2" style="width:100px"></label></div>
 <div class="row"><button onclick="nbAuto()" style="padding:8px 18px;font-size:14px"><b>Сформировать, подписать и отправить</b></button><span id="nb_auto_info" class="note">Даты подставлены сами — что ещё не в архиве. Правки 4.9 и 15, подпись, отправка, ожидание статуса и перенос в архив — автоматически.</span></div><div id="nb_auto_result"></div></section>
@@ -1399,13 +1523,16 @@ document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class=
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
 function nbRows(list,ok,text,note){return list.map(r=>'<tr'+(ok(r)?'':' class="dup"')+'><td>'+esc(r.label||r.file)+'</td><td>'+(ok(r)?'✔ ':'✖ ')+esc(text(r))+'</td><td>'+esc(note(r)||'')+'</td></tr>').join('')}
+async function nbWaitJob(id,e){let t0=Date.now();for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
+let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost')throw Error('Задание пропало из папки — проверьте «Статусы на портале»');
+let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' подписывает и отправляет…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
 if(!confirm('Сформировать в АБС, подписать и отправить на портал Нацбанка?\n\nЕжедневные: '+(daily.join(', ')||'нет')+'\nЕженедельные: '+(week?week.join(' – '):'нет')+'\n\nТакже отправятся неотправленные подписанные из папки программы.'))return;
 e.className='note';e.textContent='Формирую, подписываю (пароль флешки — из .env), отправляю и жду статусы… до нескольких минут';document.getElementById('nb_auto_result').innerHTML='';
-try{let x=await api('/api/nbkr-auto',{daily,week});let h='<table class="tp">';
+try{let x=await api('/api/nbkr-auto',{daily,week});if(x.job){let r=await nbWaitJob(x.job,e);x.signed=r.signed||[];x.sent=r.sent||[];if(r.error){x.signed.push({file:'ПК подписи '+(r.computer||''),error:r.error})}if(r.note)x.note=r.note}let h='<table class="tp">';
 if(x.generated.length)h+='<tr><th colspan="3">Сформировано в АБС</th></tr>'+nbRows(x.generated,r=>r.ok,r=>r.ok?r.file:r.error,r=>r.note);
 if(x.signed.length)h+='<tr><th colspan="3">Подпись</th></tr>'+nbRows(x.signed,r=>r.ok,r=>r.ok?'подписан':r.error,r=>'');
-h+='<tr><th colspan="3">Портал</th></tr>'+nbRows(x.sent,r=>r.ok,r=>r.status,r=>r.details||(r.archived?'в архиве: '+r.archived:''));
+if(x.sent.length)h+='<tr><th colspan="3">Портал</th></tr>'+nbRows(x.sent,r=>r.ok,r=>r.status,r=>r.details||(r.archived?'в архиве: '+r.archived:''));if(x.note)h+='<tr><td colspan="3">'+esc(x.note)+'</td></tr>';
 document.getElementById('nb_auto_result').innerHTML=h+'</table>';let bad=[...x.generated,...x.signed,...x.sent].filter(r=>!r.ok).length;
 e.className=bad?'error':'ok';e.textContent=bad?'Есть ошибки: '+bad+' — см. таблицу':'Готово: всё импортировано и разложено по архиву'}catch(err){e.className='error';e.textContent=err.message}
 nbLoad();nbReady();nbPlan()}
@@ -1420,7 +1547,7 @@ async function nbUploads(){let e=document.getElementById('nb_up_info');e.classNa
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
-async function nbPlan(){try{let x=await api('/api/nbkr-plan');document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
+async function nbPlan(){try{let x=await api('/api/nbkr-plan');let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
 async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbLoad(){try{let x=await api('/api/nbkr-files');
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">Сформированных отчётов нет — нажмите «Сформировать».</p>';
@@ -1504,6 +1631,7 @@ class Presence:
         self.lock = threading.Lock()
         self.deadline = 0.0  # 0 — страница ещё не открывалась, не закрываем
         self.busy = 0  # запросы в работе (формирование отчёта, выбор папки) — не прерываем
+        self.keep_alive = False  # ПК подписи: принимает задания Нацбанка — не закрываемся со страницей
 
     def seen(self, bye: bool = False) -> None:
         with self.lock:
@@ -1513,7 +1641,7 @@ class Presence:
         while True:
             time.sleep(2)
             with self.lock:
-                if self.deadline and not self.busy and time.monotonic() > self.deadline:
+                if self.deadline and not self.busy and not self.keep_alive and time.monotonic() > self.deadline:
                     break
         print(f"--- страница закрыта, выход {datetime.now():%d.%m.%Y %H:%M:%S}")
         server.shutdown()
@@ -1634,6 +1762,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = nbkr_files("")
                 elif path == "/api/nbkr-auto":  # всё одной кнопкой (отправка на портал — после confirm на странице)
                     payload = nbkr_auto(service, list(data.get("daily") or []), data.get("week") or None)
+                elif path == "/api/nbkr-job":  # состояние задания, отданного ПК подписи
+                    payload = nbkr_job(str(data.get("id", "")))
                 elif path == "/api/nbkr-plan":  # что пора формировать (опер. день АБС + архив)
                     payload = nbkr_plan(service)
                 elif path == "/api/nbkr-generate":  # формирование отчётов РБО в АБС (только отчёты)
@@ -1739,6 +1869,7 @@ def main() -> None:
     presence = Presence()
     server.RequestHandlerClass = make_handler(service, args.passive_only, presence)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
+    threading.Thread(target=nbkr_worker, args=(presence,), daemon=True).start()  # на ПК подписи — задания Нацбанка
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
     if not args.no_browser:
         webbrowser.open(url)
