@@ -82,12 +82,19 @@ class Portal:
     def statuses(self) -> Any:
         return self._json("uploadFile/statuses")
 
-    def uploads(self, page_size: int = 20, file_name: str = "") -> Any:
+    def uploads(self, page_size: int = 20, page: int = 1) -> Any:
         # как страница при открытии: page, pageSize, sortDir (без sortField и пустого filter — на них портал отвечает 400)
-        body: dict[str, Any] = {"page": 1, "pageSize": page_size, "sortDir": "desc"}
-        if file_name:
-            body["filter"] = {"fileName": file_name}
-        return self._json("uploadFile/load", body)
+        return self._json("uploadFile/load", {"page": page, "pageSize": page_size, "sortDir": "desc"})
+
+    def history(self, pages: int = 3, page_size: int = 100) -> list[dict[str, Any]]:
+        """Загрузки за ~месяц (новые сверху): несколько страниц по 100."""
+        rows: list[dict[str, Any]] = []
+        for page in range(1, pages + 1):
+            got = (self.uploads(page_size, page) or {}).get("list", [])
+            rows += got
+            if len(got) < page_size:
+                break
+        return rows
 
     def import_status(self, file_id: Any, kind: Any) -> Any:
         return self._json(f"uploadFile/importStatus/{file_id}/{kind}")

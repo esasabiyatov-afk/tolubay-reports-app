@@ -125,7 +125,7 @@ def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | 
     return {"results": results}
 
 
-def nbkr_sign_and_send(names: list[str]) -> dict[str, Any]:
+def nbkr_sign_and_send(names: list[str], force: bool = False) -> dict[str, Any]:
     """Подписать и отправить ТОЛЬКО эти файлы из папки программы (ждать статус → архив). Остальные не трогаем."""
     out: dict[str, Any] = {"signed": [], "sent": []}
     names = [n for n in dict.fromkeys(names) if (NBKR_SIGNED_DIR / n).is_file()]
@@ -139,7 +139,7 @@ def nbkr_sign_and_send(names: list[str]) -> dict[str, Any]:
     ready = {f["name"] for f in nbkr_ready()["files"]}
     to_send = [n for n in names if n in ready]
     if to_send:
-        out["sent"] = nbkr_send(to_send)["results"]
+        out["sent"] = nbkr_send(to_send, force)["results"]
     return out
 
 
@@ -190,9 +190,9 @@ def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None
     if not names and not rels:
         out["note"] = "Ничего не сформировалось — отправлять нечего"
     elif nbkr_is_sign_pc():
-        out.update(nbkr_sign_and_send(names + nbkr_take_archived(rels)))
+        out.update(nbkr_sign_and_send(names + nbkr_take_archived(rels), force))
     else:
-        out["job"] = nbkr_enqueue("send", names, rels)
+        out["job"] = nbkr_enqueue("send", names, rels, force)
     return out
 
 
@@ -231,10 +231,11 @@ def nbkr_is_sign_pc() -> bool:
     return found
 
 
-def nbkr_enqueue(kind: str = "send", files: list[str] | None = None, archived: list[str] | None = None) -> str:
+def nbkr_enqueue(kind: str = "send", files: list[str] | None = None, archived: list[str] | None = None,
+                 force: bool = False) -> str:
     NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
-    data = {"id": job_id, "kind": kind, "files": files or [], "archived": archived or [], "created": datetime.now().isoformat(timespec="seconds"),
+    data = {"id": job_id, "kind": kind, "files": files or [], "archived": archived or [], "force": force, "created": datetime.now().isoformat(timespec="seconds"),
             "computer": os.environ.get("COMPUTERNAME", ""), "user": os.environ.get("USERNAME", "")}
     tmp = NBKR_QUEUE_DIR / f"{job_id}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -293,9 +294,15 @@ def nbkr_worker(presence: "Presence") -> None:
                     continue
                 info = json.loads(work.read_text(encoding="utf-8"))
                 try:  # uploads — «Статусы на портале» (только чтение); иначе — подпись и отправка
-                    res = (nbkr_portal_uploads() if info.get("kind") == "uploads"
-                           else nbkr_sign_and_send([str(n) for n in info.get("files") or []]
-                                                  + nbkr_take_archived([str(r) for r in info.get("archived") or []])))
+                    kind = info.get("kind")
+                    if kind == "uploads":
+                        res = nbkr_portal_uploads()
+                    elif kind == "find":  # поиск отчётов по имени в загрузках портала за ~2 месяца (только чтение)
+                        res = nbkr_portal_find([str(n) for n in info.get("files") or []])
+                    else:
+                        res = nbkr_sign_and_send([str(n) for n in info.get("files") or []]
+                                                 + nbkr_take_archived([str(r) for r in info.get("archived") or []]),
+                                                 bool(info.get("force")))
                 except Exception as exc:  # noqa: BLE001 — ошибку отдаём на страницу заказавшего
                     res = {"error": str(exc), "signed": [], "sent": []}
                 res.update(id=info.get("id"), done=datetime.now().isoformat(timespec="seconds"),
@@ -451,6 +458,19 @@ def nbkr_portal_uploads() -> dict[str, Any]:
     return {"rows": [r for r in rows if recent(r)], "not_sent": sorted(not_sent, key=lambda x: x["file"])}
 
 
+def nbkr_portal_find(names: list[str]) -> dict[str, Any]:
+    """Какие из этих файлов есть в загрузках портала (за ~2 месяца) и с каким статусом — только чтение."""
+    from automation_hub.nbkr_portal import Portal, status_name
+
+    portal = Portal()
+    portal.login()
+    rows = portal.history(6)
+    found = {n: [{"status": status_name(u.get("status")), "time": u.get("uploadedTimeString", ""), "user": u.get("userLogin", "")}
+                 for u in rows if u.get("fileName") == n] for n in names}
+    oldest = rows[-1].get("uploadedTimeString", "") if rows else ""
+    return {"found": found, "searched": len(rows), "oldest": oldest}
+
+
 def nbkr_ready() -> dict[str, Any]:
     """Подписанные файлы в ready-reports\\Нацбанк — готовы к отправке на портал."""
     from automation_hub.nbkr_sign import is_signed
@@ -465,11 +485,11 @@ def nbkr_ready() -> dict[str, Any]:
     return {"folder": str(NBKR_SIGNED_DIR), "files": files}
 
 
-def nbkr_send(names: list[Any]) -> dict[str, Any]:
+def nbkr_send(names: list[Any], force: bool = False) -> dict[str, Any]:
     """Отправить подписанные файлы на портал (как «Загрузить файл»), затем до 2 минут ждать статуса каждого.
     Каждый файл уходит один раз, без повторов. Неподписанные не отправляем."""
     from automation_hub.nbkr_portal import IMPORTED, IN_PROGRESS, Portal, error_text, status_name
-    from automation_hub.nbkr_reports import move_to_archive
+    from automation_hub.nbkr_reports import archive_folder, move_to_archive
     from automation_hub.nbkr_sign import is_signed
 
     chosen = []
@@ -496,19 +516,34 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
                     and datetime.fromisoformat(str(u.get("uploadedTime"))) >= since]
             return max(rows, key=lambda u: u.get("id", 0)) if rows else None
 
-        # Сверка до отправки: этот же файл (не старше его подписи) уже «Импортирован» или «В обработке» —
-        # второй раз не шлём, только ждём статус и переносим в архив. После «Отказано»/ошибки — отправляем снова
-        # (портал в выходные отказывает, в понедельник тот же файл принимает).
-        before = portal.uploads(50)
-        raw["before"] = before
+        # Сверка до отправки — по загрузкам за ~месяц: отчёт с этим именем «В обработке» — ждём его статус;
+        # уже «Импортирован» — не шлём второй раз (если только не «Сформировать заново» = force), кладём в архив.
+        # После «Отказано»/ошибки — отправляем снова (портал в выходные отказывает, в понедельник принимает).
+        history = portal.history(3)
+        raw["before"] = history
+        archive = nbkr_archive()
         to_upload = []
         for f in chosen:
-            since = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc) - timedelta(minutes=5)
-            prev = newest(before, f.name, since)
+            same = [u for u in history if u.get("fileName") == f.name]
+            prev = max(same, key=lambda u: u.get("id", 0)) if same else None
             code = str(prev.get("status")) if prev else ""
-            if code == IMPORTED or code in IN_PROGRESS:
+            if code in IN_PROGRESS:
+                since = datetime.fromisoformat(str(prev.get("uploadedTime"))) - timedelta(seconds=1)
                 results[f.name] = {"file": f.name, "status": status_name(code), "wait": True, "since": since,
                                    "note": "уже был на портале — повторно не отправлял"}
+            elif code == IMPORTED and not force:
+                r = results[f.name] = {"file": f.name, "status": status_name(code), "ok": True,
+                                       "details": f"уже принят порталом {prev.get('uploadedTimeString', '')} — повторно не отправлял"}
+                try:
+                    kept = archive_folder(archive, f.name) / f.name
+                    if kept.is_file():  # в архиве уже лежит отправленный — его не трогаем, копию убираем
+                        f.unlink()
+                        r["archived"] = str(kept)
+                    else:
+                        r["archived"] = str(move_to_archive(f, archive))
+                    r["details"] += "; в архиве: " + r["archived"]
+                except Exception as exc:  # noqa: BLE001
+                    r["details"] += f"; в архив не перенесён: {exc}"
             else:
                 to_upload.append(f)
         for f in to_upload:
