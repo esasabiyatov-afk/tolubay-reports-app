@@ -202,8 +202,21 @@ def archive_folder(archive: Path, name: str) -> Path:
         for d in base.iterdir():
             if d.is_dir() and d.name.lower().startswith(month.lower()):
                 return d
-        latest = max((d for d in base.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, default=None)
-        if latest is not None and re.search(r"\d{4}", latest.name):
+    # Новая папка месяца — как последняя созданная папка месяца этого раздела (в этом году, иначе в прошлом):
+    # тот же регистр первой буквы и год в имени, если он там есть («Ноябрь», «ноябрь», «Ноябрь 2026»)
+    refs = []
+    for year in (day.year, day.year - 1):
+        y_kind = archive / f"РБО {year}" / kind
+        for sec in [y_kind / folder, y_kind / folder.replace(".", ",")]:
+            if sec.is_dir():
+                refs += [d for d in sec.iterdir() if d.is_dir() and any(d.name.lower().startswith(m.lower()) for m in MONTHS)]
+        if refs:
+            break
+    latest = max(refs, key=lambda d: d.stat().st_ctime, default=None)
+    if latest is not None:
+        if latest.name[:1].islower():
+            month = month.lower()
+        if re.search(r"\d{4}", latest.name):
             month = f"{month} {day.year}"
     return base / month
 
