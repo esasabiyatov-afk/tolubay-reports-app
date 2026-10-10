@@ -234,7 +234,7 @@ def nbkr_portal_uploads() -> dict[str, Any]:
 
     portal = Portal()
     portal.login()
-    uploads = portal.uploads(20)
+    uploads = portal.uploads(100)  # неделя загрузок — для обратной сверки с архивом
     NBKR_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
     (NBKR_CAPTURE_DIR / f"uploads-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(
         json.dumps({"uploads": uploads}, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -252,7 +252,20 @@ def nbkr_portal_uploads() -> dict[str, Any]:
                 archived = "?"
         rows.append({"file": name, "status": status_name(u.get("status")), "ok": ok, "archived": archived,
                      "time": u.get("uploadedTimeString") or u.get("uploadedTime") or "", "user": u.get("userLogin", "")})
-    return {"rows": rows}
+    # Обратная сверка: отчёты РБО за последнюю неделю, лежащие в архиве, но не импортированные на портале
+    week_ago = date.today() - timedelta(days=7)
+    imported = {r["file"] for r in rows if r["ok"]}
+    last = {}
+    for r in reversed(rows):  # список с портала — новые сверху; берём последний статус по имени
+        last[r["file"]] = r["status"]
+    not_sent = []
+    for year in {date.today().year, week_ago.year}:
+        for f in (archive / f"РБО {year}").rglob("R*.BNK.*.xlsx") if (archive / f"РБО {year}").is_dir() else []:
+            day = nbkr_reports.name_date(f.name)
+            if day and day >= week_ago and nbkr_reports.section_of(f.name) and f.name not in imported:
+                not_sent.append({"file": f.name, "portal": last.get(f.name, "не отправлялся"),
+                                 "folder": str(f.parent.relative_to(archive))})
+    return {"rows": rows[:20], "not_sent": sorted(not_sent, key=lambda x: x["file"])}
 
 
 def nbkr_ready() -> dict[str, Any]:
@@ -1391,7 +1404,7 @@ e.className='note';e.textContent='Отправляю и жду статусы (�
 try{let x=await api('/api/nbkr-send',{files});let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||(r.archived?'в архиве: '+r.archived:''))+'</td></tr>').join('')+'</table>';
 e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы и перенесены в архив';nbReady();nbLoad();nbPlan()}catch(err){e.className='error';e.textContent=err.message}}
-async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');let miss=x.rows.filter(r=>r.archived==='НЕТ').length;e.className=miss?'error':'note';e.textContent='Загрузок: '+x.rows.length+(miss?' — импортированных НЕТ в архиве: '+miss+' (нажмите «Сформировать, подписать и отправить» с пустыми датами — перенесёт без повторной отправки, если файл ещё в папке программы)':'');document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th><th>В архиве</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td><td'+(r.archived==='НЕТ'?' class="error"':'')+'>'+esc(r.archived)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
+async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');let miss=x.rows.filter(r=>r.archived==='НЕТ').length;e.className=miss?'error':'note';e.textContent='Загрузок: '+x.rows.length+(miss?' — импортированных НЕТ в архиве: '+miss+' (нажмите «Сформировать, подписать и отправить» с пустыми датами — перенесёт без повторной отправки, если файл ещё в папке программы)':'');document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th><th>В архиве</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td><td'+(r.archived==='НЕТ'?' class="error"':'')+'>'+esc(r.archived)+'</td></tr>').join('')+'</table>'+(x.not_sent.length?'<p class="error"><b>В архиве, но не импортировано на портале (за неделю): '+x.not_sent.length+'</b></p><table class="tp"><tr><th>Файл</th><th>На портале</th><th>Папка архива</th></tr>'+x.not_sent.map(r=>'<tr class="dup"><td>'+esc(r.file)+'</td><td>'+esc(r.portal)+'</td><td>'+esc(r.folder)+'</td></tr>').join('')+'</table>':'<p class="ok">Всё из архива за неделю импортировано на портале.</p>');if(x.not_sent.length){e.className='error';e.textContent+=' — в архиве есть неимпортированные: '+x.not_sent.length}}catch(err){e.className='error';e.textContent=err.message}}
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
