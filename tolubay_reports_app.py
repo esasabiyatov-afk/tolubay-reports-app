@@ -857,7 +857,7 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 .tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
 details>summary{cursor:pointer;color:#56616f}
 .modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
-.passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only #tabbtn_topup,.passive-only #tab_topup,.passive-only .top details{display:none!important}
+.passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only .top details{display:none!important}
 .tp-kind{display:flex;align-items:center;gap:10px;padding:8px 12px;border:3px solid #b42318;border-radius:8px;background:#fdecea;font-size:15px}.tp-kind select{font-size:15px;font-weight:600;width:auto;min-width:380px}.tp-kind.ks{border-color:#187342;background:#e7f5ec}
 .tp-small{font-size:11px;padding:2px 8px}
 .tp-br{border:1px solid #d6dce5;border-radius:6px;padding:6px 8px;margin:6px 0}.tp-br h2{margin:0 0 4px}.tp-br select{min-width:320px}
@@ -1137,20 +1137,20 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.with_relogin(lambda: service.run_passive_report(
                         str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
                     ))
-                elif path == "/api/topup-cashiers" and not passive_only:
+                elif path == "/api/topup-cashiers":
                     payload = {"cashiers": service.with_relogin(lambda: service.topup_cashiers(str(data.get("surname", ""))))}
-                elif path == "/api/topup-branch" and not passive_only:
+                elif path == "/api/topup-branch":
                     payload = service.with_relogin(lambda: service.topup_branch(str(data.get("kind", ""))))
-                elif path == "/api/topup-preview" and not passive_only:
+                elif path == "/api/topup-preview":
                     payload = service.with_relogin(lambda: service.topup_preview(
                         str(data.get("kind", "")), list(data.get("branches") or [])))
                     payload["printers"] = printers()
-                elif path == "/api/topup-post" and not passive_only:
+                elif path == "/api/topup-post":
                     service.with_relogin(lambda: service.require_client().transaction_form())  # сессия жива — дальше без перевхода
                     payload = service.topup_post(str(data.get("kind", "")), list(data.get("branches") or []),
                                                  [str(s) for s in data.get("signature") or []],
                                                  bool(data.get("print", False)), str(data.get("printer", "")))
-                elif path == "/api/topup-print" and not passive_only:
+                elif path == "/api/topup-print":
                     payload = service.with_relogin(lambda: service.topup_print(
                         str(data.get("day", "")), list(data.get("positions") or []), str(data.get("kind", "")),
                         str(data.get("printer", ""))))

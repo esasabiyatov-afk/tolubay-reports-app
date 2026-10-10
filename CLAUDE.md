@@ -68,8 +68,8 @@
 - `powershell -ExecutionPolicy Bypass -File tools\build_release.ps1` → `release\Tolubay-Passive\` (+zip). Внутри:
   Python 3.11.9 embed x86, openpyxl/xlrd/et_xmlfile, PyMuPDF 1.28 win32 (из build-cache), запасная PyMuPDF 1.22.5
   в runtime\Lib\pdf-legacy, msvcp140.dll + vcruntime140.dll (x86 из SysWOW64), vc_redist.x86 (ставится сам, если
-  нет UCRT). Запуск у сотрудников: START.bat → pythonw `--insecure --passive-only` (вкладки «Пассив» и «Выписки»,
-  мемориальный ордер скрыт), STOP.bat. .bat — только латиница (кириллица ломает cmd).
+  нет UCRT). Запуск у сотрудников: START.bat → pythonw `--insecure --passive-only` (вкладки «Пассив», «Выписки»,
+  «Пополнение филиалов»; мемориальный ордер скрыт), STOP.bat. .bat — только латиница (кириллица ломает cmd).
 - `powershell -ExecutionPolicy Bypass -File tools\deploy.ps1` → `R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive`
   (robocopy /E без удаления; .env, *settings*.json, *templates*.json, app.log, passive-work, passive-test,
   ready-reports не трогает). Код ≥8 — файл занят (приложение открыто) → попросить закрыть. После выкладки у кого
@@ -133,7 +133,7 @@
 - Actpass: после записи лист дня копируется в «Actpass <месяц>.xlsx» (paths.actpass_file; пусто — не копировать),
   с бэкапом и проверкой; ошибка копии — только замечание.
 
-## Вкладка «Пополнение филиалов» (branch_topup.py; в --passive-only скрыта и маршруты выключены)
+## Вкладка «Пополнение филиалов» (branch_topup.py; с 10.10.2026 включена и у сотрудников, в --passive-only тоже)
 - Ежедневные проводки ГО (~15/день). о/к: Дт 11511 филиала → Кт касса ГО, символ 83, «Пополнение о/к ФТЗ|БФ»; ГО проводит
   первым, суммы — из бумажных распоряжений. к/с: Дт касса ГО → Кт 11511, символ 33; филиал проводит первым — суммы
   берутся из его проводок (касса ФТЗ 1161000100012808, БФ 1161000100010986). Одна проводка = одна валюта.
