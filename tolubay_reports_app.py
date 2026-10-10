@@ -10,7 +10,7 @@ import threading
 import time
 import webbrowser
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -148,7 +148,7 @@ def nbkr_portal_capture() -> dict[str, Any]:
 
 def nbkr_portal_uploads() -> dict[str, Any]:
     """Последние загрузки на портале со статусами — только чтение. Сырой ответ — в nbkr-portal (для разработки)."""
-    from automation_hub.nbkr_portal import Portal
+    from automation_hub.nbkr_portal import IMPORTED, Portal, status_name
 
     portal = Portal()
     portal.login()
@@ -156,16 +156,97 @@ def nbkr_portal_uploads() -> dict[str, Any]:
     NBKR_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
     (NBKR_CAPTURE_DIR / f"uploads-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(
         json.dumps({"statuses": statuses, "uploads": uploads}, ensure_ascii=False, indent=1), encoding="utf-8")
-    names: dict[str, str] = {}
-    for s in statuses if isinstance(statuses, list) else []:
-        if isinstance(s, dict):
-            key = s.get("code", s.get("id", s.get("value", s.get("status"))))
-            names[str(key)] = str(s.get("name") or s.get("description") or s.get("label") or key)
     rows = []
     for u in (uploads or {}).get("list", []) if isinstance(uploads, dict) else []:
-        rows.append({"file": u.get("fileName", ""), "status": names.get(str(u.get("status")), str(u.get("status", ""))),
+        rows.append({"file": u.get("fileName", ""), "status": status_name(u.get("status")), "ok": str(u.get("status")) == IMPORTED,
                      "time": u.get("uploadedTimeString") or u.get("uploadedTime") or "", "user": u.get("userLogin", "")})
     return {"rows": rows}
+
+
+def nbkr_ready() -> dict[str, Any]:
+    """Подписанные файлы в ready-reports\\Нацбанк — готовы к отправке на портал."""
+    from automation_hub.nbkr_sign import is_signed
+
+    files = []
+    for f in sorted(NBKR_SIGNED_DIR.glob("*.xlsx"), key=lambda p: -p.stat().st_mtime) if NBKR_SIGNED_DIR.is_dir() else []:
+        try:
+            if is_signed(f):
+                files.append({"name": f.name, "time": datetime.fromtimestamp(f.stat().st_mtime).strftime("%d.%m.%Y %H:%M")})
+        except Exception:  # noqa: BLE001 — не книга / открыт
+            pass
+    return {"folder": str(NBKR_SIGNED_DIR), "files": files}
+
+
+def nbkr_send(names: list[Any]) -> dict[str, Any]:
+    """Отправить подписанные файлы на портал (как «Загрузить файл»), затем до 2 минут ждать статуса каждого.
+    Каждый файл уходит один раз, без повторов. Неподписанные не отправляем."""
+    from automation_hub.nbkr_portal import IMPORTED, IN_PROGRESS, Portal, error_text, status_name
+    from automation_hub.nbkr_sign import is_signed
+
+    chosen = []
+    for name in names:
+        f = NBKR_SIGNED_DIR / str(name)
+        if f.parent != NBKR_SIGNED_DIR or not f.is_file():
+            raise ValueError(f"Нет файла {name}")
+        if not is_signed(f):
+            raise ValueError(f"{f.name} не подписан — не отправляю")
+        chosen.append(f)
+    if not chosen:
+        raise ValueError("Отметьте файлы для отправки")
+    if not NBKR_LOCK.acquire(blocking=False):
+        raise ValueError("Подпись или отправка уже идёт — дождитесь окончания")
+    raw: dict[str, Any] = {"sent": {}, "polls": [], "errors": {}}
+    try:
+        portal = Portal()
+        portal.login()
+        started = datetime.now(timezone.utc) - timedelta(minutes=2)  # запас на расхождение часов с порталом
+        results: dict[str, dict[str, Any]] = {}
+        for f in chosen:
+            try:
+                raw["sent"][f.name] = portal.upload(f.name, f.read_bytes()).decode("utf-8", "replace")[:2000]
+                results[f.name] = {"file": f.name, "status": "отправлен, жду статус", "wait": True}
+            except Exception as exc:  # noqa: BLE001 — остальные не отправляем: связь/сессия под вопросом
+                results[f.name] = {"file": f.name, "status": f"не отправлен: {exc}", "error": True}
+                for rest in chosen[chosen.index(f) + 1:]:
+                    results[rest.name] = {"file": rest.name, "status": "не отправлен (остановлено после ошибки)", "error": True}
+                break
+        deadline = time.time() + 120
+        while any(r.get("wait") for r in results.values()) and time.time() < deadline:
+            time.sleep(5)
+            page = portal.uploads(50)
+            raw["polls"].append(page)
+            for name, r in results.items():
+                if not r.get("wait"):
+                    continue
+                rows = [u for u in page.get("list", []) if u.get("fileName") == name
+                        and datetime.fromisoformat(str(u.get("uploadedTime"))) >= started]
+                if not rows:
+                    continue
+                row = max(rows, key=lambda u: u.get("id", 0))
+                code = str(row.get("status"))
+                r.update(status=status_name(code), time=row.get("uploadedTimeString", ""))
+                if code in IN_PROGRESS:
+                    continue
+                r["wait"] = False
+                if code == IMPORTED:
+                    r["ok"] = True
+                else:
+                    r["error"] = True
+                    try:
+                        details = portal.import_status(row.get("id"), row.get("type"))
+                        raw["errors"][name] = details
+                        r["details"] = error_text(details)
+                    except Exception as exc:  # noqa: BLE001
+                        r["details"] = f"текст ошибки не получен: {exc}"
+        for r in results.values():
+            if r.pop("wait", False):
+                r["status"] = (r["status"] if r["status"] != "отправлен, жду статус" else "отправлен") + " — статус не дождался за 2 мин, проверьте «Статусы на портале»"
+        return {"results": list(results.values())}
+    finally:
+        NBKR_LOCK.release()
+        NBKR_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        (NBKR_CAPTURE_DIR / f"send-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(
+            json.dumps(raw, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
 
 
 def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
@@ -1081,6 +1162,8 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="nb_files"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
 <div id="nb_info" class="note"></div><div id="nb_result"></div></section>
+<section><h2>Отправка на портал</h2><div id="nb_ready"></div>
+<div class="row" style="margin-top:6px"><button onclick="nbSend()"><b>Отправить отмеченные на портал</b></button><span id="nb_send_info" class="note">После отправки жду статус до 2 минут.</span></div><div id="nb_send_result"></div></section>
 <section><div class="row"><h2>Портал Нацбанка</h2><button onclick="nbUploads()">Статусы на портале</button><span id="nb_up_info" class="note">Последние 20 загрузок (только просмотр)</span></div><div id="nb_uploads"></div></section>
 <section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Сохраняет страницы портала в папку программы на сервере (входит, если в .env есть логин и пароль портала; ничего не отправляет).</span></div></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
@@ -1157,10 +1240,17 @@ const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR
 document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
-async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');e.textContent='Загрузок: '+x.rows.length;document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th></tr>'+x.rows.map(r=>'<tr><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
+async function nbReady(){try{let x=await api('/api/nbkr-ready');document.getElementById('nb_ready').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Подписанный файл</th><th>Подписан</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_send_chk" value="'+esc(r.name)+'"></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td></tr>').join('')+'</table>':'<p class="note">Подписанных файлов к отправке нет.</p>'}catch(e){document.getElementById('nb_ready').innerHTML='<p class="error">'+esc(e.message)+'</p>'}}
+async function nbSend(){let files=[...document.querySelectorAll('.nb_send_chk:checked')].map(c=>c.value),e=document.getElementById('nb_send_info');if(!files.length){e.className='error';e.textContent='Отметьте файлы для отправки';return}
+if(!confirm('Отправить на портал Нацбанка '+files.length+' файл(ов)?\n\n'+files.join('\n')))return;
+e.className='note';e.textContent='Отправляю и жду статусы (до 2 минут)…';document.getElementById('nb_send_result').innerHTML='';
+try{let x=await api('/api/nbkr-send',{files});let bad=x.results.filter(r=>!r.ok).length;
+document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||'')+'</td></tr>').join('')+'</table>';
+e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы'}catch(err){e.className='error';e.textContent=err.message}}
+async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');e.textContent='Загрузок: '+x.rows.length;document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
-function nbInit(){let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
+function nbInit(){nbReady();let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
 async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});document.getElementById('nb_folder').value=x.folder;try{localStorage.setItem('nb_folder',x.folder)}catch(e){}
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">За последнюю неделю отчётов R….BNK….xlsx в папке нет.</p>';
 nbInfo('Подписанные копии с тем же именем кладутся в: '+x.signed_folder)}catch(e){nbInfo(e.message,'error')}}
@@ -1168,7 +1258,7 @@ async function nbSign(){let files=[...document.querySelectorAll('.nb_chk:checked
 nbInfo('Подписываю '+files.length+' — введите пароль флешки в окне eToken (оно может открыться за браузером)…');document.getElementById('nb_result').innerHTML='';
 try{let x=await api('/api/nbkr-sign',{folder:v('nb_folder'),files});let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ подписан':'✖ '+esc(r.error))+'</td></tr>').join('')+'</table>';
-nbInfo(bad?'Не подписано: '+bad+'. Подписанные — в '+x.signed_folder:'Готово. Подписанные — в '+x.signed_folder,bad?'error':'ok');await nbLoad();if(bad)nbInfo('Не подписано: '+bad,'error')}catch(e){nbInfo(e.message,'error')}}
+nbInfo(bad?'Не подписано: '+bad+'. Подписанные — в '+x.signed_folder:'Готово. Подписанные — в '+x.signed_folder,bad?'error':'ok');await nbLoad();nbReady();if(bad)nbInfo('Не подписано: '+bad,'error')}catch(e){nbInfo(e.message,'error')}}
 function tpInfo(t,c='note'){let e=document.getElementById('tp_info');e.className=c;e.textContent=t}
 function tpSetDay(d){if(d)document.getElementById('tp_day').textContent=d}
 async function tpDayLoad(){try{let x=await api('/api/topup-day');tpSetDay(x.day)}catch(e){document.getElementById('tp_day').textContent='не загрузился'}}
@@ -1371,6 +1461,10 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     ))
                 elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
                     payload = nbkr_files(str(data.get("folder", "")))
+                elif path == "/api/nbkr-ready":
+                    payload = nbkr_ready()
+                elif path == "/api/nbkr-send":  # отправка на портал Нацбанка — только по кнопке с подтверждением
+                    payload = nbkr_send(list(data.get("files") or []))
                 elif path == "/api/nbkr-portal-uploads":  # только чтение: последние загрузки на портале
                     payload = nbkr_portal_uploads()
                 elif path == "/api/nbkr-portal-capture":

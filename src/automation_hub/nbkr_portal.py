@@ -20,6 +20,22 @@ PORTAL = "https://172.16.224.14:8443"
 API = PORTAL + "/sp/api/v1/"
 
 
+# Коды статусов загрузки (как на странице портала, русские подписи оттуда же)
+STATUS_NAMES = {
+    "-1": "Не загружен", "0": "Загружен", "1": "Конвертирован", "9": "Неверное имя файла", "10": "Неверный тип файла",
+    "11": "Неверный Финансовый Институт", "12": "Неверное содержимое файла", "13": "Неверная подпись",
+    "14": "Неверная структура", "15": "Ошибка загрузки", "16": "Ошибка матрицы", "17": "Неверная версия",
+    "18": "Импортирован", "19": "Выходные отчеты уже предоставлены", "20": "Отклонен: уже предоставлен",
+    "21": "Ошибка", "22": "Неверная версия OST", "23": "Удален", "24": "В обработке",
+}
+IMPORTED = "18"
+IN_PROGRESS = {"0", "1", "24"}  # портал ещё обрабатывает
+
+
+def status_name(code: Any) -> str:
+    return STATUS_NAMES.get(str(code), f"статус {code}")
+
+
 class PortalError(RuntimeError):
     pass
 
@@ -75,3 +91,29 @@ class Portal:
 
     def import_status(self, file_id: Any, kind: Any) -> Any:
         return self._json(f"uploadFile/importStatus/{file_id}/{kind}")
+
+    def upload(self, name: str, data: bytes) -> bytes:
+        """Как кнопка «Загрузить файл»: тело — сам файл, имя — в X-File-Name. Одна попытка, без повторов."""
+        final, raw = self._open(API + "uploadFile", data, {"Content-Type": "application/octet-stream", "X-File-Name": name},
+                                timeout=300)
+        if "/public/login" in final:
+            raise PortalError("Сессия портала закончилась — файл не отправлен")
+        return raw
+
+
+def error_text(details: Any) -> str:
+    """Текст ошибок импорта из ответа importStatus (формат точно не известен — собираем все сообщения)."""
+    found: list[str] = []
+
+    def walk(x: Any) -> None:
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if isinstance(v, str) and v.strip() and k.lower() in ("message", "description", "error", "text", "name", "value"):
+                    found.append(v.strip())
+                else:
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(details)
+    return "; ".join(dict.fromkeys(found))[:1500]
