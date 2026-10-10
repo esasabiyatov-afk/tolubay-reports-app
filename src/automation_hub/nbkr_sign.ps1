@@ -22,21 +22,30 @@ function Find-Cert($name) {
     return $found[0]
 }
 
-function Sign-Bytes($cert, [byte[]]$data) {
+function Open-Key($cert) {
+    # Пароль флешки из .env (NBKR_TOKEN_PIN): окно eToken не появляется. Без него — спросит окно драйвера.
+    # Неверный пароль — ошибка сразу, без повторов (несколько неверных попыток блокируют флешку).
     $key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-    try {
-        return $key.SignData($data, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-    } catch {
-        # Старый CSP без SHA-256: тот же ключ через провайдер с поддержкой SHA-256
-        if ($key -isnot [Security.Cryptography.RSACryptoServiceProvider]) { throw }
-        $info = $key.CspKeyContainerInfo
-        $csp = New-Object Security.Cryptography.CspParameters(24, $null, $info.KeyContainerName)
-        if ($info.ProviderType -ne 1) { $csp = New-Object Security.Cryptography.CspParameters($info.ProviderType, $info.ProviderName, $info.KeyContainerName) }
-        $csp.KeyNumber = [int]$info.KeyNumber
-        $csp.Flags = [Security.Cryptography.CspProviderFlags]::UseExistingKey
-        $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider($csp)
-        return $rsa.SignData($data, [Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256'))
+    $pin = $env:NBKR_TOKEN_PIN
+    if (-not $pin -or $Pfx) { return $key }
+    if ($key -is [Security.Cryptography.RSACng]) {
+        $bytes = [Text.Encoding]::Unicode.GetBytes($pin + [char]0)
+        $key.Key.SetProperty((New-Object Security.Cryptography.CngProperty('SmartCardPin', $bytes, [Security.Cryptography.CngPropertyOptions]::None)))
+        return $key
     }
+    $info = $key.CspKeyContainerInfo
+    $csp = New-Object Security.Cryptography.CspParameters($info.ProviderType, $info.ProviderName, $info.KeyContainerName)
+    $csp.KeyNumber = [int]$info.KeyNumber
+    $csp.Flags = [Security.Cryptography.CspProviderFlags]::UseExistingKey -bor [Security.Cryptography.CspProviderFlags]::NoPrompt
+    $secure = New-Object Security.SecureString
+    foreach ($ch in $pin.ToCharArray()) { $secure.AppendChar($ch) }
+    $csp.KeyPassword = $secure
+    return New-Object Security.Cryptography.RSACryptoServiceProvider($csp)
+}
+
+function Sign-Bytes($key, [byte[]]$data) {
+    # Без повторов: ошибка (в т.ч. неверный пароль) останавливает подпись всех файлов
+    return $key.SignData($data, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
 }
 
 try {
@@ -50,7 +59,13 @@ try {
         $extra = @($chain.ChainElements | Select-Object -Skip 1 | ForEach-Object { [Convert]::ToBase64String($_.Certificate.RawData) })
         Save @{ cert = [Convert]::ToBase64String($cert.RawData); issuer = $cert.Issuer; serial = $cert.SerialNumber; subject = $cert.Subject; chain = $extra }
     } elseif ($req.mode -eq 'sign') {
-        $out = @(foreach ($item in $req.data) { [Convert]::ToBase64String((Sign-Bytes $cert ([Convert]::FromBase64String($item)))) })
+        try {
+            $key = Open-Key $cert
+            $out = @(foreach ($item in $req.data) { [Convert]::ToBase64String((Sign-Bytes $key ([Convert]::FromBase64String($item)))) })
+        } catch {
+            if ($env:NBKR_TOKEN_PIN -and -not $Pfx) { throw "Подпись не выполнена — проверьте пароль флешки в .env (NBKR_TOKEN_PIN). Повторно не пробую, чтобы флешка не заблокировалась. ($($_.Exception.Message))" }
+            throw
+        }
         Save @{ signatures = $out }
     } else { throw "Неизвестный режим $($req.mode)" }
 } catch {
