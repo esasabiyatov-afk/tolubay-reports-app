@@ -67,9 +67,11 @@ class Portal:
         return self._json("uploadFile/statuses")
 
     def uploads(self, page_size: int = 20, file_name: str = "") -> Any:
-        flt = {"fileName": file_name} if file_name else {}
-        return self._json("uploadFile/load", {"page": 1, "pageSize": page_size, "sortField": "uploadedTime",
-                                              "sortDir": "desc", "filter": flt})
+        # как страница при открытии: page, pageSize, sortDir (без sortField и пустого filter — на них портал отвечает 400)
+        body: dict[str, Any] = {"page": 1, "pageSize": page_size, "sortDir": "desc"}
+        if file_name:
+            body["filter"] = {"fileName": file_name}
+        return self._json("uploadFile/load", body)
 
     def import_status(self, file_id: Any, kind: Any) -> Any:
         return self._json(f"uploadFile/importStatus/{file_id}/{kind}")
