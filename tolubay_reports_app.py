@@ -85,40 +85,66 @@ NBKR_CAPTURE_DIR = APP_DIR / "nbkr-portal"  # снимок страницы вх
 
 
 def nbkr_portal_capture() -> dict[str, Any]:
-    """Скачать страницу входа портала и её скрипты/стили (без входа, без логина и пароля) — в папку приложения."""
+    """Снимок портала для разработки загрузки: страница входа, а если в .env есть NBKR_PORTAL_LOGIN/PASSWORD —
+    один вход и страница после входа со скриптами. Только просмотр: ничего не загружает. Пароль не пишется."""
+    import http.cookiejar
     import re
     import ssl
+    import urllib.parse
     import urllib.request
-    from urllib.parse import urljoin
 
     ctx = ssl._create_unverified_context()  # noqa: S323 — у портала внутренний сертификат НБКР
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx),
+                                         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     out = NBKR_CAPTURE_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
-    log = []
+    log: list[str] = []
+    saved = 0
 
-    def get(url: str) -> tuple[str, bytes]:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), context=ctx, timeout=20) as r:
-            log.append(f"{r.status} {url} -> {r.geturl()}\n" + "".join(f"  {k}: {v}\n" for k, v in r.getheaders() if k.lower() != "set-cookie"))
-            return r.geturl(), r.read(3_000_000)
+    def fetch(url: str, form: dict[str, str] | None = None) -> tuple[str, bytes]:
+        body = urllib.parse.urlencode(form).encode() if form else None
+        req = urllib.request.Request(url, data=body, headers={"User-Agent": "Mozilla/5.0"})
+        with opener.open(req, timeout=30) as r:
+            log.append(f"{r.status} {'POST' if form else 'GET'} {url} -> {r.geturl()}\n"
+                       + "".join(f"  {k}: {v}\n" for k, v in r.getheaders() if k.lower() != "set-cookie"))
+            return r.geturl(), r.read(5_000_000)
 
-    final, page = get(NBKR_PORTAL + "/sp/public/login")
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "login.html").write_bytes(page)
-    links = re.findall(rb'(?:src|href)\s*=\s*["\']([^"\'#]+\.(?:js|css)(?:\?[^"\']*)?)["\']', page)
-    saved = 1
-    for i, link in enumerate(dict.fromkeys(links)):
-        url = urljoin(final, link.decode("utf-8", "replace"))
-        if not url.startswith(NBKR_PORTAL):
-            continue
-        try:
-            _, body = get(url)
-            name = re.sub(r"[^\w.-]", "_", url.split("?")[0].rsplit("/", 1)[-1])[:80]
-            (out / f"{i:02d}-{name}").write_bytes(body)
-            saved += 1
-        except Exception as exc:  # noqa: BLE001
-            log.append(f"ошибка {url}: {exc}\n")
-    (out / "log.txt").write_text("".join(log), encoding="utf-8")
-    return {"folder": str(out), "saved": saved}
+    def save_page(prefix: str, final: str, page: bytes) -> None:
+        nonlocal saved
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"{prefix}.html").write_bytes(page)
+        saved += 1
+        links = re.findall(rb'(?:src|href)\s*=\s*["\']([^"\'#]+\.(?:js|css)(?:\?[^"\']*)?)["\']', page)
+        for i, link in enumerate(dict.fromkeys(links)):
+            url = urllib.parse.urljoin(final, link.decode("utf-8", "replace"))
+            if not url.startswith(NBKR_PORTAL):
+                continue
+            try:
+                _, body = fetch(url)
+                name = re.sub(r"[^\w.-]", "_", url.split("?")[0].rsplit("/", 1)[-1])[:80]
+                (out / f"{prefix}-{i:02d}-{name}").write_bytes(body)
+                saved += 1
+            except Exception as exc:  # noqa: BLE001
+                log.append(f"ошибка {url}: {exc}\n")
 
+    try:
+        final, page = fetch(NBKR_PORTAL + "/sp/public/login")
+        save_page("login", final, page)
+        login, password = os.environ.get("NBKR_PORTAL_LOGIN", ""), os.environ.get("NBKR_PORTAL_PASSWORD", "")
+        if not (login and password):
+            note = "без входа: в .env нет NBKR_PORTAL_LOGIN / NBKR_PORTAL_PASSWORD"
+        else:  # одна попытка входа — как форма на странице (username, password)
+            final, page = fetch(NBKR_PORTAL + "/sp/public/login", {"username": login, "password": password})
+            if "error" in urllib.parse.urlparse(final).query or "/public/login" in final:
+                note = "портал не принял логин/пароль из .env — проверьте их (повторно не пробую)"
+            else:
+                save_page("after-login", final, page)
+                note = "вход выполнен, страница после входа сохранена"
+        log.append(note + "\n")
+    finally:
+        if out.exists() or log:
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "log.txt").write_text("".join(log), encoding="utf-8")
+    return {"folder": str(out), "saved": saved, "note": note}
 
 def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
     from automation_hub.nbkr_sign import sign_files
@@ -1033,7 +1059,7 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="nb_files"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
 <div id="nb_info" class="note"></div><div id="nb_result"></div></section>
-<section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Без входа: сохраняет страницу входа портала в папку программы на сервере.</span></div></section></div>
+<section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Сохраняет страницы портала в папку программы на сервере (входит, если в .env есть логин и пароль портала; ничего не отправляет).</span></div></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <section><details><summary>Настройка шаблона (группы счетов, название, удаление)</summary><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups" onchange="stLoadClients()"></label>
 <label>Группы счетов клиентов для переводов (счёт-корреспондент в справке)<input id="st_tgroups"></label>
@@ -1108,7 +1134,7 @@ const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR
 document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
-async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово: файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
+async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
 async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});document.getElementById('nb_folder').value=x.folder;try{localStorage.setItem('nb_folder',x.folder)}catch(e){}
