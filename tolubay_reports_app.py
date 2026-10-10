@@ -234,13 +234,23 @@ def nbkr_portal_uploads() -> dict[str, Any]:
 
     portal = Portal()
     portal.login()
-    statuses, uploads = portal.statuses(), portal.uploads(20)
+    uploads = portal.uploads(20)
     NBKR_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
     (NBKR_CAPTURE_DIR / f"uploads-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(
-        json.dumps({"statuses": statuses, "uploads": uploads}, ensure_ascii=False, indent=1), encoding="utf-8")
+        json.dumps({"uploads": uploads}, ensure_ascii=False, indent=1), encoding="utf-8")
+    from automation_hub import nbkr_reports
+
+    archive = nbkr_archive()
     rows = []
     for u in (uploads or {}).get("list", []) if isinstance(uploads, dict) else []:
-        rows.append({"file": u.get("fileName", ""), "status": status_name(u.get("status")), "ok": str(u.get("status")) == IMPORTED,
+        name, ok = u.get("fileName", ""), str(u.get("status")) == IMPORTED
+        archived = ""
+        if ok and nbkr_reports.section_of(name):  # наши разделы: импортированный должен лежать в архиве
+            try:
+                archived = "да" if (nbkr_reports.archive_folder(archive, name) / name).is_file() else "НЕТ"
+            except Exception:  # noqa: BLE001
+                archived = "?"
+        rows.append({"file": name, "status": status_name(u.get("status")), "ok": ok, "archived": archived,
                      "time": u.get("uploadedTimeString") or u.get("uploadedTime") or "", "user": u.get("userLogin", "")})
     return {"rows": rows}
 
@@ -284,13 +294,41 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
         portal.login()
         started = datetime.now(timezone.utc) - timedelta(minutes=2)  # запас на расхождение часов с порталом
         results: dict[str, dict[str, Any]] = {}
+
+        def newest(page: Any, name: str, since: datetime) -> dict[str, Any] | None:
+            rows = [u for u in (page or {}).get("list", []) if u.get("fileName") == name
+                    and datetime.fromisoformat(str(u.get("uploadedTime"))) >= since]
+            return max(rows, key=lambda u: u.get("id", 0)) if rows else None
+
+        # Сверка до отправки: этот же файл (не старше его подписи) уже на портале — второй раз не шлём.
+        # Импортирован/в обработке → только ждём статус и переносим в архив; был с ошибкой → показываем ошибку.
+        before = portal.uploads(50)
+        raw["before"] = before
+        to_upload = []
         for f in chosen:
+            since = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc) - timedelta(minutes=5)
+            prev = newest(before, f.name, since)
+            if prev is None:
+                to_upload.append(f)
+                continue
+            code = str(prev.get("status"))
+            if code == IMPORTED or code in IN_PROGRESS:
+                results[f.name] = {"file": f.name, "status": status_name(code), "wait": True, "since": since,
+                                   "note": "уже был на портале — повторно не отправлял"}
+            else:
+                r = results[f.name] = {"file": f.name, "status": status_name(code), "error": True}
+                try:
+                    r["details"] = "этот файл уже отправлялся с ошибкой (повторно не отправлял): " + error_text(
+                        portal.import_status(prev.get("id"), prev.get("type")))
+                except Exception as exc:  # noqa: BLE001
+                    r["details"] = f"этот файл уже отправлялся с ошибкой (повторно не отправлял); текст не получен: {exc}"
+        for f in to_upload:
             try:
                 raw["sent"][f.name] = portal.upload(f.name, f.read_bytes()).decode("utf-8", "replace")[:2000]
-                results[f.name] = {"file": f.name, "status": "отправлен, жду статус", "wait": True}
+                results[f.name] = {"file": f.name, "status": "отправлен, жду статус", "wait": True, "since": started}
             except Exception as exc:  # noqa: BLE001 — остальные не отправляем: связь/сессия под вопросом
                 results[f.name] = {"file": f.name, "status": f"не отправлен: {exc}", "error": True}
-                for rest in chosen[chosen.index(f) + 1:]:
+                for rest in to_upload[to_upload.index(f) + 1:]:
                     results[rest.name] = {"file": rest.name, "status": "не отправлен (остановлено после ошибки)", "error": True}
                 break
         deadline = time.time() + 120
@@ -301,11 +339,9 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
             for name, r in results.items():
                 if not r.get("wait"):
                     continue
-                rows = [u for u in page.get("list", []) if u.get("fileName") == name
-                        and datetime.fromisoformat(str(u.get("uploadedTime"))) >= started]
-                if not rows:
+                row = newest(page, name, r["since"])
+                if row is None:
                     continue
-                row = max(rows, key=lambda u: u.get("id", 0))
                 code = str(row.get("status"))
                 r.update(status=status_name(code), time=row.get("uploadedTimeString", ""))
                 if code in IN_PROGRESS:
@@ -326,6 +362,10 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
                     except Exception as exc:  # noqa: BLE001
                         r["details"] = f"текст ошибки не получен: {exc}"
         for r in results.values():
+            r.pop("since", None)
+            if r.get("note") and not r.get("error"):
+                r["details"] = r.pop("note") + ("; " + r["details"] if r.get("details") else "") + (
+                    "; в архиве: " + r["archived"] if r.get("archived") else "")
             if r.pop("wait", False):
                 r["status"] = (r["status"] if r["status"] != "отправлен, жду статус" else "отправлен") + " — статус не дождался за 2 мин, проверьте «Статусы на портале»"
         return {"results": list(results.values())}
@@ -1351,7 +1391,7 @@ e.className='note';e.textContent='Отправляю и жду статусы (�
 try{let x=await api('/api/nbkr-send',{files});let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||(r.archived?'в архиве: '+r.archived:''))+'</td></tr>').join('')+'</table>';
 e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы и перенесены в архив';nbReady();nbLoad();nbPlan()}catch(err){e.className='error';e.textContent=err.message}}
-async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');e.textContent='Загрузок: '+x.rows.length;document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
+async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');let miss=x.rows.filter(r=>r.archived==='НЕТ').length;e.className=miss?'error':'note';e.textContent='Загрузок: '+x.rows.length+(miss?' — импортированных НЕТ в архиве: '+miss+' (нажмите «Сформировать, подписать и отправить» с пустыми датами — перенесёт без повторной отправки, если файл ещё в папке программы)':'');document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th><th>В архиве</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td><td'+(r.archived==='НЕТ'?' class="error"':'')+'>'+esc(r.archived)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
