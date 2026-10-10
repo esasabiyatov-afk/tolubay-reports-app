@@ -1642,6 +1642,7 @@ details>summary{cursor:pointer;color:#56616f}
 </div>
 <script>
 let forms={}, additional=[], memorialUsers=[];
+function absUser(l){let e=document.getElementById('abs_user');e.textContent='АБС подключена';e.title='Общий вход (чтение отчётов): '+l+'. Проводки пополнения — под тем, кто входит в окне «Провести».'}
 const today=()=>new Date().toLocaleDateString('ru-RU');
 // В субботу и воскресенье «сегодня» для Пассива и выписок не подставляем — берём пятницу
 const isWeekend=()=>[0,6].includes(new Date().getDay());
@@ -1649,10 +1650,10 @@ const workday=()=>{let d=new Date();while([0,6].includes(d.getDay()))d.setDate(d
 for(const id of ['statement_start','statement_end','template_date','additional_start','additional_end','memorial_start_date','memorial_end_date'])document.getElementById(id).value=today();document.getElementById('passive_date').value=workday();
 async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(r.status===401&&path!=='/api/login')showLogin(x.error);if(!r.ok)throw Error(x.error||'Ошибка');return x}
 function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
-async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;document.getElementById('abs_user').textContent='АБС: '+s.login;document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
+async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;absUser(s.login);document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
 if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('main'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
 const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping();setInterval(ping,20000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
-(async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)document.getElementById('abs_user').textContent='АБС: '+s.login;else showLogin(s.message)}catch(e){}})()
+(async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)absUser(s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
 let stClients=[],stSel={},stTemplates={},stLoaded=false;
