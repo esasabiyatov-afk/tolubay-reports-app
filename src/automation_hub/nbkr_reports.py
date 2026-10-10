@@ -171,7 +171,10 @@ def archive_dates(archive: Path, section: str) -> set[date]:
 def last_ready_day(opday: date, today: date) -> date:
     """Последний день, за который отчёт уже можно сдавать: до перехода АБС на этот день — нельзя, будущее — нельзя
     (портал отказывает)."""
-    return min(opday - timedelta(days=1), today)
+    last = min(opday - timedelta(days=1), today)
+    if today.weekday() >= 5:  # в субботу и воскресенье отчёты за выходные не сдаём — их сдают в понедельник утром
+        last = min(last, today - timedelta(days=today.weekday() - 4))
+    return last
 
 
 def plan(opday: date, archive: Path, today: date) -> dict[str, Any]:
