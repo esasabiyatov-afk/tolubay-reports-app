@@ -44,12 +44,13 @@ PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
 STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
 TOPUP_CASHIERS_FILE = APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры: с кем прошёл полный цикл проводок
 TOPUP_BRANCH_KEYS = {"ФТЗ": "FTZ", "БФ": "BF"}  # ключи филиалов на странице
+TOPUP_ORDERS_DIR = APP_DIR / "ready-reports" / "кассовые ордера"  # PDF ордеров пополнений — хранятся сутки
 
 
-def prune_memorial_orders(folder: Path) -> None:
-    """Скачанные мемориальные ордера старше суток удаляем; остальные файлы в папке не трогаем."""
+def prune_memorial_orders(folder: Path, pattern: str = "Сводный мемориальный ордер*.xls*") -> None:
+    """Скачанные ордера старше суток удаляем; остальные файлы в папке не трогаем."""
     limit = time.time() - 86400
-    for old in folder.glob("Сводный мемориальный ордер*.xls*") if folder.is_dir() else []:
+    for old in folder.glob(pattern) if folder.is_dir() else []:
         try:
             if old.is_file() and old.stat().st_mtime < limit:
                 old.unlink()
@@ -515,8 +516,9 @@ class ReportService:
                 raise ValueError("После проверки что-то поменялось (суммы, кассир или опердень) — нажмите «Проверить» ещё раз")
             if any(r["duplicates"] for r in rows):
                 raise ValueError("Часть проводок уже есть в опердне (красные строки) — уберите их суммы и проверьте заново")
-            out_dir = APP_DIR / "ready-reports" / "кассовые ордера"
+            out_dir = TOPUP_ORDERS_DIR
             out_dir.mkdir(parents=True, exist_ok=True)
+            prune_memorial_orders(out_dir, "doc-*.pdf")  # ордера старше суток не храним
             order = "Расходный кассовый ордер" if kind == "ok" else "Приходный кассовый ордер"
             done: list[dict[str, Any]] = []
             for row in rows:
@@ -574,8 +576,9 @@ class ReportService:
         """Повторная печать ордеров уже проведённых проводок (по номеру проводки)."""
         client = self.require_client()
         order = "Расходный кассовый ордер" if kind == "ok" else "Приходный кассовый ордер"
-        out_dir = APP_DIR / "ready-reports" / "кассовые ордера"
+        out_dir = TOPUP_ORDERS_DIR
         out_dir.mkdir(parents=True, exist_ok=True)
+        prune_memorial_orders(out_dir, "doc-*.pdf")
         printed = 0
         for position in positions:
             found = [t for t in client.find_transactions(day, position=str(position)) if str(t.get("Position")) == str(position)]
@@ -819,6 +822,7 @@ class ReportService:
             pass  # повреждённый templates.json — почистим хотя бы папку по умолчанию
         for folder in folders:
             prune_memorial_orders(folder)
+        prune_memorial_orders(TOPUP_ORDERS_DIR, "doc-*.pdf")  # кассовые ордера пополнений (в них данные проводок)
 
     def move(self, index: int, direction: int) -> None:
         with self.lock:
