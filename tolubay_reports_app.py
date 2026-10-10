@@ -117,6 +117,22 @@ def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | 
     return {"results": results}
 
 
+def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
+    """Всё одной кнопкой: сформировать в АБС (с правками) → подписать → отправить → ждать статус → архив.
+    Подпись и отправка — для всех неотправленных в папке программы (и только что сформированных, и оставшихся)."""
+    out: dict[str, Any] = {"generated": [], "signed": [], "sent": []}
+    if daily or week:
+        out["generated"] = nbkr_generate(service, daily, week)["results"]
+    unsigned = [f["name"] for f in nbkr_files("")["files"] if f["signed"] is False]
+    if unsigned:
+        out["signed"] = nbkr_sign_files("", unsigned)["results"]  # ошибка флешки — исключение, дальше не идём
+    ready = [f["name"] for f in nbkr_ready()["files"]]
+    if not ready:
+        raise ValueError("Нет подписанных файлов для отправки")
+    out["sent"] = nbkr_send(ready)["results"]
+    return out
+
+
 def nbkr_folder(folder: str) -> Path:
     if not folder.strip():
         NBKR_SIGNED_DIR.mkdir(parents=True, exist_ok=True)
@@ -132,12 +148,9 @@ def nbkr_files(folder: str) -> dict[str, Any]:
 
     path = nbkr_folder(folder)
     signed_dir = NBKR_SIGNED_DIR
-    limit = time.time() - 7 * 86400
     files = []
-    for f in path.glob("R*.BNK.*.xlsx"):
+    for f in path.glob("R*.BNK.*.xlsx"):  # всё, что ещё не отправлено (отправленные уходят в архив)
         stat = f.stat()
-        if stat.st_mtime < limit:
-            continue
         copy = signed_dir / f.name
         try:
             signed = (copy.is_file() and is_signed(copy)) or is_signed(f)
@@ -1235,15 +1248,17 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div>
 <div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="nb_week_on" style="width:auto">Еженедельные (4.9 и 15) за неделю</label><label>с<input id="nb_w1" style="width:100px"></label><label>по<input id="nb_w2" style="width:100px"></label></div>
-<div class="row"><button onclick="nbGenerate()"><b>Сформировать</b></button><span id="nb_gen_info" class="note">Даты подставлены сами: что ещё не в архиве. Правки 4.9 и 15 вносятся автоматически.</span></div><div id="nb_gen_result"></div></section>
-<section class="run"><h2>Подпись</h2><div class="row"><label style="flex:1">Папка с отчётами (пусто — папка программы)<input id="nb_folder" onchange="nbLoad()"></label><button onclick="nbLoad()">Обновить</button></div>
+<div class="row"><button onclick="nbAuto()" style="padding:8px 18px;font-size:14px"><b>Сформировать, подписать и отправить</b></button><span id="nb_auto_info" class="note">Даты подставлены сами — что ещё не в архиве. Правки 4.9 и 15, подпись, отправка, ожидание статуса и перенос в архив — автоматически.</span></div><div id="nb_auto_result"></div></section>
+<details><summary>По шагам (если что-то пошло не так)</summary>
+<section class="run"><div class="row"><button onclick="nbGenerate()">Только сформировать</button><span id="nb_gen_info" class="note"></span></div><div id="nb_gen_result"></div></section>
+<section class="run"><div class="row"><h2>Подпись</h2><button onclick="nbLoad()">Обновить</button></div>
 <div id="nb_files"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
 <div id="nb_info" class="note"></div><div id="nb_result"></div></section>
 <section><h2>Отправка на портал</h2><div id="nb_ready"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSend()"><b>Отправить отмеченные на портал</b></button><span id="nb_send_info" class="note">После отправки жду статус до 2 минут.</span></div><div id="nb_send_result"></div></section>
 <section><div class="row"><h2>Портал Нацбанка</h2><button onclick="nbUploads()">Статусы на портале</button><span id="nb_up_info" class="note">Последние 20 загрузок (только просмотр)</span></div><div id="nb_uploads"></div></section>
-<section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Сохраняет страницы портала в папку программы на сервере (входит, если в .env есть логин и пароль портала; ничего не отправляет).</span></div></section></div>
+<section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Сохраняет страницы портала в папку программы на сервере (входит, если в .env есть логин и пароль портала; ничего не отправляет).</span></div></section></details></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <section><details><summary>Настройка шаблона (группы счетов, название, удаление)</summary><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups" onchange="stLoadClients()"></label>
 <label>Группы счетов клиентов для переводов (счёт-корреспондент в справке)<input id="st_tgroups"></label>
@@ -1318,6 +1333,17 @@ const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR
 document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
+function nbRows(list,ok,text,note){return list.map(r=>'<tr'+(ok(r)?'':' class="dup"')+'><td>'+esc(r.label||r.file)+'</td><td>'+(ok(r)?'✔ ':'✖ ')+esc(text(r))+'</td><td>'+esc(note(r)||'')+'</td></tr>').join('')}
+async function nbAuto(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
+if(!confirm('Сформировать в АБС, подписать и отправить на портал Нацбанка?\n\nЕжедневные: '+(daily.join(', ')||'нет')+'\nЕженедельные: '+(week?week.join(' – '):'нет')+'\n\nТакже отправятся неотправленные подписанные из папки программы.'))return;
+e.className='note';e.textContent='Формирую, подписываю (пароль флешки — из .env), отправляю и жду статусы… до нескольких минут';document.getElementById('nb_auto_result').innerHTML='';
+try{let x=await api('/api/nbkr-auto',{daily,week});let h='<table class="tp">';
+if(x.generated.length)h+='<tr><th colspan="3">Сформировано в АБС</th></tr>'+nbRows(x.generated,r=>r.ok,r=>r.ok?r.file:r.error,r=>r.note);
+if(x.signed.length)h+='<tr><th colspan="3">Подпись</th></tr>'+nbRows(x.signed,r=>r.ok,r=>r.ok?'подписан':r.error,r=>'');
+h+='<tr><th colspan="3">Портал</th></tr>'+nbRows(x.sent,r=>r.ok,r=>r.status,r=>r.details||(r.archived?'в архиве: '+r.archived:''));
+document.getElementById('nb_auto_result').innerHTML=h+'</table>';let bad=[...x.generated,...x.signed,...x.sent].filter(r=>!r.ok).length;
+e.className=bad?'error':'ok';e.textContent=bad?'Есть ошибки: '+bad+' — см. таблицу':'Готово: всё импортировано и разложено по архиву'}catch(err){e.className='error';e.textContent=err.message}
+nbLoad();nbReady();nbPlan()}
 async function nbReady(){try{let x=await api('/api/nbkr-ready');document.getElementById('nb_ready').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Подписанный файл</th><th>Подписан</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_send_chk" value="'+esc(r.name)+'"></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td></tr>').join('')+'</table>':'<p class="note">Подписанных файлов к отправке нет.</p>'}catch(e){document.getElementById('nb_ready').innerHTML='<p class="error">'+esc(e.message)+'</p>'}}
 async function nbSend(){let files=[...document.querySelectorAll('.nb_send_chk:checked')].map(c=>c.value),e=document.getElementById('nb_send_info');if(!files.length){e.className='error';e.textContent='Отметьте файлы для отправки';return}
 if(!confirm('Отправить на портал Нацбанка '+files.length+' файл(ов)?\n\n'+files.join('\n')))return;
@@ -1331,12 +1357,12 @@ function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className
 function nbInit(){nbReady();nbLoad();nbPlan()}
 async function nbPlan(){try{let x=await api('/api/nbkr-plan');document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
 async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
-async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});
-document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">За последнюю неделю отчётов R….BNK….xlsx в папке нет.</p>';
-nbInfo('Подписанные копии с тем же именем кладутся в: '+x.signed_folder)}catch(e){nbInfo(e.message,'error')}}
+async function nbLoad(){try{let x=await api('/api/nbkr-files');
+document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">Сформированных отчётов нет — нажмите «Сформировать».</p>';
+nbInfo('Папка: '+x.folder)}catch(e){nbInfo(e.message,'error')}}
 async function nbSign(){let files=[...document.querySelectorAll('.nb_chk:checked')].map(c=>c.value);if(!files.length){nbInfo('Отметьте отчёты для подписи','error');return}
 nbInfo('Подписываю '+files.length+' — введите пароль флешки в окне eToken (оно может открыться за браузером)…');document.getElementById('nb_result').innerHTML='';
-try{let x=await api('/api/nbkr-sign',{folder:v('nb_folder'),files});let bad=x.results.filter(r=>!r.ok).length;
+try{let x=await api('/api/nbkr-sign',{files});let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ подписан':'✖ '+esc(r.error))+'</td></tr>').join('')+'</table>';
 nbInfo(bad?'Не подписано: '+bad+'. Подписанные — в '+x.signed_folder:'Готово. Подписанные — в '+x.signed_folder,bad?'error':'ok');await nbLoad();nbReady();if(bad)nbInfo('Не подписано: '+bad,'error')}catch(e){nbInfo(e.message,'error')}}
 function tpInfo(t,c='note'){let e=document.getElementById('tp_info');e.className=c;e.textContent=t}
@@ -1540,7 +1566,9 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                         str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
                     ))
                 elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
-                    payload = nbkr_files(str(data.get("folder", "")))
+                    payload = nbkr_files("")
+                elif path == "/api/nbkr-auto":  # всё одной кнопкой (отправка на портал — после confirm на странице)
+                    payload = nbkr_auto(service, list(data.get("daily") or []), data.get("week") or None)
                 elif path == "/api/nbkr-plan":  # что пора формировать (опер. день АБС + архив)
                     payload = nbkr_plan(service)
                 elif path == "/api/nbkr-generate":  # формирование отчётов РБО в АБС (только отчёты)
@@ -1554,7 +1582,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/nbkr-portal-capture":
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
-                    payload = nbkr_sign_files(str(data.get("folder", "")), list(data.get("files") or []))
+                    payload = nbkr_sign_files("", list(data.get("files") or []))
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
                     form = service.with_relogin(lambda: service.require_client().transaction_form())
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}
