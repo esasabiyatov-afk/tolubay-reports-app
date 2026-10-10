@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import base64
 import gzip
@@ -94,12 +94,27 @@ REPORT_EXECUTE_PATHS = frozenset(
         f"{ROOT}/Deposits/MainAccountStatementCommand/Execute",
         f"{ROOT}/Deposits/DetailedStatementCommand/Execute",
         f"{ROOT}/Deposits/PercentAccountStatementCommand/Execute",
+        # РБО для Нацбанка (вкладка «Нацбанк»): разделы 1, 2, 4.9, 15 — только формирование отчёта
+        f"{ROOT}/GeneralBook/Chapter1Report/Execute",
+        f"{ROOT}/GeneralBook/Chapter2Report/Execute",
+        f"{ROOT}/GeneralBook/RBO_4_9_Report/Execute",
+        f"{ROOT}/GeneralBook/RBO_15_Report/Execute",
     }
 )
 
 # The client-lookup launcher needs only these POST endpoints.  Although the
 # legacy ABS uses POST for AJAX reads, no report/job endpoint is needed for a
 # customer lookup and is therefore deliberately excluded from this profile.
+# Окна отчётов РБО: АБС отдаёт форму окна на POST (как jQuery .load у меню) — это только показ формы
+RBO_REPORT_FORMS = frozenset(
+    {
+        f"{ROOT}/GeneralBook/Chapter1Report",
+        f"{ROOT}/GeneralBook/Chapter2Report",
+        f"{ROOT}/GeneralBook/RBO_4_9_Report",
+        f"{ROOT}/GeneralBook/RBO_15_Report",
+    }
+)
+
 LOOKUP_ALLOWED_POST_PATHS = frozenset(
     {
         SIGN_IN,
@@ -463,6 +478,7 @@ class TolubayClient:
                     GENERAL_BOOK_PRINT,
                     GENERAL_BOOK_ACCOUNT_INFO,
                     *REPORT_EXECUTE_PATHS,
+                    *RBO_REPORT_FORMS,
                 }
             )
         )

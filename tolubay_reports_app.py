@@ -4,6 +4,7 @@ import argparse
 import faulthandler
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -50,8 +51,76 @@ NBKR_SIGNED_DIR = APP_DIR / "ready-reports" / "Нацбанк"  # подписа
 NBKR_LOCK = threading.Lock()  # «Подписать» — один запуск за раз
 
 
+def nbkr_archive() -> Path:
+    """Архив отправленных РБО: рядом с программой на сервере (…\\Актпас\\РБО), иначе по сетевому пути."""
+    near = APP_DIR.parent.parent / "РБО"
+    return near if near.is_dir() else Path(r"\\192.168.0.55\Server\Отчеты Правлению\УБУиО\Актпас\РБО")
+
+
+def nbkr_plan(service: "ReportService") -> dict[str, Any]:
+    """Что пора формировать: по архиву, по уже сформированным в папке программы и по опер. дню АБС."""
+    from automation_hub import nbkr_reports
+
+    form = service.with_relogin(lambda: service.require_client().transaction_form())
+    opday = datetime.fromisoformat(form["date"][:19]).date()
+    pending = set()
+    for f in NBKR_SIGNED_DIR.glob("R*.BNK.*.xlsx") if NBKR_SIGNED_DIR.is_dir() else []:
+        section, day = nbkr_reports.section_of(f.name), nbkr_reports.name_date(f.name)
+        if section and day:
+            pending.add((section, day))
+    return {"opday": opday.strftime("%d.%m.%Y"), **nbkr_reports.plan(opday, nbkr_archive(), pending)}
+
+
+def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
+    """Сформировать отчёты в АБС (только отчёты, ничего не меняет) в папку программы и сразу внести ручные правки."""
+    from automation_hub import nbkr_reports
+    from automation_hub.tolubay import ROOT
+
+    def day(text: Any) -> date:
+        return datetime.strptime(str(text).strip(), "%d.%m.%Y").date()
+
+    jobs = [(s, day(d), None) for d in daily if str(d).strip() for s in nbkr_reports.DAILY]
+    if week:
+        d1, d2 = day(week[0]), day(week[1])
+        if d2 < d1 or (d2 - d1).days > 31:
+            raise ValueError("Неверный период недели")
+        jobs += [(s, d1, d2) for s in nbkr_reports.WEEKLY]
+    if not jobs:
+        raise ValueError("Нечего формировать: укажите даты или неделю")
+    if not NBKR_LOCK.acquire(blocking=False):
+        raise ValueError("Подпись, отправка или формирование уже идёт — дождитесь окончания")
+    results = []
+    try:
+        NBKR_SIGNED_DIR.mkdir(parents=True, exist_ok=True)
+        for section, d1, d2 in jobs:
+            label = f"Раздел {section} за {d1:%d.%m.%Y}" + (f"–{d2:%d.%m.%Y}" if d2 else "")
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    path, _, _ = nbkr_reports.SECTIONS[section]
+                    got = service.with_relogin(lambda: service.require_client().execute_report(
+                        f"{ROOT}/{path}/Execute", nbkr_reports.fields(section, d1, d2), tmp, fallback_name=f"rbo-{section}"))
+                    if nbkr_reports.section_of(got.file_name) != section:
+                        raise ValueError(f"АБС вернула неожиданный файл {got.file_name}")
+                    fix = nbkr_reports.FIXES.get(section)
+                    note = ""
+                    if fix:
+                        n = fix(got.path)
+                        note = f"правка: {n} ячеек → числа" if section == "4.9" else f"правка: ширина D–J на {n} листах"
+                    target = NBKR_SIGNED_DIR / got.file_name
+                    shutil.move(str(got.path), str(target.with_name(target.name + ".new")))
+                    os.replace(target.with_name(target.name + ".new"), target)  # прежний (в т.ч. подписанный) заменяется
+                results.append({"label": label, "file": got.file_name, "ok": True, "note": note})
+            except Exception as exc:  # noqa: BLE001 — остальные разделы формируем
+                results.append({"label": label, "error": str(exc)})
+    finally:
+        NBKR_LOCK.release()
+    return {"results": results}
+
+
 def nbkr_folder(folder: str) -> Path:
-    path = Path(folder.strip() or NBKR_DEFAULT_DIR)
+    if not folder.strip():
+        NBKR_SIGNED_DIR.mkdir(parents=True, exist_ok=True)
+    path = Path(folder.strip() or NBKR_SIGNED_DIR)
     if not path.is_dir():
         raise ValueError(f"Нет папки {path}")
     return path
@@ -181,6 +250,7 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
     """Отправить подписанные файлы на портал (как «Загрузить файл»), затем до 2 минут ждать статуса каждого.
     Каждый файл уходит один раз, без повторов. Неподписанные не отправляем."""
     from automation_hub.nbkr_portal import IMPORTED, IN_PROGRESS, Portal, error_text, status_name
+    from automation_hub.nbkr_reports import move_to_archive
     from automation_hub.nbkr_sign import is_signed
 
     chosen = []
@@ -230,6 +300,10 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
                 r["wait"] = False
                 if code == IMPORTED:
                     r["ok"] = True
+                    try:  # отправленный подписанный — в архив РБО, в папку своего месяца
+                        r["archived"] = str(move_to_archive(NBKR_SIGNED_DIR / name, nbkr_archive()))
+                    except Exception as exc:  # noqa: BLE001
+                        r["details"] = f"в архив не перенесён: {exc}"
                 else:
                     r["error"] = True
                     try:
@@ -1158,7 +1232,11 @@ details>summary{cursor:pointer;color:#56616f}
 <div class="row" style="margin-top:6px"><button onclick="tpPreview()"><b>Проверить</b></button></div>
 <div id="tp_info" class="note"></div><div id="tp_result"></div>
 <p class="note">Сначала «Проверить» — затем появится кнопка «Провести». Проводки уходят по одной; после каждой — сверка с опердневником и кассовый ордер.</p></section></div>
-<div id="tab_nbkr" class="hidden"><section class="run"><div class="row"><label style="flex:1">Папка с отчётами из АБС<input id="nb_folder" onchange="nbLoad()"></label><button onclick="nbLoad()">Обновить</button></div>
+<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div>
+<div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
+<div class="row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="nb_week_on" style="width:auto">Еженедельные (4.9 и 15) за неделю</label><label>с<input id="nb_w1" style="width:100px"></label><label>по<input id="nb_w2" style="width:100px"></label></div>
+<div class="row"><button onclick="nbGenerate()"><b>Сформировать</b></button><span id="nb_gen_info" class="note">Даты подставлены сами: что ещё не в архиве. Правки 4.9 и 15 вносятся автоматически.</span></div><div id="nb_gen_result"></div></section>
+<section class="run"><h2>Подпись</h2><div class="row"><label style="flex:1">Папка с отчётами (пусто — папка программы)<input id="nb_folder" onchange="nbLoad()"></label><button onclick="nbLoad()">Обновить</button></div>
 <div id="nb_files"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
 <div id="nb_info" class="note"></div><div id="nb_result"></div></section>
@@ -1245,13 +1323,15 @@ async function nbSend(){let files=[...document.querySelectorAll('.nb_send_chk:ch
 if(!confirm('Отправить на портал Нацбанка '+files.length+' файл(ов)?\n\n'+files.join('\n')))return;
 e.className='note';e.textContent='Отправляю и жду статусы (до 2 минут)…';document.getElementById('nb_send_result').innerHTML='';
 try{let x=await api('/api/nbkr-send',{files});let bad=x.results.filter(r=>!r.ok).length;
-document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||'')+'</td></tr>').join('')+'</table>';
-e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы'}catch(err){e.className='error';e.textContent=err.message}}
+document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||(r.archived?'в архиве: '+r.archived:''))+'</td></tr>').join('')+'</table>';
+e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы и перенесены в архив';nbReady();nbLoad();nbPlan()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');e.textContent='Загрузок: '+x.rows.length;document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
-function nbInit(){nbReady();let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
-async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});document.getElementById('nb_folder').value=x.folder;try{localStorage.setItem('nb_folder',x.folder)}catch(e){}
+function nbInit(){nbReady();nbLoad();nbPlan()}
+async function nbPlan(){try{let x=await api('/api/nbkr-plan');document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
+async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
+async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">За последнюю неделю отчётов R….BNK….xlsx в папке нет.</p>';
 nbInfo('Подписанные копии с тем же именем кладутся в: '+x.signed_folder)}catch(e){nbInfo(e.message,'error')}}
 async function nbSign(){let files=[...document.querySelectorAll('.nb_chk:checked')].map(c=>c.value);if(!files.length){nbInfo('Отметьте отчёты для подписи','error');return}
@@ -1461,6 +1541,10 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     ))
                 elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
                     payload = nbkr_files(str(data.get("folder", "")))
+                elif path == "/api/nbkr-plan":  # что пора формировать (опер. день АБС + архив)
+                    payload = nbkr_plan(service)
+                elif path == "/api/nbkr-generate":  # формирование отчётов РБО в АБС (только отчёты)
+                    payload = nbkr_generate(service, list(data.get("daily") or []), data.get("week") or None)
                 elif path == "/api/nbkr-ready":
                     payload = nbkr_ready()
                 elif path == "/api/nbkr-send":  # отправка на портал Нацбанка — только по кнопке с подтверждением
