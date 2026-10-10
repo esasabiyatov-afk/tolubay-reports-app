@@ -191,10 +191,10 @@ def nbkr_is_sign_pc() -> bool:
     return found
 
 
-def nbkr_enqueue() -> str:
+def nbkr_enqueue(kind: str = "send") -> str:
     NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
-    data = {"id": job_id, "created": datetime.now().isoformat(timespec="seconds"),
+    data = {"id": job_id, "kind": kind, "created": datetime.now().isoformat(timespec="seconds"),
             "computer": os.environ.get("COMPUTERNAME", ""), "user": os.environ.get("USERNAME", "")}
     tmp = NBKR_QUEUE_DIR / f"{job_id}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -252,8 +252,8 @@ def nbkr_worker(presence: "Presence") -> None:
                 except OSError:
                     continue
                 info = json.loads(work.read_text(encoding="utf-8"))
-                try:
-                    res = nbkr_sign_and_send()
+                try:  # uploads — «Статусы на портале» (только чтение); иначе — подпись и отправка
+                    res = nbkr_portal_uploads() if info.get("kind") == "uploads" else nbkr_sign_and_send()
                 except Exception as exc:  # noqa: BLE001 — ошибку отдаём на страницу заказавшего
                     res = {"error": str(exc), "signed": [], "sent": []}
                 res.update(id=info.get("id"), done=datetime.now().isoformat(timespec="seconds"),
@@ -454,28 +454,21 @@ def nbkr_send(names: list[Any]) -> dict[str, Any]:
                     and datetime.fromisoformat(str(u.get("uploadedTime"))) >= since]
             return max(rows, key=lambda u: u.get("id", 0)) if rows else None
 
-        # Сверка до отправки: этот же файл (не старше его подписи) уже на портале — второй раз не шлём.
-        # Импортирован/в обработке → только ждём статус и переносим в архив; был с ошибкой → показываем ошибку.
+        # Сверка до отправки: этот же файл (не старше его подписи) уже «Импортирован» или «В обработке» —
+        # второй раз не шлём, только ждём статус и переносим в архив. После «Отказано»/ошибки — отправляем снова
+        # (портал в выходные отказывает, в понедельник тот же файл принимает).
         before = portal.uploads(50)
         raw["before"] = before
         to_upload = []
         for f in chosen:
             since = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc) - timedelta(minutes=5)
             prev = newest(before, f.name, since)
-            if prev is None:
-                to_upload.append(f)
-                continue
-            code = str(prev.get("status"))
+            code = str(prev.get("status")) if prev else ""
             if code == IMPORTED or code in IN_PROGRESS:
                 results[f.name] = {"file": f.name, "status": status_name(code), "wait": True, "since": since,
                                    "note": "уже был на портале — повторно не отправлял"}
             else:
-                r = results[f.name] = {"file": f.name, "status": status_name(code), "error": True}
-                try:
-                    r["details"] = "этот файл уже отправлялся с ошибкой (повторно не отправлял): " + error_text(
-                        portal.import_status(prev.get("id"), prev.get("type")))
-                except Exception as exc:  # noqa: BLE001
-                    r["details"] = f"этот файл уже отправлялся с ошибкой (повторно не отправлял); текст не получен: {exc}"
+                to_upload.append(f)
         for f in to_upload:
             try:
                 raw["sent"][f.name] = portal.upload(f.name, f.read_bytes()).decode("utf-8", "replace")[:2000]
@@ -1529,9 +1522,9 @@ document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class=
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
 function nbRows(list,ok,text,note){return list.map(r=>'<tr'+(ok(r)?'':' class="dup"')+'><td>'+esc(r.label||r.file)+'</td><td>'+(ok(r)?'✔ ':'✖ ')+esc(text(r))+'</td><td>'+esc(note(r)||'')+'</td></tr>').join('')}
-async function nbWaitJob(id,e){let t0=Date.now();for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
-let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost')throw Error('Задание пропало из папки — проверьте «Статусы на портале»');
-let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' подписывает и отправляет…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
+async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
+let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost'){if(++lost>=20)throw Error('Задание пропало из папки — проверьте «Статусы на портале»');continue}lost=0;
+let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
 if(!confirm('Сформировать в АБС, подписать и отправить на портал Нацбанка?\n\nЕжедневные: '+(daily.join(', ')||'нет')+'\nЕженедельные: '+(week?week.join(' – '):'нет')+'\n\nТакже отправятся неотправленные подписанные из папки программы.'))return;
 e.className='note';e.textContent='Формирую, подписываю (пароль флешки — из .env), отправляю и жду статусы… до нескольких минут';document.getElementById('nb_auto_result').innerHTML='';
@@ -1549,7 +1542,7 @@ e.className='note';e.textContent='Отправляю и жду статусы (�
 try{let x=await api('/api/nbkr-send',{files});let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||(r.archived?'в архиве: '+r.archived:''))+'</td></tr>').join('')+'</table>';
 e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы и перенесены в архив';nbReady();nbLoad();nbPlan()}catch(err){e.className='error';e.textContent=err.message}}
-async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');let miss=x.rows.filter(r=>r.archived==='НЕТ').length;e.className=miss?'error':'note';e.textContent='Загрузок за неделю: '+x.rows.length+(miss?' — импортированных НЕТ в архиве: '+miss+' (нажмите «Сформировать, подписать и отправить» с пустыми датами — перенесёт без повторной отправки, если файл ещё в папке программы)':'');document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th><th>В архиве</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td><td'+(r.archived==='НЕТ'?' class="error"':'')+'>'+esc(r.archived)+'</td></tr>').join('')+'</table>'+(x.not_sent.length?'<p class="error"><b>В архиве, но не импортировано на портале (за неделю): '+x.not_sent.length+'</b></p><table class="tp"><tr><th>Файл</th><th>На портале</th><th>Папка архива</th></tr>'+x.not_sent.map(r=>'<tr class="dup"><td>'+esc(r.file)+'</td><td>'+esc(r.portal)+'</td><td>'+esc(r.folder)+'</td></tr>').join('')+'</table>':'<p class="ok">Всё из архива за неделю импортировано на портале.</p>');if(x.not_sent.length){e.className='error';e.textContent+=' — в архиве есть неимпортированные: '+x.not_sent.length}}catch(err){e.className='error';e.textContent=err.message}}
+async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');if(x.job){x=await nbWaitJob(x.job,e,'смотрит портал');e.className='note';if(x.error)throw Error(x.error)}let miss=x.rows.filter(r=>r.archived==='НЕТ').length;e.className=miss?'error':'note';e.textContent='Загрузок за неделю: '+x.rows.length+(miss?' — импортированных НЕТ в архиве: '+miss+' (нажмите «Сформировать, подписать и отправить» с пустыми датами — перенесёт без повторной отправки, если файл ещё в папке программы)':'');document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th><th>В архиве</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td><td'+(r.archived==='НЕТ'?' class="error"':'')+'>'+esc(r.archived)+'</td></tr>').join('')+'</table>'+(x.not_sent.length?'<p class="error"><b>В архиве, но не импортировано на портале (за неделю): '+x.not_sent.length+'</b></p><table class="tp"><tr><th>Файл</th><th>На портале</th><th>Папка архива</th></tr>'+x.not_sent.map(r=>'<tr class="dup"><td>'+esc(r.file)+'</td><td>'+esc(r.portal)+'</td><td>'+esc(r.folder)+'</td></tr>').join('')+'</table>':'<p class="ok">Всё из архива за неделю импортировано на портале.</p>');if(x.not_sent.length){e.className='error';e.textContent+=' — в архиве есть неимпортированные: '+x.not_sent.length}}catch(err){e.className='error';e.textContent=err.message}}
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
@@ -1779,7 +1772,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/nbkr-send":  # отправка на портал Нацбанка — только по кнопке с подтверждением
                     payload = nbkr_send(list(data.get("files") or []))
                 elif path == "/api/nbkr-portal-uploads":  # только чтение: последние загрузки на портале
-                    payload = nbkr_portal_uploads()
+                    payload = nbkr_portal_uploads() if nbkr_is_sign_pc() else {"job": nbkr_enqueue("uploads")}
                 elif path == "/api/nbkr-portal-capture":
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
