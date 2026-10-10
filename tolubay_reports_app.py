@@ -146,6 +146,28 @@ def nbkr_portal_capture() -> dict[str, Any]:
             (out / "log.txt").write_text("".join(log), encoding="utf-8")
     return {"folder": str(out), "saved": saved, "note": note}
 
+def nbkr_portal_uploads() -> dict[str, Any]:
+    """Последние загрузки на портале со статусами — только чтение. Сырой ответ — в nbkr-portal (для разработки)."""
+    from automation_hub.nbkr_portal import Portal
+
+    portal = Portal()
+    portal.login()
+    statuses, uploads = portal.statuses(), portal.uploads(20)
+    NBKR_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+    (NBKR_CAPTURE_DIR / f"uploads-{datetime.now():%Y%m%d-%H%M%S}.json").write_text(
+        json.dumps({"statuses": statuses, "uploads": uploads}, ensure_ascii=False, indent=1), encoding="utf-8")
+    names: dict[str, str] = {}
+    for s in statuses if isinstance(statuses, list) else []:
+        if isinstance(s, dict):
+            key = s.get("code", s.get("id", s.get("value", s.get("status"))))
+            names[str(key)] = str(s.get("name") or s.get("description") or s.get("label") or key)
+    rows = []
+    for u in (uploads or {}).get("list", []) if isinstance(uploads, dict) else []:
+        rows.append({"file": u.get("fileName", ""), "status": names.get(str(u.get("status")), str(u.get("status", ""))),
+                     "time": u.get("uploadedTimeString") or u.get("uploadedTime") or "", "user": u.get("userLogin", "")})
+    return {"rows": rows}
+
+
 def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
     from automation_hub.nbkr_sign import sign_files
 
@@ -1059,6 +1081,7 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="nb_files"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
 <div id="nb_info" class="note"></div><div id="nb_result"></div></section>
+<section><div class="row"><h2>Портал Нацбанка</h2><button onclick="nbUploads()">Статусы на портале</button><span id="nb_up_info" class="note">Последние 20 загрузок (только просмотр)</span></div><div id="nb_uploads"></div></section>
 <section><div class="row"><button onclick="nbCapture()">Снять страницу портала (для разработки)</button><span id="nb_cap" class="note">Сохраняет страницы портала в папку программы на сервере (входит, если в .env есть логин и пароль портала; ничего не отправляет).</span></div></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <section><details><summary>Настройка шаблона (группы счетов, название, удаление)</summary><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups" onchange="stLoadClients()"></label>
@@ -1134,6 +1157,7 @@ const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR
 document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
+async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');e.textContent='Загрузок: '+x.rows.length;document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th></tr>'+x.rows.map(r=>'<tr><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td></tr>').join('')+'</table>'}catch(err){e.className='error';e.textContent=err.message}}
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
@@ -1347,6 +1371,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     ))
                 elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
                     payload = nbkr_files(str(data.get("folder", "")))
+                elif path == "/api/nbkr-portal-uploads":  # только чтение: последние загрузки на портале
+                    payload = nbkr_portal_uploads()
                 elif path == "/api/nbkr-portal-capture":
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
