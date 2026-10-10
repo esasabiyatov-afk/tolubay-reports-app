@@ -42,6 +42,7 @@ APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path
 TEMPLATES_FILE = APP_DIR / "templates.json"
 PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
 STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
+TOPUP_CASHIERS_FILE = APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры пополнений — за всё время, общие для всех
 
 
 def prune_memorial_orders(folder: Path) -> None:
@@ -405,6 +406,28 @@ class ReportService:
             skip_vu=skip_vu,
             overwrite=overwrite,
         )
+
+    def topup_saved(self) -> dict[str, list[list[str]]]:
+        """Ранее выбранные кассиры по филиалам (последний — первым)."""
+        try:
+            data = json.loads(TOPUP_CASHIERS_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return {str(k): [[str(x[0]), str(x[1])] for x in v if isinstance(x, list) and len(x) == 2]
+                for k, v in data.items() if isinstance(v, list)} if isinstance(data, dict) else {}
+
+    def topup_remember(self, branch: str, cashier_id: str, text: str) -> dict[str, list[list[str]]]:
+        """Запомнить выбранного кассира (в начало списка филиала). Пишем через временный файл — без порчи при сбое."""
+        branch, cashier_id, text = branch.strip(), cashier_id.strip(), text.strip()
+        if not branch or not cashier_id.isdigit() or not text:
+            raise ValueError("Не выбран кассир")
+        with self.lock:
+            data = self.topup_saved()
+            data[branch] = [[cashier_id, text], *[x for x in data.get(branch, []) if x[0] != cashier_id]][:300]
+            tmp = TOPUP_CASHIERS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, TOPUP_CASHIERS_FILE)
+            return data
 
     def _personal_client(self, login: str, password: str) -> TolubayClient:
         """Вход в ЛИЧНЫЙ аккаунт АБС для одного «Провести». Подключение и пароль нигде не сохраняются."""
@@ -881,7 +904,10 @@ details>summary{cursor:pointer;color:#56616f}
 .tp-small{font-size:11px;padding:2px 8px}.tp-day{font-size:17px;font-weight:700;margin:0 0 8px;color:#17212b}
 #tp_branches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:6px 0}
 .tp-br{border:1px solid #d6dce5;border-radius:6px;padding:8px 10px}.tp-br h2{margin:0 0 6px;font-size:15px}
-.tp-cash{display:flex;gap:6px}.tp-cash input{flex:1}.tp-cash button{width:auto}.tp-att{margin:4px 0 8px}
+.tp-cash{display:flex;gap:6px}.tp-cash button{width:auto}.tp-ac{position:relative;flex:1}.tp-ac input{width:100%}
+.tp-list{position:absolute;z-index:5;left:0;right:0;top:100%;background:#fff;border:1px solid #9aa7b8;border-radius:0 0 4px 4px;max-height:280px;overflow-y:auto;box-shadow:0 6px 18px rgba(0,0,0,.15)}.tp-list.hidden{display:none}
+.tp-li{padding:5px 8px;cursor:pointer}.tp-li:hover{background:#eef3fb}.tp-lh{font-size:11px;color:#56616f;padding:3px 8px;background:#f3f5f8}
+.tp-sel{margin:4px 0 8px;padding:5px 8px;border:1px solid #d6dce5;border-radius:4px;color:#8a94a3}.tp-sel.on{color:#17212b;font-weight:600;background:#e7f5ec;border-color:#187342}
 .tp-done{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:6px}.tp-done>div{border-top:1px solid #d6dce5;padding-top:4px}.tp-done button{margin-top:4px}
 .tp-curs label{display:flex;align-items:center;gap:8px;margin:3px 0}.tp-curs span{width:38px;font-weight:600}.tp-curs input{flex:1;max-width:220px;text-align:right}
 .tp{border-collapse:collapse;margin:6px 0}.tp td,.tp th{border:1px solid #d6dce5;padding:3px 6px;text-align:left}.tp td.n{text-align:right;white-space:nowrap}.tp tr.dup td{background:#fdecea}.run select{width:auto;min-width:300px}.run button{padding:6px 16px;font-size:13px}
@@ -966,22 +992,28 @@ async function stSave(){try{let n=v('st_name');let x=await api('/api/statements-
 async function stDelete(){let n=v('st_tpl');if(!n||!confirm('Удалить шаблон «'+n+'»?'))return;try{let x=await api('/api/statements-template-delete',{name:n});stTemplates=x.templates;stFillTemplates();stMsg('Шаблон удалён','ok')}catch(e){stMsg(e.message,'error')}}
 async function stRun(preview){let p=v('st_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{stMsg(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/statements-run',{date:v('st_date'),clients:stChosen(),printer:p,preview,transfer_groups:v('st_tgroups').split(/[,;\s]+/).filter(Boolean),month:v('st_month')});if(!x.pages){if(w)w.close();stMsg(x.message,'note');return}let t=(preview?'Собрано':'Отправлено на печать')+': '+x.pages+' стр. (клиентов: '+x.clients+'; выписок '+x.statements+(x.monthly?', за месяц '+x.monthly:'')+', платёжек '+(x.payments+x.internal)+')'+(x.notes&&x.notes.length?'. Не напечатано: '+x.notes.join('; '):'');stMsg(t,x.notes&&x.notes.length?'error':'ok');if(x.quiet.length){let d=document.createElement('details'),s=document.createElement('summary');s.textContent='Без движения: '+x.quiet.length;d.append(s,document.createTextNode(x.quiet.join(', ')));d.style.color='#667';document.getElementById('st_result').append(' ',d)}if(w)w.location='/statements-preview.pdf?'+Date.now()}catch(e){if(w)w.close();stMsg(e.message,'error')}}
 const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR=[['FTZ','ФТЗ'],['BF','БФ']];
-document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><input id="tp_q_'+k+'" placeholder="Кассир: фамилия и имя" onkeydown="if(event.key===\'Enter\')tpFind(\''+k+'\')"><button onclick="tpFind(\''+k+'\')">Найти</button></div><select id="tp_att_'+k+'" class="tp-att" onchange="tpRemember(this.id.slice(7))"><option value="">— кассир не выбран —</option></select><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
+document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
 function tpInfo(t,c='note'){let e=document.getElementById('tp_info');e.className=c;e.textContent=t}
 function tpSetDay(d){if(d)document.getElementById('tp_day').textContent=d}
 async function tpDayLoad(){try{let x=await api('/api/topup-day');tpSetDay(x.day)}catch(e){document.getElementById('tp_day').textContent='не загрузился'}}
-document.getElementById('tp_branches').addEventListener('input',()=>{let p=document.getElementById('tp_post');if(p){p.remove();window.__tpPrev=null;tpInfo('Поля поменялись — нажмите «Проверить» ещё раз')}});
+document.getElementById('tp_branches').addEventListener('input',ev=>{if(ev.target.id.startsWith('tp_q_'))return;let p=document.getElementById('tp_post');if(p){p.remove();window.__tpPrev=null;tpInfo('Поля поменялись — нажмите «Проверить» ещё раз')}});
 function tpClear(){window.__tpPrev=null;document.getElementById('tp_result').innerHTML='';for(const [k] of TP_BR)document.getElementById('tp_br_'+k).innerHTML='';tpInfo('')}
 function tpKindChanged(){tpClear();document.getElementById('tp_kind_box').classList.toggle('ks',v('tp_kind')==='ks')}
-function tpSaved(k){try{return JSON.parse(localStorage.getItem('tp_cash_'+k)||'[]')}catch(e){return[]}}
-function tpRemember(k){let s=document.getElementById('tp_att_'+k),o=s.options[s.selectedIndex];if(!s.value)return;let list=[[s.value,o.text],...tpSaved(k).filter(x=>x[0]!==s.value)].slice(0,15);try{localStorage.setItem('tp_cash_'+k,JSON.stringify(list))}catch(e){}}
-function tpFillSaved(k,found){let s=document.getElementById('tp_att_'+k),keep=s.value,saved=tpSaved(k);s.innerHTML='';s.add(new Option(found?(found.length?'— найдено: '+found.length+' —':'— никого не нашлось —'):'— выберите кассира —',''));(found||[]).forEach(c=>s.add(new Option(c[1],c[0])));let rest=saved.filter(x=>!(found||[]).some(c=>c[0]===x[0]));if(rest.length){let g=document.createElement('optgroup');g.label='Ранее выбранные';rest.forEach(x=>g.append(new Option(x[1],x[0])));s.append(g)}s.value=keep&&[...s.options].some(o=>o.value===keep)?keep:''}
-for(const [k] of TP_BR){tpFillSaved(k);let last=tpSaved(k)[0];if(last)document.getElementById('tp_att_'+k).value=last[0]}
-try{for(const [k] of TP_BR){let old=JSON.parse(localStorage.getItem('tp_att_'+k)||'null');if(old&&!tpSaved(k).length){localStorage.setItem('tp_cash_'+k,JSON.stringify([old]));tpFillSaved(k);document.getElementById('tp_att_'+k).value=old[0]}}}catch(e){}
-function tpAddCashier(k,id,text){let s=document.getElementById('tp_att_'+k);if(![...s.options].some(o=>o.value===id))s.add(new Option(text,id))}
-async function tpFind(k){let s=document.getElementById('tp_att_'+k);try{tpInfo('Ищу кассира…');let x=await api('/api/topup-cashiers',{surname:v('tp_q_'+k)});tpFillSaved(k,x.cashiers.map(c=>[c.id,c.name+(c.birth?', '+c.birth:'')+' (код '+c.id+')']));if(x.cashiers.length===1){s.value=x.cashiers[0].id;tpRemember(k)}tpInfo('')}catch(e){tpInfo(e.message,'error')}}
+window.__tpFound={};window.__tpExtra={};window.__tpTimer={};window.__tpSavedAll={};
+function tpSaved(k){return window.__tpSavedAll[k]||[]}
+function tpRemember(k,id,text){window.__tpSavedAll[k]=[[id,text],...tpSaved(k).filter(x=>x[0]!==id)];api('/api/topup-remember',{branch:k,id,text}).then(x=>{window.__tpSavedAll=x.saved}).catch(e=>tpInfo('Кассир не запомнился: '+e.message,'error'))}
+function tpSavedLoad(){return window.__tpSavedP=window.__tpSavedP||tpSavedLoadOnce()}
+async function tpSavedLoadOnce(){try{let x=await api('/api/topup-saved');window.__tpSavedAll=x.saved;for(const [k] of TP_BR){let old=[];try{old=JSON.parse(localStorage.getItem('tp_cash_'+k)||'[]');let one=JSON.parse(localStorage.getItem('tp_att_'+k)||'null');if(one)old.push(one)}catch(e){}for(const o of old.reverse())if(!tpSaved(k).some(s=>s[0]===o[0])){let r=await api('/api/topup-remember',{branch:k,id:o[0],text:o[1]});window.__tpSavedAll=r.saved}try{localStorage.removeItem('tp_cash_'+k);localStorage.removeItem('tp_att_'+k)}catch(e){}let last=tpSaved(k)[0];if(last&&!v('tp_att_'+k))tpShowSel(k,last[0],last[1])}}catch(e){window.__tpSavedP=null}}
+function tpShowSel(k,id,text){document.getElementById('tp_att_'+k).value=id||'';let s=document.getElementById('tp_sel_'+k);s.textContent=id?text:'— кассир не выбран —';s.classList.toggle('on',!!id)}
+function tpPick(k,id,text){let changed=v('tp_att_'+k)!==id;tpShowSel(k,id,text);tpRemember(k,id,text);document.getElementById('tp_q_'+k).value='';document.getElementById('tp_list_'+k).classList.add('hidden');if(changed)document.getElementById('tp_att_'+k).dispatchEvent(new Event('input',{bubbles:true}))}
+function tpRenderList(k){let box=document.getElementById('tp_list_'+k),found=window.__tpFound[k],seen=new Set(),h='',group=(title,items)=>{items=items.filter(x=>!seen.has(x[0]));items.forEach(x=>seen.add(x[0]));if(!items.length)return;h+='<div class="tp-lh">'+title+'</div>'+items.map(x=>'<div class="tp-li" data-id="'+esc(x[0])+'">'+esc(x[1])+'</div>').join('')};if(found)group(found.length?'Найдено':'Никого не нашлось',found);group('Кассир филиала',window.__tpExtra[k]||[]);group('Ранее выбранные',tpSaved(k));if(found&&!found.length&&!h)h='<div class="tp-lh">Никого не нашлось</div>';box.innerHTML=h;box.querySelectorAll('.tp-li').forEach(el=>el.onmousedown=e=>{e.preventDefault();tpPick(k,el.dataset.id,el.textContent)});box.classList.toggle('hidden',!h)}
+function tpOpenList(k){if(!v('tp_q_'+k))window.__tpFound[k]=null;tpRenderList(k)}
+function tpType(k){clearTimeout(window.__tpTimer[k]);let t=v('tp_q_'+k);if(t.length<3){window.__tpFound[k]=null;tpRenderList(k);return}window.__tpTimer[k]=setTimeout(()=>tpFind(k),400)}
+for(const [k] of TP_BR){document.getElementById('tp_q_'+k).addEventListener('blur',()=>setTimeout(()=>document.getElementById('tp_list_'+k).classList.add('hidden'),150))}
+function tpAddCashier(k,id,text){let x=window.__tpExtra[k]=window.__tpExtra[k]||[];if(!x.some(c=>c[0]===id))x.push([id,text])}
+async function tpFind(k){let t=v('tp_q_'+k);if(t.length<2){tpRenderList(k);return}try{let x=await api('/api/topup-cashiers',{surname:t});if(v('tp_q_'+k)!==t)return;window.__tpFound[k]=x.cashiers.map(c=>[c.id,c.name+(c.birth?', '+c.birth:'')+' (код '+c.id+')']);tpRenderList(k)}catch(e){tpInfo(e.message,'error')}}
 function tpBody(){return{kind:v('tp_kind'),branches:TP_BR.map(([k,n])=>{let amounts={};for(const [c] of TP_CUR){let x=v('tp_'+k+'_'+c);if(x)amounts[c]=x}return{branch:n,attorney:v('tp_att_'+k),amounts}})}}
 async function tpBranch(){tpClear();try{tpInfo('Смотрю опердневник…');let x=await api('/api/topup-branch',{kind:v('tp_kind')});window.__tpBranch=x.branches;let op=v('tp_kind')==='ok'?'о/к':'к/с';for(const [k,n] of TP_BR){let b=x.branches[n],ok=v('tp_kind')==='ok',line=s=>'<div>'+s+'</div>',fil=b.postings.map(p=>line(p.time+' '+tpCur(p.currency)+' <b>'+tpFmt(p.amount)+'</b>'+(p.attorney_name?' (кассир '+esc(p.attorney_name)+')':''))).join(''),go=b.head.map(p=>line(p.time+' '+tpCur(p.currency)+' <b>'+tpFmt(p.amount)+'</b> ('+esc(p.user)+')')).join('');let left='<div><b>Провёл ГО «'+op+' '+n+'»</b>'+(go||line('пока ничего'))+'</div>',right='<div><b>Провёл филиал'+(ok?' (после ГО)':'')+'</b>'+(fil||line(ok?'филиал проводит о/к после ГО — суммы берите из распоряжения':'пока ничего'))+(!ok&&fil?'<button class="tp-small" onclick="tpTake(\''+k+'\')">Взять эти суммы</button>':'')+'</div>';document.getElementById('tp_br_'+k).innerHTML='<div class="tp-done">'+left+right+'</div>';for(const p of b.postings)if(p.attorney_id&&p.attorney_name)tpAddCashier(k,String(p.attorney_id),p.attorney_name+' (код '+p.attorney_id+', кассир филиала)')}tpSetDay(x.day);tpInfo('')}catch(e){tpInfo(e.message,'error')}}
 function tpTake(k){let n=(TP_BR.find(x=>x[0]===k)||[])[1],sums={};for(const p of ((window.__tpBranch||{})[n]||{}).postings||[])sums[p.currency]=(sums[p.currency]||0)+Number(p.amount);for(const [c] of TP_CUR)document.getElementById('tp_'+k+'_'+c).value=sums[c]?sums[c].toFixed(2):'';tpInfo(n+': суммы взяты из проводок филиала. Кассира выберите сами.')}
@@ -992,7 +1024,7 @@ function tpLoginCancel(){let p=document.getElementById('tp_pw');p.value='';windo
 async function tpPostWithLogin(ev){ev.preventDefault();let run=window.__tpRun,pw=document.getElementById('tp_pw'),login=v('tp_lg'),password=pw.value;pw.value='';document.getElementById('tp_login_box').classList.add('hidden');window.__tpRun=null;if(!run)return;try{localStorage.setItem('tp_login',login)}catch(e){}let {pr,printer,doPrint}=run,go=document.getElementById('tp_go');go.disabled=true;go.textContent='Провожу…';tpInfo('Вход под '+login+' и проведение по одной, не закрывайте страницу…');try{let x=await api('/api/topup-post',{...pr.body,signature:pr.signature,print:doPrint,printer,login,password});window.__tpPrev=null;tpShowResults(x,printer)}catch(e){tpInfo(e.message,'error');go.disabled=false;go.textContent='Провести ещё раз (вход)'}finally{password=''}}
 function tpShowResults(x,printer){let ok=x.results.filter(r=>r.ok),bad=x.results.find(r=>r.error),h='<h2>Результат ('+x.day+')</h2><table class="tp"><tr><th>Филиал</th><th>Валюта</th><th>Сумма</th><th>№ проводки</th><th>№ док.</th><th>Исполнитель</th><th>Итог</th><th>'+esc(x.order)+'</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.branch)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td>'+(r.position||'')+'</td><td>'+esc(r.document||'')+'</td><td>'+esc(r.user||'')+'</td><td>'+(r.ok?'<span class="ok">проведена, сверена</span>':'<span class="error">'+esc(r.error)+'</span>')+'</td><td>'+(r.printed?'напечатан':r.print_error?'<span class="error">'+esc(r.print_error)+'</span>':r.pdf?'сохранён':'')+'</td></tr>').join('')+'</table>';let rest=window.__tpLast=x.results.length;if(ok.length)h+='<button onclick="tpReprint()">Напечатать ордера ещё раз</button>';document.getElementById('tp_result').innerHTML=h;window.__tpDone={day:x.day,positions:ok.map(r=>r.position),kind:v('tp_kind'),printer};tpInfo(bad?'Проведено: '+ok.length+'. Остановлено на ошибке — остальные не проводились.':'Проведено и сверено: '+ok.length+'.',bad?'error':'ok')}
 async function tpReprint(){let d=window.__tpDone;if(!d)return;try{tpInfo('Печатаю…');let x=await api('/api/topup-print',d);tpInfo('Напечатано ордеров: '+x.printed,'ok')}catch(e){tpInfo(e.message,'error')}}
-function showTab(n){if(n==='statements')stInit();if(n==='topup')tpDayLoad();for(const t of ['memorial','passive','statements','topup']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function showTab(n){if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}for(const t of ['memorial','passive','statements','topup']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -1168,6 +1200,11 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
                     form = service.with_relogin(lambda: service.require_client().transaction_form())
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}
+                elif path == "/api/topup-saved":
+                    payload = {"saved": service.topup_saved()}
+                elif path == "/api/topup-remember":
+                    payload = {"saved": service.topup_remember(str(data.get("branch", "")), str(data.get("id", "")),
+                                                               str(data.get("text", "")))}
                 elif path == "/api/topup-cashiers":
                     payload = {"cashiers": service.with_relogin(lambda: service.topup_cashiers(str(data.get("surname", ""))))}
                 elif path == "/api/topup-branch":
