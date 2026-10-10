@@ -346,14 +346,15 @@ def _worker_main(argv: list[str]) -> None:
     print(json.dumps(result, ensure_ascii=False))
 
 
-def print_pdf(pdf: Path, printer: str, work: Path) -> None:
-    """Печать без Excel и без программы для PDF: страницы рисуются в картинки 300 dpi и уходят на принтер."""
+def print_pdf(pdf: Path, printer: str, work: Path, *, actual_size: bool = False) -> None:
+    """Печать без Excel и без программы для PDF: страницы рисуются в картинки 300 dpi и уходят на принтер.
+    По умолчанию лист вписывается в печатную область принтера; actual_size — 100% (кассовые ордера пополнений)."""
     images = _worker("render", str(pdf), str(work))
     listing = work / "pages.txt"
     listing.write_text("\n".join(images), encoding="utf-8")
     completed = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PRINT_SCRIPT),
-         "-List", str(listing), "-Printer", printer, "-Title", pdf.stem],
+         "-List", str(listing), "-Printer", printer, "-Title", pdf.stem, *(["-ActualDpi", "300"] if actual_size else [])],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
     )

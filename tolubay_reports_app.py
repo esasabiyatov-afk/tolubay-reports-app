@@ -530,7 +530,7 @@ class ReportService:
                     item["pdf"] = str(pdf)
                     if print_orders:
                         with tempfile.TemporaryDirectory() as work:
-                            print_pdf(pdf, printer, Path(work))
+                            print_pdf(pdf, printer, Path(work), actual_size=True)  # ордера — 100%, как «По умолчанию» в Chrome
                         item["printed"] = True
                 except Exception as exc:  # проводка уже есть — печать можно повторить
                     item["print_error"] = str(exc)
@@ -551,7 +551,7 @@ class ReportService:
                 raise ValueError(f"Проводка {position} за {day} не найдена")
             pdf = client.transaction_document_pdf(found[0], out_dir, kinds=(order,))
             with tempfile.TemporaryDirectory() as work:
-                print_pdf(pdf, printer, Path(work))
+                print_pdf(pdf, printer, Path(work), actual_size=True)  # ордера — 100%, как «По умолчанию» в Chrome
             printed += 1
         return {"printed": printed}
 
