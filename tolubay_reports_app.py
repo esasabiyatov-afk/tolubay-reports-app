@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -266,6 +267,8 @@ def nbkr_job(job_id: str) -> dict[str, Any]:
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
     recovered = False
+    me = Path(__file__)
+    version = me.stat().st_mtime
     while True:
         time.sleep(NBKR_HEARTBEAT)
         try:
@@ -273,6 +276,14 @@ def nbkr_worker(presence: "Presence") -> None:
                 presence.keep_alive = False
                 continue
             presence.keep_alive = True  # ПК подписи: приложение не закрывается вместе со страницей
+            if me.stat().st_mtime != version and not NBKR_LOCK.locked() and not presence.busy:
+                # на сервер выложена новая версия — перезапускаемся сами (старый процесс уходит, новый стартует через 3 с)
+                print(f"--- новая версия, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
+                utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
+                args = " ".join(f'"{a}"' for a in [sys.executable, *utf8, *sys.argv] if a)
+                subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & start "" {args} --no-browser',
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                os._exit(0)
             NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
             if not recovered:  # задания, прерванные выключением/перезапуском, — снова в очередь
                 for w in NBKR_QUEUE_DIR.glob("*.work.json"):
@@ -299,6 +310,8 @@ def nbkr_worker(presence: "Presence") -> None:
                         res = nbkr_portal_uploads()
                     elif kind == "find":  # поиск отчётов по имени в загрузках портала за ~2 месяца (только чтение)
                         res = nbkr_portal_find([str(n) for n in info.get("files") or []])
+                    elif kind == "fetch":  # принятые порталом, но не в архиве — скачать в архив
+                        res = nbkr_portal_fetch([str(n) for n in info.get("files") or []])
                     else:
                         res = nbkr_sign_and_send([str(n) for n in info.get("files") or []]
                                                  + nbkr_take_archived([str(r) for r in info.get("archived") or []]),
@@ -458,6 +471,40 @@ def nbkr_portal_uploads() -> dict[str, Any]:
     return {"rows": [r for r in rows if recent(r)], "not_sent": sorted(not_sent, key=lambda x: x["file"])}
 
 
+def nbkr_save_to_archive(name: str, data: bytes, archive: Path) -> Path:
+    from automation_hub.nbkr_reports import archive_folder
+
+    target = archive_folder(archive, name) / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+    return target
+
+
+def nbkr_portal_fetch(names: list[str]) -> dict[str, Any]:
+    """Скачать с портала принятые («Импортирован») файлы, которых нет в архиве, — прямо в архив. Существующие не трогаем."""
+    from automation_hub.nbkr_portal import IMPORTED, Portal
+    from automation_hub.nbkr_reports import archive_folder
+
+    portal = Portal()
+    portal.login()
+    rows = portal.history(6)
+    archive = nbkr_archive()
+    out = {}
+    for name in names:
+        target = archive_folder(archive, name) / name
+        ok = [u for u in rows if u.get("fileName") == name and str(u.get("status")) == IMPORTED]
+        if target.is_file():
+            out[name] = f"уже в архиве: {target}"
+        elif not ok:
+            out[name] = "на портале нет принятого файла с таким именем"
+        else:
+            row = max(ok, key=lambda u: u.get("id", 0))
+            out[name] = f"скачан с портала (принят {row.get('uploadedTimeString', '')}) → {nbkr_save_to_archive(name, portal.download(row.get('id')), archive)}"
+    return {"fetched": out}
+
+
 def nbkr_portal_find(names: list[str]) -> dict[str, Any]:
     """Какие из этих файлов есть в загрузках портала (за ~2 месяца) и с каким статусом — только чтение."""
     from automation_hub.nbkr_portal import Portal, status_name
@@ -538,9 +585,15 @@ def nbkr_send(names: list[Any], force: bool = False) -> dict[str, Any]:
                     kept = archive_folder(archive, f.name) / f.name
                     if kept.is_file():  # в архиве уже лежит отправленный — его не трогаем, копию убираем
                         f.unlink()
-                        r["archived"] = str(kept)
                     else:
-                        r["archived"] = str(move_to_archive(f, archive))
+                        try:  # в архив — тот самый файл, что принял Нацбанк (с портала), а не сформированный заново
+                            nbkr_save_to_archive(f.name, portal.download(prev.get("id")), archive)
+                            f.unlink()
+                            r["details"] += "; в архив скачан файл с портала"
+                        except Exception as exc:  # noqa: BLE001
+                            move_to_archive(f, archive)
+                            r["details"] += f"; с портала не скачался ({exc}) — в архив положен сформированный"
+                    r["archived"] = str(kept)
                     r["details"] += "; в архиве: " + r["archived"]
                 except Exception as exc:  # noqa: BLE001
                     r["details"] += f"; в архив не перенесён: {exc}"

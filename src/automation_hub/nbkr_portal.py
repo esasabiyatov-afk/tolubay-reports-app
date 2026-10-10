@@ -99,6 +99,13 @@ class Portal:
     def import_status(self, file_id: Any, kind: Any) -> Any:
         return self._json(f"uploadFile/importStatus/{file_id}/{kind}")
 
+    def download(self, file_id: Any) -> bytes:
+        """Загруженный файл как на портале по нажатию на название (uploadFile/download/<id>) — только чтение."""
+        final, data = self._open(f"{API}uploadFile/download/{int(file_id)}?locale=ru_RU", timeout=120)
+        if "/public/login" in final or not data.startswith(b"PK"):
+            raise PortalError("Портал не отдал файл")
+        return data
+
     def upload(self, name: str, data: bytes) -> bytes:
         """Как кнопка «Загрузить файл»: тело — сам файл, имя — в X-File-Name. Одна попытка, без повторов."""
         final, raw = self._open(API + "uploadFile", data, {"Content-Type": "application/octet-stream", "X-File-Name": name},
