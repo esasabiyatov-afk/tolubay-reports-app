@@ -45,6 +45,61 @@ STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и ша�
 TOPUP_CASHIERS_FILE = APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры: с кем прошёл полный цикл проводок
 TOPUP_BRANCH_KEYS = {"ФТЗ": "FTZ", "БФ": "BF"}  # ключи филиалов на странице
 TOPUP_ORDERS_DIR = APP_DIR / "ready-reports" / "кассовые ордера"  # PDF ордеров пополнений — хранятся сутки
+NBKR_DEFAULT_DIR = Path.home() / "Downloads"  # отчёты для Нацбанка из АБС — на ПК подписи лежат в «Загрузках»
+NBKR_SIGNED_SUBDIR = "Подписанные"  # подписанные копии с тем же именем — их и загружаем на портал
+NBKR_LOCK = threading.Lock()  # «Подписать» — один запуск за раз
+
+
+def nbkr_folder(folder: str) -> Path:
+    path = Path(folder.strip() or NBKR_DEFAULT_DIR)
+    if not path.is_dir():
+        raise ValueError(f"Нет папки {path}")
+    return path
+
+
+def nbkr_files(folder: str) -> dict[str, Any]:
+    """Отчёты для Нацбанка (R….BNK….xlsx) за последнюю неделю: новые сверху, с отметкой о подписи."""
+    from automation_hub.nbkr_sign import is_signed
+
+    path = nbkr_folder(folder)
+    signed_dir = path / NBKR_SIGNED_SUBDIR
+    limit = time.time() - 7 * 86400
+    files = []
+    for f in path.glob("R*.BNK.*.xlsx"):
+        stat = f.stat()
+        if stat.st_mtime < limit:
+            continue
+        copy = signed_dir / f.name
+        try:
+            signed = (copy.is_file() and is_signed(copy)) or is_signed(f)
+        except Exception:  # noqa: BLE001 — не книга Excel / открыт: покажем, подписать не дадим
+            signed = None
+        files.append({"name": f.name, "time": datetime.fromtimestamp(stat.st_mtime).strftime("%d.%m.%Y %H:%M"),
+                      "mtime": stat.st_mtime, "signed": signed})
+    files.sort(key=lambda x: -x["mtime"])
+    return {"folder": str(path), "signed_folder": str(signed_dir), "files": files}
+
+
+def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
+    from automation_hub.nbkr_sign import sign_files
+
+    path = nbkr_folder(folder)
+    chosen = []
+    for name in names:
+        f = path / str(name)
+        if f.parent != path or not f.is_file() or not f.name.lower().endswith(".xlsx"):
+            raise ValueError(f"Нет файла {name}")
+        chosen.append(f)
+    if not chosen:
+        raise ValueError("Отметьте отчёты для подписи")
+    if not NBKR_LOCK.acquire(blocking=False):
+        raise ValueError("Подпись уже идёт — дождитесь окончания")
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            results = sign_files(chosen, path / NBKR_SIGNED_SUBDIR, Path(work))
+    finally:
+        NBKR_LOCK.release()
+    return {"results": results, "signed_folder": str(path / NBKR_SIGNED_SUBDIR)}
 
 
 def prune_memorial_orders(folder: Path, pattern: str = "Сводный мемориальный ордер*.xls*") -> None:
@@ -927,13 +982,17 @@ details>summary{cursor:pointer;color:#56616f}
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button></div>
+<div class="tabs"><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button></div>
 <div id="tp_login_box" class="modal hidden"><form onsubmit="tpPostWithLogin(event)" autocomplete="off"><h2>Вход для проведения</h2><p id="tp_login_msg" class="note"></p><label>Ваш логин АБС<input id="tp_lg" autocomplete="off"></label><label>Пароль<input id="tp_pw" type="password" autocomplete="new-password"></label><button><b>Войти и провести</b></button> <button type="button" onclick="tpLoginCancel()">Отмена</button></form></div>
 <div id="tab_topup" class="hidden"><section class="run"><div class="tp-day">Опердень АБС: <span id="tp_day">…</span></div><div class="row"><div id="tp_kind_box" class="tp-kind"><b>Операция:</b><select id="tp_kind" onchange="tpKindChanged()"><option value="ok">Пополнение о/к — ВЫДАЧА из кассы ГО</option><option value="ks">Пополнение к/с — ПРИЁМ в кассу ГО</option></select></div><button class="tp-small" onclick="tpBranch()" title="Что филиалы и ГО уже провели за опердень">Проводки филиалов</button></div>
 <div id="tp_branches"></div>
 <div class="row" style="margin-top:6px"><button onclick="tpPreview()"><b>Проверить</b></button></div>
 <div id="tp_info" class="note"></div><div id="tp_result"></div>
 <p class="note">Сначала «Проверить» — затем появится кнопка «Провести». Проводки уходят по одной; после каждой — сверка с опердневником и кассовый ордер.</p></section></div>
+<div id="tab_nbkr" class="hidden"><section class="run"><div class="row"><label style="flex:1">Папка с отчётами из АБС<input id="nb_folder" onchange="nbLoad()"></label><button onclick="nbLoad()">Обновить</button></div>
+<div id="nb_files"></div>
+<div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
+<div id="nb_info" class="note"></div><div id="nb_result"></div></section></div>
 <div id="tab_statements" class="hidden"><section class="run"><div class="row"><b>Шаблон:</b><select id="st_tpl" onchange="stPickTemplate()"></select><label>Дата<input id="st_date" style="width:110px" onchange="stDateChanged()"></label><label title="В последний рабочий день месяца (пн–пт) текущий месяц выбирается сам">Выписки за месяц<select id="st_month" style="min-width:150px"></select></label><label>Принтер<select id="st_printer"></select></label><button onclick="stRun(false)"><b>Получить выписки</b></button><button onclick="stRun(true)">Просмотр без печати</button></div><div id="st_result" class="note"></div></section>
 <section><details><summary>Настройка шаблона (группы счетов, название, удаление)</summary><label>Балансовые группы юр. лиц (через запятую)<input id="st_groups" onchange="stLoadClients()"></label>
 <label>Группы счетов клиентов для переводов (счёт-корреспондент в справке)<input id="st_tgroups"></label>
@@ -1008,6 +1067,16 @@ const TP_CUR=[[417,'KGS'],[840,'USD'],[978,'EUR'],[643,'RUB'],[398,'KZT']],TP_BR
 document.getElementById('tp_branches').innerHTML=TP_BR.map(([k,n])=>'<div class="tp-br"><h2>'+n+'</h2><div class="tp-cash"><div class="tp-ac"><input id="tp_q_'+k+'" placeholder="Кассир: начните вводить фамилию" autocomplete="off" oninput="tpType(\''+k+'\')" onfocus="tpOpenList(\''+k+'\')" onkeydown="if(event.key===\'Enter\'){event.preventDefault();tpFind(\''+k+'\')}"><div id="tp_list_'+k+'" class="tp-list hidden"></div></div><button onclick="tpFind(\''+k+'\')">Найти</button></div><input type="hidden" id="tp_att_'+k+'"><div id="tp_sel_'+k+'" class="tp-sel">— кассир не выбран —</div><div class="tp-curs">'+TP_CUR.map(([c,s])=>'<label><span>'+s+'</span><input id="tp_'+k+'_'+c+'" inputmode="decimal"></label>').join('')+'</div><div id="tp_br_'+k+'" class="note"></div></div>').join('');
 const tpCur=id=>(TP_CUR.find(x=>x[0]===id)||[0,id])[1];
 const tpFmt=x=>Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
+function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
+function nbInit(){let f=document.getElementById('nb_folder');if(!f.value){try{f.value=localStorage.getItem('nb_folder')||''}catch(e){}}nbLoad()}
+async function nbLoad(){let f=v('nb_folder');try{let x=await api('/api/nbkr-files',{folder:f});document.getElementById('nb_folder').value=x.folder;try{localStorage.setItem('nb_folder',x.folder)}catch(e){}
+document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">За последнюю неделю отчётов R….BNK….xlsx в папке нет.</p>';
+nbInfo('Подписанные копии с тем же именем кладутся в: '+x.signed_folder)}catch(e){nbInfo(e.message,'error')}}
+async function nbSign(){let files=[...document.querySelectorAll('.nb_chk:checked')].map(c=>c.value);if(!files.length){nbInfo('Отметьте отчёты для подписи','error');return}
+nbInfo('Подписываю '+files.length+' — введите пароль флешки в окне eToken (оно может открыться за браузером)…');document.getElementById('nb_result').innerHTML='';
+try{let x=await api('/api/nbkr-sign',{folder:v('nb_folder'),files});let bad=x.results.filter(r=>!r.ok).length;
+document.getElementById('nb_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ подписан':'✖ '+esc(r.error))+'</td></tr>').join('')+'</table>';
+nbInfo(bad?'Не подписано: '+bad+'. Подписанные — в '+x.signed_folder:'Готово. Подписанные — в '+x.signed_folder,bad?'error':'ok');await nbLoad();if(bad)nbInfo('Не подписано: '+bad,'error')}catch(e){nbInfo(e.message,'error')}}
 function tpInfo(t,c='note'){let e=document.getElementById('tp_info');e.className=c;e.textContent=t}
 function tpSetDay(d){if(d)document.getElementById('tp_day').textContent=d}
 async function tpDayLoad(){try{let x=await api('/api/topup-day');tpSetDay(x.day)}catch(e){document.getElementById('tp_day').textContent='не загрузился'}}
@@ -1035,7 +1104,7 @@ function tpLoginCancel(){let p=document.getElementById('tp_pw');p.value='';windo
 async function tpPostWithLogin(ev){ev.preventDefault();let run=window.__tpRun,pw=document.getElementById('tp_pw'),login=v('tp_lg'),password=pw.value;pw.value='';document.getElementById('tp_login_box').classList.add('hidden');window.__tpRun=null;if(!run)return;try{localStorage.setItem('tp_login',login)}catch(e){}let {pr,printer,doPrint}=run,go=document.getElementById('tp_go');go.disabled=true;go.textContent='Провожу…';tpInfo('Вход под '+login+' и проведение по одной, не закрывайте страницу…');try{let x=await api('/api/topup-post',{...pr.body,signature:pr.signature,print:doPrint,printer,login,password});window.__tpPrev=null;tpShowResults(x,printer)}catch(e){tpInfo(e.message,'error');go.disabled=false;go.textContent='Провести ещё раз (вход)'}finally{password=''}}
 function tpShowResults(x,printer){if(x.saved)window.__tpSavedAll=x.saved;let ok=x.results.filter(r=>r.ok),bad=x.results.find(r=>r.error),h='<h2>Результат ('+x.day+')</h2><table class="tp"><tr><th>Филиал</th><th>Валюта</th><th>Сумма</th><th>№ проводки</th><th>№ док.</th><th>Исполнитель</th><th>Итог</th><th>'+esc(x.order)+'</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.branch)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td>'+(r.position||'')+'</td><td>'+esc(r.document||'')+'</td><td>'+esc(r.user||'')+'</td><td>'+(r.ok?'<span class="ok">проведена, сверена</span>':'<span class="error">'+esc(r.error)+'</span>')+'</td><td>'+(r.printed?'напечатан':r.print_error?'<span class="error">'+esc(r.print_error)+'</span>':r.pdf?'сохранён':'')+'</td></tr>').join('')+'</table>';let rest=window.__tpLast=x.results.length;if(ok.length)h+='<button onclick="tpReprint()">Напечатать ордера ещё раз</button>';document.getElementById('tp_result').innerHTML=h;window.__tpDone={day:x.day,positions:ok.map(r=>r.position),kind:v('tp_kind'),printer};tpInfo(bad?'Проведено: '+ok.length+'. Остановлено на ошибке — остальные не проводились.':'Проведено и сверено: '+ok.length+'.',bad?'error':'ok')}
 async function tpReprint(){let d=window.__tpDone;if(!d)return;try{tpInfo('Печатаю…');let x=await api('/api/topup-print',d);tpInfo('Напечатано ордеров: '+x.printed,'ok')}catch(e){tpInfo(e.message,'error')}}
-function showTab(n){if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}for(const t of ['memorial','passive','statements','topup']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function showTab(n){if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();for(const t of ['memorial','passive','statements','topup','nbkr']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -1208,6 +1277,10 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.with_relogin(lambda: service.run_passive_report(
                         str(data.get("date", "")), bool(data.get("no_vu", False)), bool(data.get("overwrite", False))
                     ))
+                elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
+                    payload = nbkr_files(str(data.get("folder", "")))
+                elif path == "/api/nbkr-sign":
+                    payload = nbkr_sign_files(str(data.get("folder", "")), list(data.get("files") or []))
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
                     form = service.with_relogin(lambda: service.require_client().transaction_form())
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}

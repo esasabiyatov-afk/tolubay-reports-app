@@ -73,7 +73,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README_release.txt') -Destinati
 
 # 5. Проверка: все модули импортируются встроенным Python
 $checkFile = Join-Path $env:TEMP 'tolubay_release_check.py'
-$checkCode = "import sys`nsys.path.insert(0, r'$out\app\src')`nimport openpyxl, xlrd, pymupdf as fitz, automation_hub.passive_run, automation_hub.passive_safe, automation_hub.statements`nd = fitz.open(); d.new_page().insert_text((50, 50), 'ok'); assert d.tobytes()[:4] == b'%PDF'`nprint('modules OK', sys.version.split()[0])`n"
+$checkCode = "import sys`nsys.path.insert(0, r'$out\app\src')`nimport openpyxl, xlrd, pymupdf as fitz, automation_hub.passive_run, automation_hub.passive_safe, automation_hub.statements, automation_hub.nbkr_sign`nd = fitz.open(); d.new_page().insert_text((50, 50), 'ok'); assert d.tobytes()[:4] == b'%PDF'`nprint('modules OK', sys.version.split()[0])`n"
 [IO.File]::WriteAllText($checkFile, $checkCode, [Text.UTF8Encoding]::new($false))
 & "$out\runtime\python.exe" -X utf8 $checkFile
 if ($LASTEXITCODE) { throw 'Проверка модулей не прошла' }
