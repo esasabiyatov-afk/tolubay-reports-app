@@ -151,30 +151,38 @@ FIXES = {"4.9": fix_4_9, "15": fix_15}
 
 # ---------- план дат ----------
 
-def archive_dates(archive: Path, section: str) -> set[date]:
-    """Даты отчётов раздела, уже лежащих в архиве (по именам файлов), за текущий и прошлый год."""
-    found: set[date] = set()
+def archived_files(archive: Path, section: str) -> dict[date, Path]:
+    """Отчёты раздела в архиве (по именам файлов) за все годы: дата → файл. Копии «(заменён …)» не считаем."""
+    found: dict[date, Path] = {}
     kind, folder = SECTIONS[section][2]
     for year_dir in archive.glob("РБО 20*"):
         base = year_dir / kind / folder
         for f in base.rglob("*.xlsx") if base.is_dir() else []:
             d = name_date(f.name)
-            if d and section_of(f.name) == section:
-                found.add(d)
+            if d and section_of(f.name) == section and "(заменён" not in f.name:
+                found[d] = f
     return found
 
 
-def plan(opday: date, archive: Path, extra_done: set[tuple[str, date]] = frozenset()) -> dict[str, Any]:
-    """Что пора формировать. Ежедневные — дни после последнего в архиве до дня перед опер. днём АБС (не дальше 10 дней).
-    Еженедельные — последняя законченная неделя пн–вс, если её нет в архиве."""
-    last_closed = opday - timedelta(days=1)
-    done = archive_dates(archive, "1") | {d for s, d in extra_done if s == "1"}
-    start = max([d for d in done if d <= last_closed], default=last_closed - timedelta(days=1)) + timedelta(days=1)
-    start = max(start, last_closed - timedelta(days=9))
-    daily = [start + timedelta(days=i) for i in range((last_closed - start).days + 1)]
-    sunday = last_closed - timedelta(days=(last_closed.weekday() + 1) % 7)
+def archive_dates(archive: Path, section: str) -> set[date]:
+    return set(archived_files(archive, section))
+
+
+def last_ready_day(opday: date, today: date) -> date:
+    """Последний день, за который отчёт уже можно сдавать: до перехода АБС на этот день — нельзя, будущее — нельзя
+    (портал отказывает)."""
+    return min(opday - timedelta(days=1), today)
+
+
+def plan(opday: date, archive: Path, today: date) -> dict[str, Any]:
+    """Что не отправлено (нет в архиве). Ежедневные — пропуски за последние 10 дней по последний готовый день.
+    Еженедельные — последняя законченная неделя пн–вс (её воскресенье уже прошло), если её нет в архиве."""
+    last = last_ready_day(opday, today)
+    done = archive_dates(archive, "1")
+    daily = [last - timedelta(days=i) for i in range(9, -1, -1) if last - timedelta(days=i) not in done]
+    sunday = last - timedelta(days=(last.weekday() + 1) % 7)
     monday = sunday - timedelta(days=6)
-    weekly_done = sunday in (archive_dates(archive, "4.9") | {d for s, d in extra_done if s == "4.9"})
+    weekly_done = sunday in archive_dates(archive, "4.9")
     return {"daily": [d.strftime("%d.%m.%Y") for d in daily],
             "week": None if weekly_done else [monday.strftime("%d.%m.%Y"), sunday.strftime("%d.%m.%Y")]}
 
@@ -204,6 +212,9 @@ def move_to_archive(path: Path, archive: Path) -> Path:
     target_dir = archive_folder(archive, path.name)
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / path.name
+    if target.exists() and target.read_bytes() == path.read_bytes():  # это и был файл из архива — копия не нужна
+        path.unlink()
+        return target
     if target.exists():  # повторная отправка: прежний файл не теряем
         target.replace(target.with_name(f"{target.stem} (заменён {datetime.now():%d.%m %H-%M}){target.suffix}"))
     shutil.move(str(path), str(target))  # папка программы и архив — обычно один сервер, но не обязательно

@@ -59,20 +59,12 @@ def nbkr_archive() -> Path:
 
 
 def nbkr_plan(service: "ReportService") -> dict[str, Any]:
-    """Что пора формировать: по архиву, по уже сформированным в папке программы и по опер. дню АБС."""
+    """Что не отправлено: по архиву (там только принятые порталом) и опер. дню АБС; будущие даты не предлагаем."""
     from automation_hub import nbkr_reports
 
     form = service.with_relogin(lambda: service.require_client().transaction_form())
     opday = datetime.fromisoformat(form["date"][:19]).date()
-    pending = set()
-    for f in NBKR_SIGNED_DIR.glob("R*.BNK.*.xlsx") if NBKR_SIGNED_DIR.is_dir() else []:
-        section, day = nbkr_reports.section_of(f.name), nbkr_reports.name_date(f.name)
-        if section and day:
-            pending.add((section, day))
-    plan = nbkr_reports.plan(opday, nbkr_archive(), pending)
-    today = date.today()
-    if not plan["daily"] and today not in nbkr_reports.archive_dates(nbkr_archive(), "1"):
-        plan["daily"] = [today.strftime("%d.%m.%Y")]  # по умолчанию — сегодня (уже отправленный за сегодня не подставляем)
+    plan = nbkr_reports.plan(opday, nbkr_archive(), date.today())
     worker = None
     try:
         hb = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
@@ -82,7 +74,8 @@ def nbkr_plan(service: "ReportService") -> dict[str, Any]:
     return {"opday": opday.strftime("%d.%m.%Y"), "sign_pc": nbkr_is_sign_pc(), "worker": worker, **plan}
 
 
-def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
+def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | None,
+                  skip: set[tuple[str, date]] = frozenset()) -> dict[str, Any]:
     """Сформировать отчёты в АБС (только отчёты, ничего не меняет) в папку программы и сразу внести ручные правки."""
     from automation_hub import nbkr_reports
     from automation_hub.tolubay import ROOT
@@ -96,8 +89,12 @@ def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | 
         if d2 < d1 or (d2 - d1).days > 31:
             raise ValueError("Неверный период недели")
         jobs += [(s, d1, d2) for s in nbkr_reports.WEEKLY]
+    future = sorted({(d2 or d1) for _, d1, d2 in jobs if (d2 or d1) > date.today()})
+    if future:  # портал будущие даты не принимает
+        raise ValueError("Будущие даты Нацбанк не принимает: " + ", ".join(f"{d:%d.%m.%Y}" for d in future))
+    jobs = [j for j in jobs if (j[0], j[2] or j[1]) not in skip]
     if not jobs:
-        raise ValueError("Нечего формировать: укажите даты или неделю")
+        return {"results": []}
     if not NBKR_LOCK.acquire(blocking=False):
         raise ValueError("Подпись, отправка или формирование уже идёт — дождитесь окончания")
     results = []
@@ -146,20 +143,56 @@ def nbkr_sign_and_send(names: list[str]) -> dict[str, Any]:
     return out
 
 
-def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None) -> dict[str, Any]:
+def nbkr_take_archived(rels: list[str]) -> list[str]:
+    """Отчёты из архива (пути относительно архива) — копией в папку программы для отправки; после «Импортирован»
+    копия просто удаляется (в архиве тот же файл)."""
+    names = []
+    archive = nbkr_archive()
+    NBKR_SIGNED_DIR.mkdir(parents=True, exist_ok=True)
+    for rel in rels:
+        src = (archive / rel).resolve()
+        if archive.resolve() not in src.parents or not src.is_file():
+            continue
+        shutil.copy2(src, NBKR_SIGNED_DIR / src.name)  # время файла сохраняется — сверка с порталом по нему
+        names.append(src.name)
+    return names
+
+
+def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None, force: bool = False) -> dict[str, Any]:
     """Всё одной кнопкой: сформировать в АБС (с правками) → подписать → отправить → ждать статус → архив.
     На ПК подписи — сразу здесь; на других ПК — формируем здесь, а подпись и отправку отдаём ПК подписи заданием
     через папку программы на сервере (nbkr-queue)."""
+    from automation_hub import nbkr_reports
+
     if not daily and not week:
-        raise ValueError("Укажите даты или неделю — отправляются только отчёты, сформированные сейчас")
-    out: dict[str, Any] = {"generated": nbkr_generate(service, daily, week)["results"], "signed": [], "sent": []}
-    names = [r["file"] for r in out["generated"] if r.get("ok")]  # только сформированные в этот раз
-    if not names:
+        raise ValueError("Укажите даты или неделю — отправляются только отчёты за них")
+
+    def day(text: Any) -> date:
+        return datetime.strptime(str(text).strip(), "%d.%m.%Y").date()
+
+    wanted = [(s, day(d)) for d in daily if str(d).strip() for s in nbkr_reports.DAILY]
+    if week:
+        wanted += [(s, day(week[1])) for s in nbkr_reports.WEEKLY]
+    archive = nbkr_archive()
+    from_archive: dict[tuple[str, date], Path] = {}
+    if not force:  # уже в архиве — не формируем заново: берём файл оттуда (портал сам скажет, принят ли он)
+        for section, d in wanted:
+            f = nbkr_reports.archived_files(archive, section).get(d)
+            if f:
+                from_archive[(section, d)] = f
+    out: dict[str, Any] = {"generated": nbkr_generate(service, daily, week, set(from_archive))["results"],
+                           "signed": [], "sent": []}
+    for (section, d), f in from_archive.items():
+        out["generated"].append({"label": f"Раздел {section} за {d:%d.%m.%Y}", "file": f.name, "ok": True,
+                                 "note": "уже в архиве — не формирую, проверю на портале"})
+    names = [r["file"] for r in out["generated"] if r.get("ok") and not r.get("note", "").startswith("уже в архиве")]
+    rels = [str(f.relative_to(archive)) for f in from_archive.values()]
+    if not names and not rels:
         out["note"] = "Ничего не сформировалось — отправлять нечего"
     elif nbkr_is_sign_pc():
-        out.update(nbkr_sign_and_send(names))
+        out.update(nbkr_sign_and_send(names + nbkr_take_archived(rels)))
     else:
-        out["job"] = nbkr_enqueue("send", names)
+        out["job"] = nbkr_enqueue("send", names, rels)
     return out
 
 
@@ -198,10 +231,10 @@ def nbkr_is_sign_pc() -> bool:
     return found
 
 
-def nbkr_enqueue(kind: str = "send", files: list[str] | None = None) -> str:
+def nbkr_enqueue(kind: str = "send", files: list[str] | None = None, archived: list[str] | None = None) -> str:
     NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
-    data = {"id": job_id, "kind": kind, "files": files or [], "created": datetime.now().isoformat(timespec="seconds"),
+    data = {"id": job_id, "kind": kind, "files": files or [], "archived": archived or [], "created": datetime.now().isoformat(timespec="seconds"),
             "computer": os.environ.get("COMPUTERNAME", ""), "user": os.environ.get("USERNAME", "")}
     tmp = NBKR_QUEUE_DIR / f"{job_id}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -261,7 +294,8 @@ def nbkr_worker(presence: "Presence") -> None:
                 info = json.loads(work.read_text(encoding="utf-8"))
                 try:  # uploads — «Статусы на портале» (только чтение); иначе — подпись и отправка
                     res = (nbkr_portal_uploads() if info.get("kind") == "uploads"
-                           else nbkr_sign_and_send([str(n) for n in info.get("files") or []]))
+                           else nbkr_sign_and_send([str(n) for n in info.get("files") or []]
+                                                  + nbkr_take_archived([str(r) for r in info.get("archived") or []])))
                 except Exception as exc:  # noqa: BLE001 — ошибку отдаём на страницу заказавшего
                     res = {"error": str(exc), "signed": [], "sent": []}
                 res.update(id=info.get("id"), done=datetime.now().isoformat(timespec="seconds"),
@@ -1444,6 +1478,7 @@ details>summary{cursor:pointer;color:#56616f}
 <div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div id="nb_pc" class="note"></div>
 <div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="nb_week_on" style="width:auto">Еженедельные (4.9 и 15) за неделю</label><label>с<input id="nb_w1" style="width:100px"></label><label>по<input id="nb_w2" style="width:100px"></label></div>
+<div class="row"><label style="display:flex;align-items:center;gap:6px" title="Только если Нацбанк попросил переотправить исправленный отчёт"><input type="checkbox" id="nb_force" style="width:auto">Сформировать заново, даже если уже отправлен (переотправка)</label></div>
 <div class="row"><button onclick="nbAuto()" style="padding:8px 18px;font-size:14px"><b>Сформировать, подписать и отправить</b></button><span id="nb_auto_info" class="note">Даты подставлены сами — что ещё не в архиве. Правки 4.9 и 15, подпись, отправка, ожидание статуса и перенос в архив — автоматически.</span></div><div id="nb_auto_result"></div></section>
 <details><summary>По шагам (если что-то пошло не так)</summary>
 <section class="run"><div class="row"><button onclick="nbGenerate()">Только сформировать</button><span id="nb_gen_info" class="note"></span></div><div id="nb_gen_result"></div></section>
@@ -1535,9 +1570,9 @@ let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.r
 let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
 if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю — отправляются только отчёты за них';return}
-if(!confirm('Сформировать в АБС, подписать и отправить на портал Нацбанка?\n\nЕжедневные: '+(daily.join(', ')||'нет')+'\nЕженедельные: '+(week?week.join(' – '):'нет')+'\n\nПодписываются и отправляются только отчёты за эти даты.'))return;
+if(!confirm('Сформировать в АБС, подписать и отправить на портал Нацбанка?\n\nЕжедневные: '+(daily.join(', ')||'нет')+'\nЕженедельные: '+(week?week.join(' – '):'нет')+'\n\nПодписываются и отправляются только отчёты за эти даты. Уже отправленные — не повторно'+(document.getElementById('nb_force').checked?'\n\nВНИМАНИЕ: «Сформировать заново» — уже отправленные будут сформированы и отправлены ПОВТОРНО':'')))return;
 e.className='note';e.textContent='Формирую, подписываю (пароль флешки — из .env), отправляю и жду статусы… до нескольких минут';document.getElementById('nb_auto_result').innerHTML='';
-try{let x=await api('/api/nbkr-auto',{daily,week});if(x.job){let r=await nbWaitJob(x.job,e);x.signed=r.signed||[];x.sent=r.sent||[];if(r.error){x.signed.push({file:'ПК подписи '+(r.computer||''),error:r.error})}if(r.note)x.note=r.note}let h='<table class="tp">';
+try{let x=await api('/api/nbkr-auto',{daily,week,force:document.getElementById('nb_force').checked});document.getElementById('nb_force').checked=false;if(x.job){let r=await nbWaitJob(x.job,e);x.signed=r.signed||[];x.sent=r.sent||[];if(r.error){x.signed.push({file:'ПК подписи '+(r.computer||''),error:r.error})}if(r.note)x.note=r.note}let h='<table class="tp">';
 if(x.generated.length)h+='<tr><th colspan="3">Сформировано в АБС</th></tr>'+nbRows(x.generated,r=>r.ok,r=>r.ok?r.file:r.error,r=>r.note);
 if(x.signed.length)h+='<tr><th colspan="3">Подпись</th></tr>'+nbRows(x.signed,r=>r.ok,r=>r.ok?'подписан':r.error,r=>'');
 if(x.sent.length)h+='<tr><th colspan="3">Портал</th></tr>'+nbRows(x.sent,r=>r.ok,r=>r.status,r=>r.details||(r.archived?'в архиве: '+r.archived:''));if(x.note)h+='<tr><td colspan="3">'+esc(x.note)+'</td></tr>';
@@ -1769,7 +1804,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/nbkr-files":  # отчёты для Нацбанка в папке (АБС не нужна)
                     payload = nbkr_files("")
                 elif path == "/api/nbkr-auto":  # всё одной кнопкой (отправка на портал — после confirm на странице)
-                    payload = nbkr_auto(service, list(data.get("daily") or []), data.get("week") or None)
+                    payload = nbkr_auto(service, list(data.get("daily") or []), data.get("week") or None, bool(data.get("force")))
                 elif path == "/api/nbkr-job":  # состояние задания, отданного ПК подписи
                     payload = nbkr_job(str(data.get("id", "")))
                 elif path == "/api/nbkr-plan":  # что пора формировать (опер. день АБС + архив)
