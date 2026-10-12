@@ -23,6 +23,7 @@ WORK = Path(os.environ.get("LOCALAPPDATA", str(PROJECT))) / "TolubayClaudeRelay"
 STATE = WORK / "sessions.json"
 LOG = WORK / "relay.log"
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
+
 TIMEOUT = 2 * 3600
 KEEP_DAYS = 7
 

@@ -220,8 +220,14 @@
   выполняет `claude -p` в папке проекта (bypassPermissions), ход работы/итог — в outbox. Защиты кодом нет — решение заказчика.
 - «Чаты…»: relay раз в минуту выгружает 40 последних разговоров этого ПК (~/.claude/projects) в claude-chat\chats;
   разговор из приложения продолжается копией (--fork-session). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\relay.log.
-- Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте\r
-  (лента — WebBrowser/HTML). Браузер: claude -p --chrome (Claude in Chrome), снимки страниц — chrome --headless.\r
+- Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте
+  (лента — WebBrowser/HTML). Браузер: claude -p --chrome (Claude in Chrome), снимки страниц — chrome --headless.
+- Интернет для ПК без интернета (proxy.py, START_PROXY.bat, автозапуск): этот ПК (LAN 192.168.0.83) раздаёт интернет
+  прокси на 0.0.0.0:8080 (HTTP + CONNECT для HTTPS, пускает только 192.168/10/172.16-31). Chrome на ПК без интернета —
+  настройки прокси 192.168.0.83:8080. Один раз на этом ПК: ALLOW_INTERNET_FIREWALL.bat от администратора (правило
+  брандмауэра на порт 8080). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\proxy.log.
+- Вход relay: `claude auth login` (слетает со временем) ИЛИ токен на год `claude setup-token` →
+  CLAUDE_CODE_OAUTH_TOKEN в START_RELAY.bat (приоритет у токена).
 - После правки relay.py — перезапустить его; после правки chat.ps1 — скопировать на R:.
 
 ## Не проверено / открытые вопросы
