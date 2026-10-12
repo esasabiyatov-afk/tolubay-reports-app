@@ -58,14 +58,24 @@ def read_json(p, default):
 
 
 def write_json(p, data):
+    """Запись через .tmp; если файл сейчас читает окно на другом ПК (диск его держит) — повторить."""
     p = Path(p)
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    for i in range(20):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            time.sleep(0.1 + i * 0.05)
     os.replace(tmp, p)
 
 
 def heartbeat(busy=""):
-    write_json(SHARE / "host.json", {"time": time.time(), "pc": os.environ.get("COMPUTERNAME", ""), "busy": busy})
+    try:  # «на связи» — не повод ронять задание
+        write_json(SHARE / "host.json", {"time": time.time(), "pc": os.environ.get("COMPUTERNAME", ""), "busy": busy})
+    except OSError:
+        pass
 
 
 def step_line(block):
@@ -159,8 +169,13 @@ def handle(ask_path):
     prog_path = SHARE / "outbox" / (rid + ".progress.txt")
 
     def progress(line):
-        with open(prog_path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        for i in range(20):  # окно на другом ПК может как раз читать файл
+            try:
+                with open(prog_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                return
+            except PermissionError:
+                time.sleep(0.1 + i * 0.05)
 
     log(f"{rid}: задание с {req.get('pc', '?')} ({len(text)} симв.)")
     sessions = read_json(STATE, {})

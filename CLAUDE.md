@@ -223,11 +223,16 @@
 - Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте
   (лента — WebBrowser/HTML). Браузер: claude -p --chrome (Claude in Chrome), снимки страниц — chrome --headless.
 - Интернет для ПК без интернета через сам диск R: (брандмауэр не трогаем, прав админа не нужно): на ПК без интернета
-  INTERNET.bat → `..\runtime\python.exe net_proxy.py` слушает 127.0.0.1:8080 (петля), Chrome туда и настраивается
-  (--proxy-server=127.0.0.1:8080). Каждое соединение = канал claude-chat\net\ch\<id> (open\<id>.json {host,port},
-  нумерованные куски up\/down\, END, dead); рабочая сторона — net_worker.py (поток в relay.py) открывает TCP и гоняет
-  байты файлами. HTTP + CONNECT(HTTPS). Проверено: nbkr.kg ~1 c. Медленнее обычного (транспорт — файлы), но настоящие
-  страницы (входы, ввод, видео), не снимки. Прежний вариант через LAN-порт убран (требовал правило брандмауэра).
+  INTERNET.bat → `..\runtime\python.exe net_proxy.py` (127.0.0.1:8080, петля) + Chrome с --proxy-server и отдельным
+  профилем %LocalAppData%\ChromeInternetR (там и кэш Chrome). Сеанс = net\s-<id> с ДВУМЯ постоянными файлами
+  up.dat/down.dat (создаёт офлайн-сторона; обе держат их открытыми и только дописывают записи [канал, тип, длина,
+  данные] — net_tunnel.py). Новых файлов на соединение НЕТ: кэш SMB на Win 8.1 прячет свежие файлы на 5–10 с (из-за
+  этого первая версия рвала связь, ERR_CONNECTION_CLOSED). net_worker.py (поток в relay.py) выходит в интернет; сеанс
+  без данных 30 мин закрывается и удаляется. Закрытие соединения «вежливое» (shutdown, дочитать, close) — иначе RST.
+  Проверено: Chrome headless через туннель — YouTube за 5 с; 16 параллельных запросов без ошибок. Видео раздувает
+  файлы сеанса на R:. Прежний вариант через LAN-порт убран (требовал правило брандмауэра).
+- Файлы на R:, которые читает окно чата (host.json, progress, answer): relay пишет с повтором при PermissionError,
+  окно читает с FileShare ReadWrite+Delete (ReadShared) — иначе «Отказано в доступе» роняло задание.
 - Вход relay: `claude auth login` (слетает со временем) ИЛИ токен на год `claude setup-token` →
   CLAUDE_CODE_OAUTH_TOKEN в START_RELAY.bat (приоритет у токена).
 - После правки relay.py — перезапустить его; после правки chat.ps1 — скопировать на R:.

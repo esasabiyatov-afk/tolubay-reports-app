@@ -12,6 +12,12 @@ if (-not (Test-Path $local)) { New-Item -ItemType Directory $local | Out-Null }
 $histFile = Join-Path $local 'history.txt'; $convFile = Join-Path $local 'conv.txt'; $pendFile = Join-Path $local 'pending.txt'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# чтение файлов с R:, не мешая рабочему ПК их перезаписывать (FileShare ReadWrite+Delete)
+function ReadShared($path) {
+    $fs = New-Object System.IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try { $sr = New-Object System.IO.StreamReader($fs, $utf8); $sr.ReadToEnd() } finally { $fs.Dispose() }
+}
+
 function NewId { (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $env:COMPUTERNAME + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6)) }
 if (Test-Path $convFile) { $script:conv = [IO.File]::ReadAllText($convFile).Trim() } else { $script:conv = '' }
 if (-not $script:conv) { $script:conv = NewId; [IO.File]::WriteAllText($convFile, $script:conv) }
@@ -157,7 +163,7 @@ $new.Add_Click({ StartConv (NewId) })
 $chats.Add_Click({
     $ix = Join-Path $root 'chats\index.json'
     if (-not (Test-Path $ix)) { [System.Windows.Forms.MessageBox]::Show('Список чатов ещё не готов — рабочий ПК выкладывает его раз в минуту.') | Out-Null; return }
-    $list = @([IO.File]::ReadAllText($ix, $utf8) | ConvertFrom-Json | ForEach-Object { $_ })
+    $list = @((ReadShared $ix) | ConvertFrom-Json | ForEach-Object { $_ })
     $dlg = New-Object System.Windows.Forms.Form; $dlg.Text = 'Чаты рабочего ПК'; $dlg.Size = New-Object System.Drawing.Size(640, 480)
     $dlg.StartPosition = 'CenterParent'; $dlg.Font = $form.Font
     $lb = New-Object System.Windows.Forms.ListBox; $lb.Dock = 'Fill'; $lb.IntegralHeight = $false
@@ -173,7 +179,7 @@ $chats.Add_Click({
     $c = $list[$lb.SelectedIndex]
     StartConv ('s:' + $c.id)
     $txt = Join-Path $root "chats\$($c.id).txt"
-    if (Test-Path $txt) { [IO.File]::WriteAllText($histFile, [IO.File]::ReadAllText($txt, $utf8), $utf8) }
+    if (Test-Path $txt) { [IO.File]::WriteAllText($histFile, (ReadShared $txt), $utf8) }
     LoadHist
     AddStep "(открыт чат «$($c.title)» — пишите, Claude продолжит с этим контекстом)"
 })
@@ -184,7 +190,7 @@ $timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 2000
 $timer.Add_Tick({
     $online = $false
     try {
-        $h = [IO.File]::ReadAllText((Join-Path $root 'host.json'), $utf8) | ConvertFrom-Json
+        $h = (ReadShared (Join-Path $root 'host.json')) | ConvertFrom-Json
         $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]$h.time
         $online = $age -lt 60
     } catch {}
@@ -192,7 +198,7 @@ $timer.Add_Tick({
         $prog = Join-Path $outbox "$($script:pending).progress.txt"
         if (Test-Path $prog) {
             try {
-                $lines = [IO.File]::ReadAllLines($prog, $utf8)
+                $lines = @((ReadShared $prog) -split "`r?`n" | Where-Object { $_ -ne '' })
                 for ($i = $script:progShown; $i -lt $lines.Count; $i++) { AddStep $lines[$i] }
                 $script:progShown = $lines.Count
             } catch {}
@@ -201,7 +207,7 @@ $timer.Add_Tick({
         $ans = Join-Path $outbox "$($script:pending).answer.json"
         if (Test-Path $ans) {
             try {
-                $a = [IO.File]::ReadAllText($ans, $utf8) | ConvertFrom-Json
+                $a = (ReadShared $ans) | ConvertFrom-Json
                 ShowNewFiles
                 if ($a.error) { AddHist 'Ошибка' $a.error } else { AddHist 'Claude' $a.text }
                 $script:pending = ''; Remove-Item $pendFile -ErrorAction SilentlyContinue
