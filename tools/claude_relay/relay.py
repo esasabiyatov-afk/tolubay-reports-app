@@ -8,6 +8,7 @@
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -73,12 +74,12 @@ def step_line(block):
     return ""
 
 
-def run_claude(rid, text, session, progress):
+def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False):
     cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose",
            "--permission-mode", "bypassPermissions", "--append-system-prompt", SYSTEM]
     if session:
-        cmd += ["--resume", session]
-    proc = subprocess.Popen(cmd, cwd=PROJECT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        cmd += ["--resume", session] + (["--fork-session"] if fork else [])
+    proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     proc.stdin.write(text.encode("utf-8"))
     proc.stdin.close()
@@ -153,15 +154,27 @@ def handle(ask_path):
 
     log(f"{rid}: задание с {req.get('pc', '?')} ({len(text)} симв.)")
     sessions = read_json(STATE, {})
+    cur = sessions.get(conv)
+    if isinstance(cur, str):
+        cur = {"sid": cur, "cwd": str(PROJECT)}
+    fork = False
+    if not cur and conv.startswith("s:"):  # разговор этого ПК из списка «Чаты…»
+        sid0 = conv[2:]
+        chat = next((c for c in read_json(SHARE / "chats" / "index.json", []) if c.get("id") == sid0), {})
+        ours = any((v if isinstance(v, str) else v.get("sid")) == sid0 for v in sessions.values())
+        cur = {"sid": sid0, "cwd": chat.get("cwd") or str(PROJECT)}
+        fork = not ours  # начатый в приложении — продолжаем копией, чтобы не мешать открытому окну
+    cwd = cur["cwd"] if cur and Path(cur["cwd"]).exists() else str(PROJECT)
     try:
         try:
-            result, sid = run_claude(rid, text, sessions.get(conv), progress)
+            result, sid = run_claude(rid, text, cur and cur["sid"], progress, cwd, fork)
         except RuntimeError as e:
-            if not sessions.get(conv) or "Остановлено" in str(e) or "2 часов" in str(e):
+            if not cur or "Остановлено" in str(e) or "2 часов" in str(e):
                 raise
-            result, sid = run_claude(rid, text, None, progress)  # старый разговор пропал — начать новый
+            progress("(старый разговор не найден — начат новый)")
+            result, sid = run_claude(rid, text, None, progress, cwd)
         if sid:
-            sessions[conv] = sid
+            sessions[conv] = {"sid": sid, "cwd": cwd}
             write_json(STATE, sessions)
         answer["text"] = result
     except Exception as e:
@@ -169,6 +182,84 @@ def handle(ask_path):
     write_json(SHARE / "outbox" / (rid + ".answer.json"), answer)
     work_path.unlink(missing_ok=True)
     log(f"{rid}: {'ошибка: ' + answer['error'] if 'error' in answer else 'готово'}")
+
+
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+CHATS_MAX = 40
+_chat_cache = {}  # путь -> mtime уже выгруженного
+
+
+def _clean_text(s):
+    s = re.sub(r"<system-reminder>.*?</system-reminder>", "", s, flags=re.S)
+    s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+    s = re.sub(r"^\[Задание с ПК [^\]]*\]\s*", "", s.strip())
+    return s.strip()
+
+
+def parse_session(path):
+    """(название, папка, переписка в формате окна чата) из файла разговора Claude Code."""
+    title, first, cwd, parts = "", "", "", []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            t = d.get("type")
+            if t == "custom-title":
+                title = d.get("customTitle") or title
+            if t not in ("user", "assistant") or d.get("isSidechain") or d.get("isMeta"):
+                continue
+            cwd = d.get("cwd") or cwd
+            content = (d.get("message") or {}).get("content")
+            if isinstance(content, str):
+                texts = [content]
+            else:
+                texts = [b.get("text", "") for b in content or [] if b.get("type") == "text"]
+            text = _clean_text("\n".join(texts))
+            if not text or text.startswith("<"):
+                continue
+            who = "Вы" if t == "user" else "Claude"
+            if who == "Вы" and not first:
+                first = " ".join(text.split())[:80]
+            if parts and parts[-1][0] == who:
+                parts[-1][1] += "\n\n" + text
+            else:
+                parts.append([who, text])
+    body = "".join(f"### {w}\r\n{x[:6000]}\r\n\r\n" for w, x in parts)
+    return title or first or path.stem, cwd, body
+
+
+def export_chats():
+    """Последние разговоры этого ПК -> chats\\index.json и chats\\<id>.txt на сетевом диске."""
+    out = SHARE / "chats"
+    out.mkdir(exist_ok=True)
+    files = [p for p in CLAUDE_PROJECTS.glob("*/*.jsonl")
+             if "TolubayClaudeRelay" not in p.parent.name and not p.parent.name.endswith("Local-Temp")]
+    files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:CHATS_MAX]
+    index = read_json(out / "index.json", [])
+    known = {c["id"]: c for c in index}
+    items = []
+    for p in files:
+        mt = p.stat().st_mtime
+        if _chat_cache.get(p) == mt and p.stem in known:
+            items.append(known[p.stem])
+            continue
+        try:
+            title, cwd, body = parse_session(p)
+        except Exception as e:
+            log(f"чат {p.stem}: {e}")
+            continue
+        if not body or not cwd or not Path(cwd).exists():
+            continue
+        (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
+        _chat_cache[p] = mt
+        items.append({"id": p.stem, "title": title, "time": mt, "cwd": cwd})
+    write_json(out / "index.json", items)
+    keep = {c["id"] for c in items}
+    for p in out.glob("*.txt"):
+        if p.stem not in keep:
+            p.unlink(missing_ok=True)
 
 
 def cleanup():
@@ -198,7 +289,7 @@ def main():
             os.replace(p, p.with_name(p.name.replace(".work.json", ".ask.json")))
         except OSError:
             pass
-    last_clean = 0
+    last_clean = last_chats = 0
     while True:
         try:
             for d in ("inbox", "outbox", "files"):
@@ -209,6 +300,12 @@ def main():
             for p in (SHARE / "inbox").glob("*.cancel"):  # «Стоп» для уже законченного
                 if p.stat().st_mtime < time.time() - 60:
                     p.unlink(missing_ok=True)
+            if time.time() - last_chats > 60:
+                try:
+                    export_chats()
+                except Exception as e:
+                    log(f"выгрузка чатов: {e}")
+                last_chats = time.time()
             if time.time() - last_clean > 3600:
                 cleanup()
                 last_clean = time.time()

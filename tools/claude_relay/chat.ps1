@@ -26,17 +26,18 @@ $hist = New-Object System.Windows.Forms.RichTextBox
 $hist.ReadOnly = $true; $hist.BackColor = [System.Drawing.Color]::White; $hist.Dock = 'Fill'
 $hist.Font = New-Object System.Drawing.Font('Segoe UI', 10.5)
 
-$bottom = New-Object System.Windows.Forms.Panel; $bottom.Size = New-Object System.Drawing.Size($form.ClientSize.Width, 150); $bottom.Dock = 'Bottom'
+$bottom = New-Object System.Windows.Forms.Panel; $bottom.Size = New-Object System.Drawing.Size($form.ClientSize.Width, 164); $bottom.Dock = 'Bottom'
 $box = New-Object System.Windows.Forms.TextBox
-$box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.Location = '8,8'; $box.Size = '650,100'
+$box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.Location = '8,8'; $box.Size = '650,118'
 $box.Anchor = 'Top,Left,Right,Bottom'
-$send = New-Object System.Windows.Forms.Button; $send.Text = 'Отправить'; $send.Location = '668,8'; $send.Size = '128,40'; $send.Anchor = 'Top,Right'
-$att = New-Object System.Windows.Forms.Button; $att.Text = 'Файл…'; $att.Location = '668,54'; $att.Size = '128,26'; $att.Anchor = 'Top,Right'
-$new = New-Object System.Windows.Forms.Button; $new.Text = 'Новый разговор'; $new.Location = '668,84'; $new.Size = '128,26'; $new.Anchor = 'Top,Right'
-$stop = New-Object System.Windows.Forms.Button; $stop.Text = 'Стоп'; $stop.Location = '668,114'; $stop.Size = '128,26'; $stop.Anchor = 'Top,Right'; $stop.Enabled = $false
-$status = New-Object System.Windows.Forms.Label; $status.Location = '8,116'; $status.Size = '650,26'; $status.Anchor = 'Left,Right,Bottom'
+$send = New-Object System.Windows.Forms.Button; $send.Text = 'Отправить'; $send.Location = '668,8'; $send.Size = '128,32'; $send.Anchor = 'Top,Right'
+$att = New-Object System.Windows.Forms.Button; $att.Text = 'Файл…'; $att.Location = '668,44'; $att.Size = '128,26'; $att.Anchor = 'Top,Right'
+$chats = New-Object System.Windows.Forms.Button; $chats.Text = 'Чаты…'; $chats.Location = '668,72'; $chats.Size = '128,26'; $chats.Anchor = 'Top,Right'
+$new = New-Object System.Windows.Forms.Button; $new.Text = 'Новый разговор'; $new.Location = '668,100'; $new.Size = '128,26'; $new.Anchor = 'Top,Right'
+$stop = New-Object System.Windows.Forms.Button; $stop.Text = 'Стоп'; $stop.Location = '668,128'; $stop.Size = '128,26'; $stop.Anchor = 'Top,Right'; $stop.Enabled = $false
+$status = New-Object System.Windows.Forms.Label; $status.Location = '8,132'; $status.Size = '650,26'; $status.Anchor = 'Left,Right,Bottom'
 $status.ForeColor = [System.Drawing.Color]::DimGray
-$bottom.Controls.AddRange(@($box, $send, $att, $new, $stop, $status))
+$bottom.Controls.AddRange(@($box, $send, $att, $chats, $new, $stop, $status))
 $script:progShown = 0
 $form.Controls.Add($hist); $form.Controls.Add($bottom)
 
@@ -55,7 +56,7 @@ function AddHist($who, $text, $color) {
 function LoadHist {
     if (-not (Test-Path $histFile)) { return }
     $raw = [IO.File]::ReadAllText($histFile, $utf8)
-    foreach ($part in ($raw -split '(?m)^### ')) {
+    foreach ($part in ($raw -split '(?m)^### (?=(?:Вы|Claude|Ошибка)\r?$)')) {
         if (-not $part.Trim()) { continue }
         $nl = $part.IndexOf("`n"); if ($nl -lt 0) { continue }
         $who = $part.Substring(0, $nl).Trim(); $text = $part.Substring($nl + 1).TrimEnd()
@@ -70,7 +71,7 @@ function LoadHist {
     $hist.ScrollToCaret()
 }
 
-function SetBusy($busy) { $send.Enabled = -not $busy; $att.Enabled = -not $busy; $new.Enabled = -not $busy; $stop.Enabled = $busy }
+function SetBusy($busy) { $send.Enabled = -not $busy; $att.Enabled = -not $busy; $new.Enabled = -not $busy; $chats.Enabled = -not $busy; $stop.Enabled = $busy }
 
 function AddStep($line) {
     $hist.SelectionStart = $hist.TextLength
@@ -109,11 +110,37 @@ $att.Add_Click({
     if ($dlg.ShowDialog() -eq 'OK') { $script:attach += $dlg.FileNames }
 })
 
-$new.Add_Click({
-    $script:conv = NewId; [IO.File]::WriteAllText($convFile, $script:conv)
+function StartConv($conv) {
+    $script:conv = $conv; [IO.File]::WriteAllText($convFile, $conv)
     $hist.Clear()
-    if (Test-Path $histFile) { Move-Item $histFile (Join-Path $local ('history-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm') + '.txt')) }
+    if (Test-Path $histFile) { Move-Item $histFile (Join-Path $local ('history-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.txt')) }
     $script:attach = @()
+}
+
+$new.Add_Click({ StartConv (NewId) })
+
+$chats.Add_Click({
+    $ix = Join-Path $root 'chats\index.json'
+    if (-not (Test-Path $ix)) { [System.Windows.Forms.MessageBox]::Show('Список чатов ещё не готов — рабочий ПК выкладывает его раз в минуту.') | Out-Null; return }
+    $list = @([IO.File]::ReadAllText($ix, $utf8) | ConvertFrom-Json | ForEach-Object { $_ })
+    $dlg = New-Object System.Windows.Forms.Form; $dlg.Text = 'Чаты рабочего ПК'; $dlg.Size = New-Object System.Drawing.Size(640, 480)
+    $dlg.StartPosition = 'CenterParent'; $dlg.Font = $form.Font
+    $lb = New-Object System.Windows.Forms.ListBox; $lb.Dock = 'Fill'; $lb.IntegralHeight = $false
+    foreach ($c in $list) {
+        $when = [DateTimeOffset]::FromUnixTimeSeconds([long]$c.time).LocalDateTime.ToString('dd.MM HH:mm')
+        [void]$lb.Items.Add("$when   $($c.title)")
+    }
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Открыть'; $ok.Dock = 'Bottom'; $ok.Height = 34
+    $ok.Add_Click({ if ($lb.SelectedIndex -ge 0) { $dlg.DialogResult = 'OK' } })
+    $lb.Add_DoubleClick({ if ($lb.SelectedIndex -ge 0) { $dlg.DialogResult = 'OK' } })
+    $dlg.Controls.Add($lb); $dlg.Controls.Add($ok)
+    if ($dlg.ShowDialog($form) -ne 'OK') { return }
+    $c = $list[$lb.SelectedIndex]
+    StartConv ('s:' + $c.id)
+    $txt = Join-Path $root "chats\$($c.id).txt"
+    if (Test-Path $txt) { [IO.File]::WriteAllText($histFile, [IO.File]::ReadAllText($txt, $utf8), $utf8) }
+    LoadHist
+    AddStep "(открыт чат «$($c.title)» — пишите, Claude продолжит с этим контекстом)"
 })
 
 $box.Add_KeyDown({ if ($_.KeyCode -eq 'Enter' -and $_.Control) { $send.PerformClick(); $_.SuppressKeyPress = $true } })
