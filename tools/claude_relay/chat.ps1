@@ -19,7 +19,7 @@ $script:pending = ''; if (Test-Path $pendFile) { $script:pending = [IO.File]::Re
 $script:attach = @()
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Claude (через сетевой диск)'; $form.Size = New-Object System.Drawing.Size(820, 680)
+$form.Text = 'Claude Code (рабочий ПК)'; $form.Size = New-Object System.Drawing.Size(820, 680)
 $form.StartPosition = 'CenterScreen'; $form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 
 $hist = New-Object System.Windows.Forms.RichTextBox
@@ -33,9 +33,11 @@ $box.Anchor = 'Top,Left,Right,Bottom'
 $send = New-Object System.Windows.Forms.Button; $send.Text = 'Отправить'; $send.Location = '668,8'; $send.Size = '128,40'; $send.Anchor = 'Top,Right'
 $att = New-Object System.Windows.Forms.Button; $att.Text = 'Файл…'; $att.Location = '668,54'; $att.Size = '128,26'; $att.Anchor = 'Top,Right'
 $new = New-Object System.Windows.Forms.Button; $new.Text = 'Новый разговор'; $new.Location = '668,84'; $new.Size = '128,26'; $new.Anchor = 'Top,Right'
-$status = New-Object System.Windows.Forms.Label; $status.Location = '8,116'; $status.Size = '790,26'; $status.Anchor = 'Left,Right,Bottom'
+$stop = New-Object System.Windows.Forms.Button; $stop.Text = 'Стоп'; $stop.Location = '668,114'; $stop.Size = '128,26'; $stop.Anchor = 'Top,Right'; $stop.Enabled = $false
+$status = New-Object System.Windows.Forms.Label; $status.Location = '8,116'; $status.Size = '650,26'; $status.Anchor = 'Left,Right,Bottom'
 $status.ForeColor = [System.Drawing.Color]::DimGray
-$bottom.Controls.AddRange(@($box, $send, $att, $new, $status))
+$bottom.Controls.AddRange(@($box, $send, $att, $new, $stop, $status))
+$script:progShown = 0
 $form.Controls.Add($hist); $form.Controls.Add($bottom)
 
 function AddHist($who, $text, $color) {
@@ -68,7 +70,19 @@ function LoadHist {
     $hist.ScrollToCaret()
 }
 
-function SetBusy($busy) { $send.Enabled = -not $busy; $att.Enabled = -not $busy; $new.Enabled = -not $busy }
+function SetBusy($busy) { $send.Enabled = -not $busy; $att.Enabled = -not $busy; $new.Enabled = -not $busy; $stop.Enabled = $busy }
+
+function AddStep($line) {
+    $hist.SelectionStart = $hist.TextLength
+    $hist.SelectionColor = [System.Drawing.Color]::Gray
+    $hist.SelectionFont = New-Object System.Drawing.Font('Segoe UI', 9)
+    $hist.AppendText($line + "`r`n")
+    $hist.ScrollToCaret()
+}
+
+$stop.Add_Click({
+    if ($script:pending) { [IO.File]::WriteAllText((Join-Path $inbox "$($script:pending).cancel"), 'stop'); $stop.Enabled = $false }
+})
 
 $send.Add_Click({
     $text = $box.Text.Trim()
@@ -86,7 +100,7 @@ $send.Add_Click({
     $shown = $text; if ($names.Count) { $shown += "`n[файлы: " + ($names -join ', ') + "]" }
     AddHist 'Вы' $shown ([System.Drawing.Color]::SteelBlue)
     $box.Clear(); $script:attach = @()
-    $script:pending = $id; [IO.File]::WriteAllText($pendFile, $id)
+    $script:pending = $id; [IO.File]::WriteAllText($pendFile, $id); $script:progShown = 0
     SetBusy $true
 })
 
@@ -112,6 +126,14 @@ $timer.Add_Tick({
         $online = $age -lt 60
     } catch {}
     if ($script:pending) {
+        $prog = Join-Path $outbox "$($script:pending).progress.txt"
+        if (Test-Path $prog) {
+            try {
+                $lines = [IO.File]::ReadAllLines($prog, $utf8)
+                for ($i = $script:progShown; $i -lt $lines.Count; $i++) { AddStep $lines[$i] }
+                $script:progShown = $lines.Count
+            } catch {}
+        }
         $ans = Join-Path $outbox "$($script:pending).answer.json"
         if (Test-Path $ans) {
             try {
@@ -125,11 +147,11 @@ $timer.Add_Tick({
     }
     $files = if ($script:attach.Count) { '   Прикреплено файлов: ' + $script:attach.Count } else { '' }
     if ($script:pending) {
-        if (Test-Path (Join-Path $inbox "$($script:pending).work.json")) { $status.Text = 'Claude думает…' + $files }
-        elseif ($online) { $status.Text = 'Вопрос отправлен, ждём очереди…' + $files }
-        else { $status.Text = 'Вопрос ждёт: ПК с Claude сейчас не на связи (ответ придёт, когда его включат).' + $files }
+        if (Test-Path (Join-Path $inbox "$($script:pending).work.json")) { $status.Text = 'Claude работает…' + $files }
+        elseif ($online) { $status.Text = 'Задание отправлено, ждём очереди…' + $files }
+        else { $status.Text = 'Задание ждёт: рабочий ПК сейчас не на связи (начнёт, когда его включат).' + $files }
     } else {
-        $status.Text = $(if ($online) { 'Claude на связи. Ctrl+Enter — отправить.' } else { 'ПК с Claude не на связи — вопрос можно отправить, ответ придёт позже.' }) + $files
+        $status.Text = $(if ($online) { 'Рабочий ПК на связи. Ctrl+Enter — отправить.' } else { 'Рабочий ПК не на связи — задание можно отправить, выполнится позже.' }) + $files
     }
 })
 
