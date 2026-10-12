@@ -858,7 +858,7 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
             else:
                 skipped.append(f"{other:%d.%m}")
         if skipped:
-            notes.append("в форме 2 нет дней " + ", ".join(skipped) + " — АБС за них ничего не дала (праздник?)")
+            notes.append("Форма 2: за " + ", ".join(skipped) + " АБС ничего не дала — эти дни оставлены пустыми")
         form2 = tmp / nf.form2_name(day)
         days = nf.build_form2(NBF_TEMPLATES / nf.FORM2_SAMPLE, new_days, form2)
         files.append(form2)
