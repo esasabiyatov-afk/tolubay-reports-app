@@ -293,6 +293,12 @@ def main():
         return
     WORK.mkdir(parents=True, exist_ok=True)
     log(f"старт, папка {SHARE}, проект {PROJECT}, claude {CLAUDE}")
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import net_worker
+        threading.Thread(target=net_worker.run, args=(SHARE, log), daemon=True).start()
+    except Exception as e:
+        log(f"интернет-прокси не запущен: {e}")
     # задание, брошенное посреди работы (ПК перезагрузили), — заново
     for p in SHARE.glob("inbox/*.work.json"):
         try:

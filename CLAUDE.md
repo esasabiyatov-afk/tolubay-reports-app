@@ -222,10 +222,12 @@
   разговор из приложения продолжается копией (--fork-session). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\relay.log.
 - Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте
   (лента — WebBrowser/HTML). Браузер: claude -p --chrome (Claude in Chrome), снимки страниц — chrome --headless.
-- Интернет для ПК без интернета (proxy.py, START_PROXY.bat, автозапуск): этот ПК (LAN 192.168.0.83) раздаёт интернет
-  прокси на 0.0.0.0:8080 (HTTP + CONNECT для HTTPS, пускает только 192.168/10/172.16-31). Chrome на ПК без интернета —
-  настройки прокси 192.168.0.83:8080. Один раз на этом ПК: ALLOW_INTERNET_FIREWALL.bat от администратора (правило
-  брандмауэра на порт 8080). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\proxy.log.
+- Интернет для ПК без интернета через сам диск R: (брандмауэр не трогаем, прав админа не нужно): на ПК без интернета
+  INTERNET.bat → `..\runtime\python.exe net_proxy.py` слушает 127.0.0.1:8080 (петля), Chrome туда и настраивается
+  (--proxy-server=127.0.0.1:8080). Каждое соединение = канал claude-chat\net\ch\<id> (open\<id>.json {host,port},
+  нумерованные куски up\/down\, END, dead); рабочая сторона — net_worker.py (поток в relay.py) открывает TCP и гоняет
+  байты файлами. HTTP + CONNECT(HTTPS). Проверено: nbkr.kg ~1 c. Медленнее обычного (транспорт — файлы), но настоящие
+  страницы (входы, ввод, видео), не снимки. Прежний вариант через LAN-порт убран (требовал правило брандмауэра).
 - Вход relay: `claude auth login` (слетает со временем) ИЛИ токен на год `claude setup-token` →
   CLAUDE_CODE_OAUTH_TOKEN в START_RELAY.bat (приоритет у токена).
 - После правки relay.py — перезапустить его; после правки chat.ps1 — скопировать на R:.
