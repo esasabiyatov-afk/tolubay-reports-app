@@ -33,7 +33,13 @@ SYSTEM = (
     "Вопросы задавай в итоговом ответе, в конце — пользователь ответит следующим сообщением в этом же "
     "разговоре, и ты продолжишь. "
     "Окно у него простое: итог пиши коротким обычным текстом, без markdown-таблиц. На этом ПК может "
-    "параллельно работать человек — не закрывай чужие окна и программы."
+    "параллельно работать человек — не закрывай чужие окна и программы. "
+    "Пользователь видит в окне текст, а также картинки и файлы, которые ты сохранишь в папку для показа "
+    "(путь — в начале задания): PNG/JPG показываются картинкой, остальное — ссылкой. Когда проверяешь "
+    "вёрстку или результат, сохраняй туда снимок. Снимок страницы: "
+    "\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --headless=new --disable-gpu "
+    "--window-size=1400,900 --screenshot=<файл.png> <адрес>; снимок экрана или окна — PowerShell "
+    "(System.Drawing, CopyFromScreen). Браузер с входами пользователя — Claude in Chrome."
 )
 
 
@@ -75,7 +81,7 @@ def step_line(block):
 
 
 def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False):
-    cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose",
+    cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose", "--chrome",
            "--permission-mode", "bypassPermissions", "--append-system-prompt", SYSTEM]
     if session:
         cmd += ["--resume", session] + (["--fork-session"] if fork else [])
@@ -144,8 +150,11 @@ def handle(ask_path):
             except OSError as e:
                 log(f"{rid}: файл {n}: {e}")
         text += "\n\nПриложенные файлы: " + ", ".join(str(dst / n) for n in names)
+    show_dir = SHARE / "outbox" / (rid + "-files")
+    show_dir.mkdir(parents=True, exist_ok=True)
     text = f"[Задание с ПК {req.get('pc', '?')} (пользователь {req.get('user', '?')}), " \
-           f"выполняешь на рабочем ПК {os.environ.get('COMPUTERNAME', '')}]\n\n" + text
+           f"выполняешь на рабочем ПК {os.environ.get('COMPUTERNAME', '')}. " \
+           f"Папка для показа картинок и файлов: {show_dir}]\n\n" + text
     prog_path = SHARE / "outbox" / (rid + ".progress.txt")
 
     def progress(line):

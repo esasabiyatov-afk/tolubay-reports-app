@@ -220,6 +220,8 @@
   выполняет `claude -p` в папке проекта (bypassPermissions), ход работы/итог — в outbox. Защиты кодом нет — решение заказчика.
 - «Чаты…»: relay раз в минуту выгружает 40 последних разговоров этого ПК (~/.claude/projects) в claude-chat\chats;
   разговор из приложения продолжается копией (--fork-session). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\relay.log.
+- Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте\r
+  (лента — WebBrowser/HTML). Браузер: claude -p --chrome (Claude in Chrome), снимки страниц — chrome --headless.\r
 - После правки relay.py — перезапустить его; после правки chat.ps1 — скопировать на R:.
 
 ## Не проверено / открытые вопросы
