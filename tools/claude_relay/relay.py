@@ -330,26 +330,28 @@ def export_chats():
     files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:CHATS_MAX]
     index = read_json(out / "index.json", [])
     known = {c["id"]: c for c in index}
-    # копии чатов из приложения, продолженные с другого ПК, — подписать, чтобы не путать с оригиналом
-    copies = {v["sid"] for v in read_json(STATE, {}).values() if isinstance(v, dict) and v.get("from")}
-    items = []
-    for p in files:
+    # один чат часто лежит в нескольких файлах с одним названием (приложение продолжает длинный разговор
+    # в новом файле; копии для другого ПК). Показываем только самый свежий из одноимённых — в нём всё последнее.
+    items, titles = [], set()
+    for p in files:  # files — от новых к старым
         mt = p.stat().st_mtime
         if _chat_cache.get(p) == mt and p.stem in known:
-            items.append(known[p.stem])
+            item = known[p.stem]
+        else:
+            try:
+                title, cwd, body = parse_session(p)
+            except Exception as e:
+                log(f"чат {p.stem}: {e}")
+                continue
+            if not body or not cwd or not Path(cwd).exists():
+                continue
+            (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
+            _chat_cache[p] = mt
+            item = {"id": p.stem, "title": title, "time": mt, "cwd": cwd}
+        if item["title"] in titles:
             continue
-        try:
-            title, cwd, body = parse_session(p)
-        except Exception as e:
-            log(f"чат {p.stem}: {e}")
-            continue
-        if not body or not cwd or not Path(cwd).exists():
-            continue
-        if p.stem in copies:
-            title += " — с вашего ПК"
-        (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
-        _chat_cache[p] = mt
-        items.append({"id": p.stem, "title": title, "time": mt, "cwd": cwd})
+        titles.add(item["title"])
+        items.append(item)
     write_json(out / "index.json", items)
     keep = {c["id"] for c in items}
     for p in out.glob("*.txt"):
@@ -410,7 +412,13 @@ def main():
         except OSError:
             pass
     last_clean = last_chats = 0
+    here = Path(__file__).resolve().parent
+    code = {p: p.stat().st_mtime for p in (here / "relay.py", here / "net_worker.py", here / "net_tunnel.py")}
     while True:
+        # код поправили (например, Claude по заданию с другого ПК) — между заданиями выйти, сторож запустит новый
+        if any(p.exists() and p.stat().st_mtime != m for p, m in code.items()):
+            log("код relay изменился — перезапуск для новой версии")
+            return
         try:
             for d in ("inbox", "outbox", "files"):
                 (SHARE / d).mkdir(parents=True, exist_ok=True)

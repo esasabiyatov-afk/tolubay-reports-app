@@ -29,6 +29,11 @@ function ReadShared($path) {
     try { $sr = New-Object System.IO.StreamReader($fs, $utf8); $sr.ReadToEnd() } finally { $fs.Dispose() }
 }
 
+# время в секундах с 1970 — без DateTimeOffset.FromUnixTimeSeconds (его нет в .NET 4.5 на Windows 8.1)
+$epoch = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+function UnixNow { ([DateTime]::UtcNow - $epoch).TotalSeconds }
+function FromUnix($s) { $epoch.AddSeconds([double]$s).ToLocalTime() }
+
 function NewId { (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $env:COMPUTERNAME + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 6)) }
 if (Test-Path $convFile) { $script:conv = [IO.File]::ReadAllText($convFile).Trim() } else { $script:conv = '' }
 if (-not $script:conv) { $script:conv = NewId; [IO.File]::WriteAllText($convFile, $script:conv) }
@@ -267,7 +272,7 @@ $chats.Add_Click({
     $dlg.StartPosition = 'CenterParent'; $dlg.Font = $form.Font
     $lb = New-Object System.Windows.Forms.ListBox; $lb.Dock = 'Fill'; $lb.IntegralHeight = $false
     foreach ($c in $list) {
-        $when = [DateTimeOffset]::FromUnixTimeSeconds([long]$c.time).LocalDateTime.ToString('dd.MM HH:mm')
+        $when = (FromUnix $c.time).ToString('dd.MM HH:mm')
         [void]$lb.Items.Add("$when   $($c.title)")
     }
     $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Открыть'; $ok.Dock = 'Bottom'; $ok.Height = 34
@@ -288,10 +293,10 @@ $timer.Add_Tick({
     $online = $false; $limit = ''
     try {
         $h = (ReadShared (Join-Path $root 'host.json')) | ConvertFrom-Json
-        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $now = UnixNow
         $online = ($now - [double]$h.time) -lt 60
         if ($h.limit_until -and [double]$h.limit_until -gt $now) {
-            $limit = [DateTimeOffset]::FromUnixTimeSeconds([long]$h.limit_until).LocalDateTime.ToString('HH:mm')
+            $limit = (FromUnix $h.limit_until).ToString('HH:mm')
         }
     } catch {}
     # текущее задание: ход работы, файлы, ответ; готово — следующее в очереди
