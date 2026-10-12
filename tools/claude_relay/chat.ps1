@@ -111,7 +111,8 @@ $att.Add_Click({
 
 $new.Add_Click({
     $script:conv = NewId; [IO.File]::WriteAllText($convFile, $script:conv)
-    $hist.Clear(); if (Test-Path $histFile) { Remove-Item $histFile }
+    $hist.Clear()
+    if (Test-Path $histFile) { Move-Item $histFile (Join-Path $local ('history-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm') + '.txt')) }
     $script:attach = @()
 })
 
