@@ -1740,6 +1740,7 @@ details>summary{cursor:pointer;color:#56616f}
 .modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
 .passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only .top details{display:none!important}
 body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:none!important}
+.nbf-only .tabs,.nbf-only .top details{display:none!important}
 .tp-kind{display:flex;align-items:center;gap:10px;padding:8px 12px;border:3px solid #b42318;border-radius:8px;background:#fdecea;font-size:15px}.tp-kind select{font-size:15px;font-weight:600;width:auto;min-width:380px}.tp-kind.ks{border-color:#187342;background:#e7f5ec}
 .tp-small{font-size:11px;padding:2px 8px}.tp-day{font-size:17px;font-weight:700;margin:0 0 8px;color:#17212b}
 #tp_branches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:6px 0}
@@ -1838,6 +1839,7 @@ async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{
 function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
 async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;absUser(s.login);document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
 if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('main'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
+if(document.body.classList.contains('nbf-only')){setTimeout(()=>showTab('nbforms'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Формы Нацбанка'}
 const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping();setInterval(ping,20000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)absUser(s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
@@ -2022,7 +2024,7 @@ class Presence:
 
 
 def make_handler(service: ReportService, passive_only: bool = False, presence: Presence | None = None,
-                 nb_forms: bool = False) -> type[BaseHTTPRequestHandler]:
+                 nb_forms: bool | str = False) -> type[BaseHTTPRequestHandler]:
     presence = presence or Presence()
 
     class Handler(BaseHTTPRequestHandler):
@@ -2045,7 +2047,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
 
         def do_GET(self) -> None:  # noqa: N802
             if urlparse(self.path).path == "/":
-                classes = " ".join(c for c, on in (("passive-only", passive_only), ("nb-forms", nb_forms)) if on)
+                classes = " ".join(c for c, on in (("passive-only", passive_only), ("nb-forms", nb_forms),
+                                                   ("nbf-only", nb_forms == "only")) if on)
                 page = PAGE.replace("<body>", f'<body class="{classes}">', 1) if classes else PAGE
                 body = page.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -2224,6 +2227,7 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--passive-only", action="store_true", help="Только вкладка «Пассив» (выпуск для сотрудников)")
     parser.add_argument("--nb-forms", action="store_true", help="Показать вкладку «Формы Нацбанка» (пока в разработке)")
+    parser.add_argument("--nb-forms-only", action="store_true", help="Отдельное приложение: только «Формы Нацбанка»")
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/"
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
@@ -2249,7 +2253,8 @@ def main() -> None:
     service.auto_connect()
     service.prune_all_memorial_orders()
     presence = Presence()
-    server.RequestHandlerClass = make_handler(service, args.passive_only, presence, args.nb_forms)
+    server.RequestHandlerClass = make_handler(service, args.passive_only, presence,
+                                              "only" if args.nb_forms_only else args.nb_forms)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
     threading.Thread(target=nbkr_worker, args=(presence,), daemon=True).start()  # на ПК подписи — задания Нацбанка
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
