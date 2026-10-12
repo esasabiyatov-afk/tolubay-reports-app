@@ -725,6 +725,15 @@ def nbf_settings() -> dict[str, Any]:
         return {}
 
 
+def nbf_save_to(to: str) -> str:
+    settings = nbf_settings()
+    settings["to"] = to.strip()
+    tmp = NBF_SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, NBF_SETTINGS)
+    return settings["to"]
+
+
 def nbf_report_day(service: "ReportService") -> date:
     """День отчёта: последний рабочий день до опердня АБС (вечером после перехода — сегодня, утром — вчера)."""
     form = service.with_relogin(lambda: service.require_client().transaction_form())
@@ -875,10 +884,8 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
             nbf_outlook(to, nf.mail_subject(day), body, files)
         finally:
             tmp_holder.cleanup()
-        settings = nbf_settings()
-        if settings.get("to") != to:
-            settings["to"] = to
-            NBF_SETTINGS.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
+        if nbf_settings().get("to") != to:
+            nbf_save_to(to)
         print(f"[Формы НБ] {d}: {len(files)} файлов за {time.monotonic() - started:.0f} с", flush=True)
         return {"day": d, "files": [f.name for f in files], "notes": notes, "accepted": len(accepted),
                 "closed": len(closed), "loans": info["loans"], "form2_days": days, "seconds": round(time.monotonic() - started)}
