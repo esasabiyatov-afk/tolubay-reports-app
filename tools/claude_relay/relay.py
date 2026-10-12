@@ -3,7 +3,7 @@
 Другой ПК (chat.ps1) кладёт inbox\\<id>.ask.json,
 здесь задание уходит в `claude -p` в папке проекта; ход работы — outbox\\<id>.progress.txt,
 итог — outbox\\<id>.answer.json. inbox\\<id>.cancel — остановить. host.json — «на связи».
-Запуск: pythonw relay.py --supervise [папка] — сторож перезапускает упавший relay; сам relay не даёт ПК уснуть.
+Запускает его сторож supervisor.py (новая версия из проекта или запасная копия); relay не даёт ПК уснуть.
 """
 import ctypes
 import datetime
@@ -21,7 +21,10 @@ from pathlib import Path
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 SHARE = Path(ARGS[0] if ARGS else r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat")
-PROJECT = Path(__file__).resolve().parents[2]
+PROJECT = Path(os.environ.get("TOLUBAY_PROJECT") or Path(__file__).resolve().parents[2])
+# папка, за чьими файлами следим: изменились — выйти между заданиями (сторож запустит новую версию)
+WATCH = Path(os.environ.get("TOLUBAY_WATCH") or Path(__file__).resolve().parent)
+STABLE_MODE = os.environ.get("TOLUBAY_MODE") == "stable"
 WORK = Path(os.environ.get("LOCALAPPDATA", str(PROJECT))) / "TolubayClaudeRelay"
 STATE = WORK / "sessions.json"
 LOG = WORK / "relay.log"
@@ -83,6 +86,10 @@ def write_json(p, data):
 
 
 def heartbeat(busy=""):
+    try:  # признак жизни для сторожа (локально; R: может быть недоступен)
+        (WORK / "alive").touch()
+    except OSError:
+        pass
     try:  # «на связи» — не повод ронять задание
         write_json(SHARE / "host.json", {"time": time.time(), "pc": os.environ.get("COMPUTERNAME", ""), "busy": busy,
                                          "limit_until": LIMIT_UNTIL if LIMIT_UNTIL > time.time() else 0})
@@ -218,6 +225,10 @@ def handle(ask_path):
     text = f"[Задание с ПК {req.get('pc', '?')} (пользователь {req.get('user', '?')}), " \
            f"выполняешь на рабочем ПК {os.environ.get('COMPUTERNAME', '')}. " \
            f"Папка для показа картинок и файлов: {show_dir}]\n\n" + text
+    if STABLE_MODE:  # новая версия relay упала — сказать об этом Claude, чтобы мог починить по просьбе
+        text = ("[Сейчас работает ЗАПАСНАЯ версия relay: новая (tools\\claude_relay) упала, ошибка — в "
+                f"{WORK / 'new-version-error.txt'}. Если задание о починке relay — правь tools\\claude_relay, "
+                "проверяй pyflakes и пробный импорт; после сохранения сторож сам попробует новую версию.]\n" + text)
     prog_path = SHARE / "outbox" / (rid + ".progress.txt")
 
     def progress(line):
@@ -372,25 +383,10 @@ def cleanup():
                 pass
 
 
-def supervise():
-    """Сторож: держит relay запущенным, после падения перезапускает через 5 с."""
-    lock = socket.socket()
-    try:
-        lock.bind(("127.0.0.1", 8798))  # второй сторож не нужен
-    except OSError:
-        return
-    cmd = [sys.executable, str(Path(__file__).resolve())] + ARGS
-    while True:
-        proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        code = proc.wait()
-        log(f"relay завершился (код {code}) — перезапуск через 5 с")
-        time.sleep(5)
-
-
 def main():
     lock = socket.socket()
     try:
-        lock.bind(("127.0.0.1", 8799))  # второй экземпляр не запускаем
+        lock.bind(("127.0.0.1", int(os.environ.get("TOLUBAY_RELAY_PORT", 8799))))  # второй экземпляр не запускаем
     except OSError:
         return
     WORK.mkdir(parents=True, exist_ok=True)
@@ -412,11 +408,15 @@ def main():
         except OSError:
             pass
     last_clean = last_chats = 0
-    here = Path(__file__).resolve().parent
-    code = {p: p.stat().st_mtime for p in (here / "relay.py", here / "net_worker.py", here / "net_tunnel.py")}
+    code = {p: p.stat().st_mtime for p in (WATCH / "relay.py", WATCH / "net_worker.py", WATCH / "net_tunnel.py")
+            if p.exists()}
+
+    def code_changed():
+        return any(not p.exists() or p.stat().st_mtime != m for p, m in code.items())
+
     while True:
         # код поправили (например, Claude по заданию с другого ПК) — между заданиями выйти, сторож запустит новый
-        if any(p.exists() and p.stat().st_mtime != m for p, m in code.items()):
+        if code_changed():
             log("код relay изменился — перезапуск для новой версии")
             return
         try:
@@ -427,6 +427,8 @@ def main():
                 if time.time() < LIMIT_UNTIL:  # лимит Claude — задания ждут сброса
                     break
                 handle(p)
+                if code_changed():
+                    break
             for p in (SHARE / "inbox").glob("*.cancel"):  # «Стоп» для уже законченного
                 if p.stat().st_mtime < time.time() - 60:
                     p.unlink(missing_ok=True)
@@ -445,12 +447,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--supervise" in sys.argv:
-        supervise()
-    else:
-        try:
-            main()
-        except Exception:
-            import traceback
-            log("авария: " + traceback.format_exc())
-            raise
+    try:
+        main()
+    except Exception:
+        import traceback
+        log("авария: " + traceback.format_exc())
+        raise

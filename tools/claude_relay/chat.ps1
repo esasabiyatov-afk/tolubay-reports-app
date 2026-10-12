@@ -290,6 +290,18 @@ $chats.Add_Click({
 
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 2000
 $timer.Add_Tick({
+    # окно открылось как запасное (новое сломалось) — сказать в ленте один раз
+    if ($global:ChatBroken -and $script:ready) { Put "<div class=`"who Ошибка`">Окно чата</div><div class=`"txt`">$(Enc $global:ChatBroken)</div>"; $global:ChatBroken = '' }
+    # предупреждение сторожа рабочего ПК (новая версия «почтальона» упала — работает запасная)
+    $warn = ''
+    try {
+        $n = (ReadShared (Join-Path $root 'notice.json')) | ConvertFrom-Json
+        $warn = [string]$n.text
+        if ($warn -and $script:ready -and [string]$n.time -ne $script:noticeSeen) {
+            $script:noticeSeen = [string]$n.time; [IO.File]::WriteAllText($seenFile, $script:noticeSeen)
+            Put "<div class=`"who Ошибка`">Рабочий ПК</div><div class=`"txt`">$(Enc $warn)</div>"
+        }
+    } catch {}
     $online = $false; $limit = ''
     try {
         $h = (ReadShared (Join-Path $root 'host.json')) | ConvertFrom-Json
@@ -323,6 +335,8 @@ $timer.Add_Tick({
     UpdateButtons
     if ($limit) {
         $status.Text = "Лимит Claude исчерпан — задания продолжатся сами около $limit."
+    } elseif ($warn -and -not (Current)) {
+        $status.Text = 'Работает запасная версия «почтальона» — подробности в ленте.'
     } elseif (Current) {
         if (Test-Path (Join-Path $inbox "$(Current).work.json")) { $status.Text = 'Claude работает…' }
         elseif ($online) { $status.Text = 'Задание отправлено, ждём очереди…' }
@@ -332,7 +346,9 @@ $timer.Add_Tick({
     }
 })
 
+$seenFile = Join-Path $local 'notice-seen.txt'
+$script:noticeSeen = if (Test-Path $seenFile) { [IO.File]::ReadAllText($seenFile).Trim() } else { '' }
 UpdateButtons
 $timer.Start()
-$form.Add_Shown({ $box.Focus() })
+$form.Add_Shown({ $global:ChatShownOk = $true; $box.Focus() })  # окно открылось — запуск chat-start.ps1 сочтёт его рабочим
 [void]$form.ShowDialog()
