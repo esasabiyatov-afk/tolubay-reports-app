@@ -399,8 +399,9 @@ def _read_block(ws, index: int) -> K3Day | None:
     return K3Day(datetime.strptime(m.group(1), "%d.%m.%Y").date(), 0, 0, 0, accounts, sums)
 
 
-def build_form2(sample: Path, previous: Path | None, k3: K3Day, out: Path) -> int:
-    """Дни недели: из прошлой формы + новый; таблица сверху, «Ср.значение», расшифровка по дням. Вернуть число дней."""
+def build_form2(sample: Path, previous: Path | None, new_days: list[K3Day], out: Path) -> int:
+    """Дни недели: из прошлой формы + новые; таблица сверху, «Ср.значение», расшифровка — блок на своём дне недели
+    (пн — строка 20, вт — 29 … пт — 56; праздник — пустой блок). Вернуть число дней."""
     days: dict[date, tuple[float, float, float]] = {}
     blocks: dict[date, K3Day] = {}
     if previous:
@@ -411,9 +412,11 @@ def build_form2(sample: Path, previous: Path | None, k3: K3Day, out: Path) -> in
             b = _read_block(old, i)
             if b:
                 blocks[b.day] = b
-    days[k3.day] = (k3.vla, k3.kob, k3.ratio)
-    blocks[k3.day] = k3
+    for k3 in new_days:
+        days[k3.day] = (k3.vla, k3.kob, k3.ratio)
+        blocks[k3.day] = k3
     order = sorted(days)[-BLOCKS:]
+    by_weekday = {d.weekday(): blocks[d] for d in order if d in blocks and d.weekday() < BLOCKS}
     wb = openpyxl.load_workbook(sample)
     ws = wb.worksheets[0]
     date_format = ws.cell(TOP_FIRST, 2).number_format
@@ -434,9 +437,9 @@ def build_form2(sample: Path, previous: Path | None, k3: K3Day, out: Path) -> in
             for c in range(1, ws.max_column + 1):
                 if not isinstance(ws.cell(rr, c), MergedCell):
                     ws.cell(rr, c).value = None
-        if i >= len(order) or order[i] not in blocks:
+        b = by_weekday.get(i)
+        if b is None:
             continue
-        b = blocks[order[i]]
         assets = [(a, s) for a, s in zip(b.accounts, b.sums) if a.startswith("1")]
         debts = [(a, s) for a, s in zip(b.accounts, b.sums) if not a.startswith("1")]
         ws.cell(r, 1).value = WEEKDAYS[b.day.weekday()]

@@ -33,6 +33,7 @@ from automation_hub.statements import TRANSFER_GROUPS, load_clients, print_pdf, 
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     AuthenticationError,
+    JobFailedError,
     MemorialOrderUser,
     ProtocolError,
     TolubayClient,
@@ -845,14 +846,30 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
         files.append(form1)
 
         # форма 2: К 3.2 за день + форма прошлого рабочего дня этой недели
-        k3 = nf.read_k3(client.k3_report(day, tmp / "k3"), day)
+        new_days = [nf.read_k3(client.k3_report(day, tmp / "k3"), day)]
         previous = nf.previous_form2(NBF_DIR, day) if day.weekday() else None
+        start = day - timedelta(days=day.weekday())  # нет формы за прошлые дни недели — К3 за недостающие дни
+        if previous:
+            m = nf.FORM2_NAME.match(previous.name)
+            start = date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1))) + timedelta(days=1)
+        filled = []
+        for back in range((day - start).days):
+            other = start + timedelta(days=back)
+            try:
+                k3 = nf.read_k3(client.k3_report(other, tmp / "k3"), other)
+            except (ValueError, IndexError, JobFailedError):
+                continue  # праздник: АБС за день ничего не даёт
+            if k3.vla or k3.kob:
+                new_days.append(k3)
+                filled.append(f"{other:%d.%m}")
+        if filled:
+            notes.append("в форму 2 дни " + ", ".join(filled) + " взяты из К3 (формы за эти дни не было) — проверьте")
         NBF_DIR.mkdir(parents=True, exist_ok=True)
         form2 = NBF_DIR / nf.form2_name(day)
-        days = nf.build_form2(NBF_TEMPLATES / nf.FORM2_SAMPLE, previous, k3, form2)
+        days = nf.build_form2(NBF_TEMPLATES / nf.FORM2_SAMPLE, previous, new_days, form2)
         expected = day.weekday() + 1
         if days < expected:
-            notes.append(f"в форме 2 дней: {days} из {expected} (праздник или форма за день не делалась)")
+            notes.append(f"в форме 2 дней: {days} из {expected} (праздник?)")
         files.append(form2)
         files.append(trial)
         for group in nf.GROUPS:
