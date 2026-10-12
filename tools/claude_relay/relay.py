@@ -141,6 +141,8 @@ def handle(ask_path):
             except OSError as e:
                 log(f"{rid}: файл {n}: {e}")
         text += "\n\nПриложенные файлы: " + ", ".join(str(dst / n) for n in names)
+    text = f"[Задание с ПК {req.get('pc', '?')} (пользователь {req.get('user', '?')}), " \
+           f"выполняешь на рабочем ПК {os.environ.get('COMPUTERNAME', '')}]\n\n" + text
     prog_path = SHARE / "outbox" / (rid + ".progress.txt")
 
     def progress(line):
