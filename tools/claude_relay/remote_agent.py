@@ -8,6 +8,7 @@
 Изменился этот файл — между командами запускает новую версию себя.
 """
 import base64
+import codecs
 import json
 import os
 import shutil
@@ -31,8 +32,9 @@ PORT = int(os.environ.get("TOLUBAY_AGENT_PORT", 8796))
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PY = Path(sys.executable).with_name("python.exe")  # сам идёт под pythonw — код запускаем консольным
 TMP = Path(tempfile.gettempdir()) / "TolubayAgent"
-PS_HEAD = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8; "
-           "$ProgressPreference = 'SilentlyContinue'\r\n")
+# PowerShell пишет вывод в кодировке OEM (866) — смена [Console]::OutputEncoding в PowerShell 4 не действует;
+# перекодируем в UTF-8 здесь
+PS_HEAD = "$ProgressPreference = 'SilentlyContinue'\r\n"
 
 procs = {}  # канал -> процесс
 active = [0]
@@ -87,11 +89,12 @@ def run(out, chan, req):
         procs[chan] = proc
         timer = threading.Timer(float(req.get("timeout") or 600), kill, (proc,))
         timer.start()
+        dec = None if req.get("shell") == "py" else codecs.getincrementaldecoder("oem")("replace")
         while True:
             b = proc.stdout.read1(nt.CHUNK)
             if not b:
                 break
-            out.send(chan, nt.DATA, b)
+            out.send(chan, nt.DATA, dec.decode(b).encode("utf-8") if dec else b)
         code = proc.wait()
         timer.cancel()
         out.send(chan, nt.END, json.dumps({"code": code}).encode())

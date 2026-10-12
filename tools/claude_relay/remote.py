@@ -32,9 +32,10 @@ def agents():
     for p in (SHARE / "remote").glob("*/agent.json"):
         try:
             a = json.loads(p.read_text(encoding="utf-8"))
+            mt = p.stat().st_mtime
         except (OSError, ValueError):
             continue
-        a["age"] = time.time() - a.get("time", 0)
+        a["age"] = time.time() - mt  # не a["time"]: часы на ПК пользователя могут отставать (12.10.2026 — на 6 мин)
         res.append(a)
     return sorted(res, key=lambda a: a["age"])
 
