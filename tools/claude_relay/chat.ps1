@@ -23,6 +23,19 @@ $histFile = Join-Path $local 'history.txt'; $convFile = Join-Path $local 'conv.t
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $title = 'Claude Code (рабочий ПК)'
 
+# помощник: Claude с рабочего ПК выполняет команды на этом ПК (remote_agent.py); сам включается и при входе в Windows
+try {
+    $pyw = Join-Path (Split-Path -Parent $root) 'runtime\pythonw.exe'; $agent = Join-Path $root 'remote_agent.py'
+    $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Tolubay helper.lnk'
+    if ((Test-Path $agent) -and -not (Test-Path $lnk)) {
+        $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut($lnk)
+        $sc.TargetPath = $pyw; $sc.Arguments = "`"$agent`""; $sc.WorkingDirectory = $root; $sc.Save()
+    }
+    $tc = New-Object System.Net.Sockets.TcpClient
+    try { $tc.Connect('127.0.0.1', 8796); $up = $true } catch { $up = $false } finally { $tc.Close() }
+    if (-not $up -and (Test-Path $agent)) { Start-Process -FilePath $pyw -ArgumentList "`"$agent`"" -WorkingDirectory $root }
+} catch { }
+
 # чтение файлов с R:, не мешая рабочему ПК их перезаписывать (FileShare ReadWrite+Delete)
 function ReadShared($path) {
     $fs = New-Object System.IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')

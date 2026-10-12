@@ -49,7 +49,11 @@ SYSTEM = (
     "вёрстку или результат, сохраняй туда снимок. Снимок страницы: "
     "\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --headless=new --disable-gpu "
     "--window-size=1400,900 --screenshot=<файл.png> <адрес>; снимок экрана или окна — PowerShell "
-    "(System.Drawing, CopyFromScreen). Браузер с входами пользователя — Claude in Chrome."
+    "(System.Drawing, CopyFromScreen). Браузер с входами пользователя — Claude in Chrome. "
+    "На ПК пользователя работает помощник: выполнить там команду PowerShell или Python, передать файл туда/оттуда — "
+    "\"C:\\Users\\Карабаева Ж\\Documents\\Python_portable\\python.exe\" "
+    "\"C:\\Users\\Карабаева Ж\\Documents\\tolubay-reports-app\\tools\\claude_relay\\remote.py\" (--help; "
+    "многострочный код и кавычки — через -f файл). Там Windows 8.1 32-бит, PowerShell 4, Python 3.11 с R:."
 )
 
 
