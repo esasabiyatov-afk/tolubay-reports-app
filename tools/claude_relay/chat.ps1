@@ -26,7 +26,7 @@ $hist = New-Object System.Windows.Forms.RichTextBox
 $hist.ReadOnly = $true; $hist.BackColor = [System.Drawing.Color]::White; $hist.Dock = 'Fill'
 $hist.Font = New-Object System.Drawing.Font('Segoe UI', 10.5)
 
-$bottom = New-Object System.Windows.Forms.Panel; $bottom.Dock = 'Bottom'; $bottom.Height = 150
+$bottom = New-Object System.Windows.Forms.Panel; $bottom.Size = New-Object System.Drawing.Size($form.ClientSize.Width, 150); $bottom.Dock = 'Bottom'
 $box = New-Object System.Windows.Forms.TextBox
 $box.Multiline = $true; $box.ScrollBars = 'Vertical'; $box.Location = '8,8'; $box.Size = '650,100'
 $box.Anchor = 'Top,Left,Right,Bottom'
