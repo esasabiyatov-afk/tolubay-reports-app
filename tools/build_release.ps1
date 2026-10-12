@@ -35,6 +35,9 @@ Get-ChildItem (Join-Path $repo 'src\automation_hub') -File | Where-Object { $_.E
     Copy-Item -Destination "$out\app\src\automation_hub\"
 Copy-Item -LiteralPath (Join-Path $repo 'specs\tolubay-report-forms.json') -Destination "$out\app\specs\"
 Copy-Item -LiteralPath (Join-Path $repo 'passive-templates\вал.xlsx') -Destination "$out\app\passive-templates\"
+# шаблоны «Форм Нацбанка» (форма 1 — уходит в АБС байт в байт, форма 2 — образец оформления)
+New-Item -ItemType Directory -Force "$out\app\nbkr-forms-templates" | Out-Null
+Get-ChildItem (Join-Path $repo 'nbkr-forms-templates') -Filter *.xlsx | Copy-Item -Destination "$out\app\nbkr-forms-templates\"
 $settings = Join-Path $repo 'passive-settings.json'
 if (Test-Path $settings) { Copy-Item -LiteralPath $settings -Destination "$out\app\" }
 

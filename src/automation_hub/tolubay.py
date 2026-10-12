@@ -99,8 +99,15 @@ REPORT_EXECUTE_PATHS = frozenset(
         f"{ROOT}/GeneralBook/Chapter2Report/Execute",
         f"{ROOT}/GeneralBook/RBO_4_9_Report/Execute",
         f"{ROOT}/GeneralBook/RBO_15_Report/Execute",
+        # формы 1, 2 для Нацбанка: «Пробный баланс» (только формирование отчёта)
+        f"{ROOT}/GeneralBook/TrialBalanceReport/Execute",
     }
 )
+
+# «Отчёт К3» (К 3.2 для формы 2): окно отчёта и запуск задания — только формирование отчёта
+K3_REPORT = f"{ROOT}/GeneralBook/K3Report"
+K3_REPORT_PATHS = frozenset({K3_REPORT, f"{K3_REPORT}/CheckService", f"{K3_REPORT}/Run"})
+GENERAL_BOOK_VIEW = f"{GENERAL_BOOK_TRANSACTIONS}/View"  # кнопка «Просмотр» опердневника (GET, только показ)
 
 # The client-lookup launcher needs only these POST endpoints.  Although the
 # legacy ABS uses POST for AJAX reads, no report/job endpoint is needed for a
@@ -479,6 +486,7 @@ class TolubayClient:
                     GENERAL_BOOK_ACCOUNT_INFO,
                     *REPORT_EXECUTE_PATHS,
                     *RBO_REPORT_FORMS,
+                    *K3_REPORT_PATHS,
                 }
             )
         )
@@ -1277,7 +1285,13 @@ class TolubayClient:
             raise ProtocolError("Job/Load response does not contain data")
         return data
 
-    def _wait_for_job(self, context_key: str, timeout_seconds: float) -> dict[str, Any]:
+    def _job_ids(self) -> frozenset[str]:
+        """ID заданий, уже видимых в списке «Задачи» — чтобы не принять старое задание с тем же ключом за новое."""
+        grid_model = self._extract_js_json(self._get_text(JOB_INDEX), "vmUniReferenceJs")
+        data = self._unwrap_load_response(self._post_json(JOB_LOAD, self._job_load_payload(grid_model)))
+        return frozenset(str(item.get("ID")) for item in data.get("Items") or [])
+
+    def _wait_for_job(self, context_key: str, timeout_seconds: float, skip_ids: frozenset[str] = frozenset()) -> dict[str, Any]:
         index_html = self._get_text(JOB_INDEX)
         grid_model = self._extract_js_json(index_html, "vmUniReferenceJs")
         deadline = time.monotonic() + timeout_seconds
@@ -1287,7 +1301,8 @@ class TolubayClient:
             )
             items = data.get("Items") or []
             job = next(
-                (item for item in items if str(item.get("ContextKey") or "") == context_key),
+                (item for item in items if str(item.get("ContextKey") or "") == context_key
+                 and str(item.get("ID")) not in skip_ids),
                 None,
             )
             if job is not None:
@@ -1502,8 +1517,9 @@ class TolubayClient:
             use_cache=use_cache,
             include_formula_as_comment=include_formula_as_comment,
         )
+        old = self._job_ids()  # ключ = имя шаблона + дата: старое задание с тем же ключом не принимать за новое
         context_key = self._run_job(model)
-        job = self._wait_for_job(context_key, timeout_seconds)
+        job = self._wait_for_job(context_key, timeout_seconds, old)
         result = (job.get("JobResults") or [])[0]
         result_id, file_name, destination = self._download_result(
             result,
@@ -1518,5 +1534,27 @@ class TolubayClient:
             path=destination,
             completed_with_messages=messages,
         )
+
+    def k3_report(self, day: date, output_dir: str | Path, *, k3_type: int = 2, timeout_seconds: float = 300.0) -> Path:
+        """«Отчёт К3» за один день (тип 2 = «K 3.2», валюта «Все») — как окно АБС; файл XLSX."""
+        self._require_authenticated()
+        body, _, _ = self._post_form(K3_REPORT, {})
+        model = self._extract_js_json(body.decode("utf-8", errors="replace"), "vmJobJs")
+        stamp = day.strftime("%Y-%m-%dT00:00:00")
+        data, context = model.get("Data") or {}, model.get("Context") or {}
+        data.update({"K3TypeID": k3_type, "StartDate": stamp, "EndDate": stamp})
+        (data.get("Currency") or {})["All"] = True
+        context.update({"K3TypeID": k3_type, "StartDate": stamp, "EndDate": stamp})
+        old = self._job_ids()  # ключ задания К3 одинаков для любых дат — ждём только новое
+        key = self._run_job(model, check_service_path=f"{K3_REPORT}/CheckService", run_path=f"{K3_REPORT}/Run")
+        job = self._wait_for_job(key, timeout_seconds, old)
+        _, _, path = self._download_result((job.get("JobResults") or [])[0], Path(output_dir).expanduser().resolve(), "Отчет К3")
+        return path
+
+    def transaction_view(self, position: int | str, positionn: int | str = 0) -> dict[str, Any]:
+        """Окно «Просмотр» проводки опердневника (суммы в валюте и в сомах) — только показ."""
+        self._require_authenticated()
+        html = self._get_text(f"{GENERAL_BOOK_VIEW}?{urlencode({'position': position, 'positionn': positionn})}")
+        return self._extract_js_json(html, "vmTransactionJs")
 
 
