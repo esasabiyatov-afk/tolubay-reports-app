@@ -3,8 +3,10 @@
 Другой ПК (chat.ps1) кладёт inbox\\<id>.ask.json,
 здесь задание уходит в `claude -p` в папке проекта; ход работы — outbox\\<id>.progress.txt,
 итог — outbox\\<id>.answer.json. inbox\\<id>.cancel — остановить. host.json — «на связи».
-Запуск: pythonw relay.py [папка на сетевом диске]
+Запуск: pythonw relay.py --supervise [папка] — сторож перезапускает упавший relay; сам relay не даёт ПК уснуть.
 """
+import ctypes
+import datetime
 import json
 import os
 import queue
@@ -17,7 +19,8 @@ import threading
 import time
 from pathlib import Path
 
-SHARE = Path(sys.argv[1] if len(sys.argv) > 1 else r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat")
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+SHARE = Path(ARGS[0] if ARGS else r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat")
 PROJECT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("LOCALAPPDATA", str(PROJECT))) / "TolubayClaudeRelay"
 STATE = WORK / "sessions.json"
@@ -25,6 +28,9 @@ LOG = WORK / "relay.log"
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
 
 TIMEOUT = 2 * 3600
+MODELS = {"opus", "sonnet", "haiku"}
+EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+LIMIT_UNTIL = 0.0  # лимит Claude исчерпан — задания ждут до этого времени
 KEEP_DAYS = 7
 
 SYSTEM = (
@@ -46,6 +52,11 @@ SYSTEM = (
 
 def log(msg):
     WORK.mkdir(parents=True, exist_ok=True)
+    try:
+        if LOG.stat().st_size > 2 * 1024 * 1024:  # журнал > 2 МБ — в relay.log.1
+            os.replace(LOG, LOG.with_name("relay.log.1"))
+    except OSError:
+        pass
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(time.strftime("%d.%m.%Y %H:%M:%S ") + msg + "\n")
 
@@ -73,7 +84,8 @@ def write_json(p, data):
 
 def heartbeat(busy=""):
     try:  # «на связи» — не повод ронять задание
-        write_json(SHARE / "host.json", {"time": time.time(), "pc": os.environ.get("COMPUTERNAME", ""), "busy": busy})
+        write_json(SHARE / "host.json", {"time": time.time(), "pc": os.environ.get("COMPUTERNAME", ""), "busy": busy,
+                                         "limit_until": LIMIT_UNTIL if LIMIT_UNTIL > time.time() else 0})
     except OSError:
         pass
 
@@ -91,9 +103,44 @@ def step_line(block):
     return ""
 
 
-def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False):
+class LimitHit(Exception):
+    """Лимит Claude исчерпан; until — когда пробовать снова."""
+
+    def __init__(self, until):
+        super().__init__("лимит")
+        self.until = until
+
+
+def limit_until(text):
+    """Время сброса лимита из текста ошибки Claude или None, если это не лимит."""
+    low = (text or "").lower()
+    if "limit" not in low or not any(w in low for w in ("reset", "usage", "reached", "hit your")):
+        return None
+    m = re.search(r"\|(\d{10})\b", text)
+    if m:
+        return float(m.group(1)) + 60
+    m = re.search(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", low)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        if m.group(3) == "pm" and h < 12:
+            h += 12
+        if m.group(3) == "am" and h == 12:
+            h = 0
+        now = datetime.datetime.now()
+        at = now.replace(hour=h % 24, minute=mi, second=0, microsecond=0)
+        if at <= now:
+            at += datetime.timedelta(days=1)
+        return at.timestamp() + 60
+    return time.time() + 15 * 60  # время не указано — пробовать раз в 15 минут
+
+
+def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", effort=""):
     cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose", "--chrome",
            "--permission-mode", "bypassPermissions", "--append-system-prompt", SYSTEM]
+    if model in MODELS:
+        cmd += ["--model", model]
+    if effort in EFFORTS:
+        cmd += ["--effort", effort]
     if session:
         cmd += ["--resume", session] + (["--fork-session"] if fork else [])
     proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -134,9 +181,14 @@ def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False):
     proc.wait()
     if result is None:
         err = proc.stderr.read().decode("utf-8", "replace").strip()
+        if limit_until(err):
+            raise LimitHit(limit_until(err))
         raise RuntimeError(err[-500:] or "Claude не ответил")
     if result.get("is_error"):
-        raise RuntimeError(result.get("result") or "ошибка Claude")
+        msg = result.get("result") or "ошибка Claude"
+        if limit_until(msg):
+            raise LimitHit(limit_until(msg))
+        raise RuntimeError(msg)
     return result.get("result") or "", result.get("session_id")
 
 
@@ -190,18 +242,32 @@ def handle(ask_path):
         cur = {"sid": sid0, "cwd": chat.get("cwd") or str(PROJECT)}
         fork = not ours  # начатый в приложении — продолжаем копией, чтобы не мешать открытому окну
     cwd = cur["cwd"] if cur and Path(cur["cwd"]).exists() else str(PROJECT)
+    model, effort = req.get("model") or "", req.get("effort") or ""
     try:
         try:
-            result, sid = run_claude(rid, text, cur and cur["sid"], progress, cwd, fork)
+            result, sid = run_claude(rid, text, cur and cur["sid"], progress, cwd, fork, model, effort)
         except RuntimeError as e:
             if not cur or "Остановлено" in str(e) or "2 часов" in str(e):
                 raise
             progress("(старый разговор не найден — начат новый)")
-            result, sid = run_claude(rid, text, None, progress, cwd)
+            result, sid = run_claude(rid, text, None, progress, cwd, False, model, effort)
         if sid:
             sessions[conv] = {"sid": sid, "cwd": cwd}
+            if fork or (cur or {}).get("from"):
+                sessions[conv]["from"] = (cur or {}).get("from") or cur["sid"]  # копия чата из приложения
             write_json(STATE, sessions)
         answer["text"] = result
+    except LimitHit as e:
+        global LIMIT_UNTIL
+        LIMIT_UNTIL = e.until
+        at = time.strftime("%H:%M", time.localtime(e.until))
+        progress(f"(лимит Claude исчерпан — задание подождёт и само продолжится около {at})")
+        log(f"{rid}: лимит до {at}, задание отложено")
+        try:
+            os.replace(work_path, ask_path)  # вернуть в очередь
+        except OSError:
+            pass
+        return
     except Exception as e:
         answer["error"] = str(e)
     write_json(SHARE / "outbox" / (rid + ".answer.json"), answer)
@@ -264,6 +330,8 @@ def export_chats():
     files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:CHATS_MAX]
     index = read_json(out / "index.json", [])
     known = {c["id"]: c for c in index}
+    # копии чатов из приложения, продолженные с другого ПК, — подписать, чтобы не путать с оригиналом
+    copies = {v["sid"] for v in read_json(STATE, {}).values() if isinstance(v, dict) and v.get("from")}
     items = []
     for p in files:
         mt = p.stat().st_mtime
@@ -277,6 +345,8 @@ def export_chats():
             continue
         if not body or not cwd or not Path(cwd).exists():
             continue
+        if p.stem in copies:
+            title += " — с вашего ПК"
         (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
         _chat_cache[p] = mt
         items.append({"id": p.stem, "title": title, "time": mt, "cwd": cwd})
@@ -300,6 +370,21 @@ def cleanup():
                 pass
 
 
+def supervise():
+    """Сторож: держит relay запущенным, после падения перезапускает через 5 с."""
+    lock = socket.socket()
+    try:
+        lock.bind(("127.0.0.1", 8798))  # второй сторож не нужен
+    except OSError:
+        return
+    cmd = [sys.executable, str(Path(__file__).resolve())] + ARGS
+    while True:
+        proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        code = proc.wait()
+        log(f"relay завершился (код {code}) — перезапуск через 5 с")
+        time.sleep(5)
+
+
 def main():
     lock = socket.socket()
     try:
@@ -308,6 +393,10 @@ def main():
         return
     WORK.mkdir(parents=True, exist_ok=True)
     log(f"старт, папка {SHARE}, проект {PROJECT}, claude {CLAUDE}")
+    try:  # не давать ПК уснуть, пока relay работает (без смены настроек Windows; экран гаснуть может)
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+    except Exception:
+        pass
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import net_worker
@@ -327,6 +416,8 @@ def main():
                 (SHARE / d).mkdir(parents=True, exist_ok=True)
             heartbeat()
             for p in sorted((SHARE / "inbox").glob("*.ask.json"), key=lambda x: x.stat().st_mtime):
+                if time.time() < LIMIT_UNTIL:  # лимит Claude — задания ждут сброса
+                    break
                 handle(p)
             for p in (SHARE / "inbox").glob("*.cancel"):  # «Стоп» для уже законченного
                 if p.stat().st_mtime < time.time() - 60:
@@ -346,4 +437,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--supervise" in sys.argv:
+        supervise()
+    else:
+        try:
+            main()
+        except Exception:
+            import traceback
+            log("авария: " + traceback.format_exc())
+            raise

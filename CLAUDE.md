@@ -216,8 +216,13 @@
 
 ## Claude Code через сетевой диск (tools/claude_relay, с 12.10.2026)
 - Заказчик работает со своего ПК без интернета: окно `R:\...\Tolubay-Passive\claude-chat\CHAT.bat` (chat.ps1, WinForms)
-  кладёт задание в inbox, этот ПК (relay.py, автозапуск START_RELAY.bat из «Автозагрузки», вход `claude auth login`)
-  выполняет `claude -p` в папке проекта (bypassPermissions), ход работы/итог — в outbox. Защиты кодом нет — решение заказчика.
+  кладёт задание в inbox, этот ПК (relay.py, вход `claude auth login`) выполняет `claude -p` в папке проекта
+  (bypassPermissions), ход работы/итог — в outbox. Защиты кодом нет — решение заказчика.
+- Автозапуск: ярлык «Claude relay» в «Автозагрузке» → сразу pythonw relay.py --supervise (без .bat и окон). Сторож
+  (порт-замок 8798) перезапускает упавший relay (замок 8799) через 5 с; relay держит ПК бодрым
+  (SetThreadExecutionState, настройки Windows не меняем). Журнал relay.log > 2 МБ → relay.log.1.
+- Лимит Claude: ошибка с «limit … reset» → задание возвращается в очередь до времени сброса (LIMIT_UNTIL, host.json
+  limit_until), окно пишет «продолжатся около ЧЧ:ММ». Окно: выбор модели (opus/sonnet/haiku) и усилия → --model/--effort.
 - «Чаты…»: relay раз в минуту выгружает 40 последних разговоров этого ПК (~/.claude/projects) в claude-chat\chats;
   разговор из приложения продолжается копией (--fork-session). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\relay.log.
 - Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте
@@ -233,9 +238,16 @@
   файлы сеанса на R:. Прежний вариант через LAN-порт убран (требовал правило брандмауэра).
 - Файлы на R:, которые читает окно чата (host.json, progress, answer): relay пишет с повтором при PermissionError,
   окно читает с FileShare ReadWrite+Delete (ReadShared) — иначе «Отказано в доступе» роняло задание.
-- Вход relay: `claude auth login` (слетает со временем) ИЛИ токен на год `claude setup-token` →
-  CLAUDE_CODE_OAUTH_TOKEN в START_RELAY.bat (приоритет у токена).
-- После правки relay.py — перезапустить его; после правки chat.ps1 — скопировать на R:.
+- Интернет (доработки 12.10.2026): файлы сеанса up-N/down-N.dat, > 100 МБ — следующий (запись ROTATE), прочитанный
+  удаляется; опрос 5–30 мс; relay после перезапуска подхватывает сеанс с конца файла (метка served) и шлёт HELLO —
+  офлайн-сторона закрывает старые соединения. На ПК без интернета INTERNET.bat → internet.ps1 (скрыто): pythonw
+  net_proxy.py, ярлык «Tolubay internet» в его «Автозагрузку», Chrome. Чёрного окна больше нет.
+- «Чаты…»: копия чата из приложения помечается «— с вашего ПК» (sessions.json from), повторное открытие того же чата
+  продолжает ту же копию.
+- Вход relay: `claude auth login`. Токен на год (setup-token) НЕ используется (ключ показан на экране и не сохранён —
+  заказчику советовали его отозвать).
+- После правки relay.py — перезапустить: убить процесс relay.py без --supervise, сторож поднимет сам.
+  После правки chat.ps1/net_proxy.py/net_tunnel.py/internet.ps1 — скопировать на R:.
 
 ## Не проверено / открытые вопросы
 - Windows 8.1 (ПК сотрудника): «Выписки» после перехода на запасную PDF-библиотеку не проверены — ждём результат

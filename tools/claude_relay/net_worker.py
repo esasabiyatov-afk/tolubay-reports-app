@@ -1,8 +1,9 @@
 """Интернет через сетевой диск — рабочая сторона (на ПК с интернетом).
 
-Находит сеансы net\\s-<id> (их создаёт net_proxy.py на ПК без интернета), читает up.dat:
+Находит сеансы net\\s-<id> (их создаёт net_proxy.py на ПК без интернета), читает up-N.dat:
 OPEN host:port — открыть соединение, DATA — отправить, END — конец записи, KILL — закрыть;
-ответы и данные из интернета дописывает в down.dat. Порт на этом ПК не слушаем.
+ответы и данные из интернета дописывает в down-N.dat. Порт на этом ПК не слушаем.
+После перезапуска этого ПК сеанс подхватывается с конца файла (старые соединения браузер переоткроет).
 """
 import queue
 import shutil
@@ -19,7 +20,9 @@ IDLE_CLOSE = 30 * 60  # сеанс без данных 30 мин — закры�
 class Session:
     def __init__(self, folder, log):
         self.folder, self.log = folder, log
-        self.out = Writer(folder / "down.dat")
+        self.resumed = (folder / "served").exists()
+        (folder / "served").touch()
+        self.out = Writer(folder, "down")
         self.chans = {}  # канал -> (сокет, очередь на отправку)
         self.last = time.time()
         self.alive = True
@@ -35,7 +38,7 @@ class Session:
         sock.settimeout(None)
         self.chans[chan] = (sock, q)
         self.out.send(chan, OK)
-        sender = threading.Thread(target=self._sender, args=(chan, sock, q), daemon=True)
+        sender = threading.Thread(target=self._sender, args=(sock, q), daemon=True)
         sender.start()
         try:
             while True:
@@ -55,7 +58,8 @@ class Session:
             pass
         self.chans.pop(chan, None)
 
-    def _sender(self, chan, sock, q):
+    @staticmethod
+    def _sender(sock, q):
         while True:
             item = q.get()
             try:
@@ -91,12 +95,12 @@ class Session:
 
     def run(self):
         self.out.send(0, HELLO)
-        threading.Thread(target=reader, args=(self.folder / "up.dat", self.on_record, lambda: self.alive),
+        threading.Thread(target=reader, args=(self.folder, "up", self.on_record, lambda: self.alive, self.resumed),
                          daemon=True).start()
         while time.time() - self.last < IDLE_CLOSE:
             time.sleep(5)
         self.alive = False
-        for sock, q in list(self.chans.values()):
+        for _, q in list(self.chans.values()):
             q.put(KILL)
         self.out.close()
         time.sleep(1)
@@ -111,13 +115,13 @@ def run(share, log):
         try:
             net.mkdir(parents=True, exist_ok=True)
             for d in net.glob("s-*"):
-                if d.name in served or not (d / "up.dat").exists() or not (d / "down.dat").exists():
+                if d.name in served or not (d / "up-0.dat").exists() and not (d / "served").exists():
                     continue
-                if time.time() - d.stat().st_mtime > 24 * 3600:  # брошенный старый сеанс
-                    shutil.rmtree(d, ignore_errors=True)
+                if time.time() - max(p.stat().st_mtime for p in d.iterdir()) > IDLE_CLOSE:
+                    shutil.rmtree(d, ignore_errors=True)  # брошенный сеанс (ПК без интернета выключили)
                     continue
                 served.add(d.name)
-                log(f"интернет: новый сеанс {d.name}")
+                log(f"интернет: сеанс {d.name}")
                 threading.Thread(target=Session(d, log).run, daemon=True).start()
         except Exception as e:
             log(f"интернет: {e}")

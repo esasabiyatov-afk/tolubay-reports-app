@@ -1,10 +1,10 @@
 """Интернет через сетевой диск — сторона ПК без интернета.
 
-Запускается Python-ом прямо с R: (runtime боевой сборки). Слушает 127.0.0.1:8080 —
-Chrome настраивается на этот адрес. Создаёт сеанс net\\s-<id> (up.dat, down.dat) и гоняет
-через него все соединения браузера; рабочий ПК (net_worker.py) выходит с ними в интернет.
-Порт слушаем только на 127.0.0.1 (петля) — брандмауэр не трогаем.
-Запуск: python net_proxy.py [папка claude-chat] [порт]
+Запускается скрыто (pythonw) Python-ом прямо с R: (runtime боевой сборки). Слушает 127.0.0.1:8080 —
+на него настроен Chrome. Создаёт сеанс net\\s-<id> (up-N.dat, down-N.dat) и гоняет через него все
+соединения браузера; рабочий ПК (net_worker.py) выходит с ними в интернет.
+Порт слушаем только на 127.0.0.1 (петля) — брандмауэр не трогаем. Второй экземпляр сразу выходит.
+Запуск: pythonw net_proxy.py [папка claude-chat] [порт]
 """
 import itertools
 import os
@@ -24,14 +24,12 @@ PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
 
 chans = {}  # канал -> очередь записей от рабочего ПК
 ids = itertools.count(1)
-connected = threading.Event()
 
 
 def on_record(chan, kind, data):
-    if kind == HELLO:
-        if not connected.is_set():
-            connected.set()
-            print("Связь с рабочим ПК есть — можно пользоваться интернетом.", flush=True)
+    if kind == HELLO:  # рабочий ПК (пере)подключился — старые соединения уже мертвы, закрыть их
+        for q in list(chans.values()):
+            q.put((END, b""))
         return
     q = chans.get(chan)
     if q:
@@ -124,26 +122,23 @@ def handle(client, out):
 
 
 def main():
-    net = SHARE / "net"
-    if not SHARE.exists():
-        print("Не вижу папку на сетевом диске:", SHARE, "— проверьте, что диск R: подключён.")
-        time.sleep(10)
-        return
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         srv.bind(("127.0.0.1", PORT))
     except OSError:
-        print(f"Интернет уже включён (порт {PORT} занят) — это окно можно закрыть.")
-        time.sleep(10)
-        return
-    sess = net / ("s-" + uuid.uuid4().hex[:12])
-    sess.mkdir(parents=True)
-    (sess / "down.dat").write_bytes(b"")
-    out = Writer(sess / "up.dat")
-    threading.Thread(target=reader, args=(sess / "down.dat", on_record), daemon=True).start()
+        return  # уже запущен
+    net = SHARE / "net"
+    while True:  # диск R: при входе в Windows может подключиться не сразу
+        try:
+            sess = net / ("s-" + uuid.uuid4().hex[:12])
+            sess.mkdir(parents=True)
+            break
+        except OSError:
+            time.sleep(10)
+    (sess / "down-0.dat").write_bytes(b"")
+    out = Writer(sess, "up", 0)
+    threading.Thread(target=reader, args=(sess, "down", on_record), daemon=True).start()
     srv.listen(200)
-    print("Интернет через сетевой диск включён. Не закрывайте это окно, пока пользуетесь интернетом.")
-    print("Жду связи с рабочим ПК...", flush=True)
     while True:
         try:
             client, _ = srv.accept()

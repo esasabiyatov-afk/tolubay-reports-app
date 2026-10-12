@@ -60,9 +60,23 @@ $att = New-Object System.Windows.Forms.Button; $att.Text = 'Файл…'; $att.L
 $chats = New-Object System.Windows.Forms.Button; $chats.Text = 'Чаты…'; $chats.Location = '668,72'; $chats.Size = '128,26'; $chats.Anchor = 'Top,Right'
 $new = New-Object System.Windows.Forms.Button; $new.Text = 'Новый разговор'; $new.Location = '668,100'; $new.Size = '128,26'; $new.Anchor = 'Top,Right'
 $stop = New-Object System.Windows.Forms.Button; $stop.Text = 'Стоп'; $stop.Location = '668,128'; $stop.Size = '128,26'; $stop.Anchor = 'Top,Right'; $stop.Enabled = $false
-$status = New-Object System.Windows.Forms.Label; $status.Location = '8,132'; $status.Size = '650,26'; $status.Anchor = 'Left,Right,Bottom'
+$status = New-Object System.Windows.Forms.Label; $status.Location = '8,132'; $status.Size = '420,26'; $status.Anchor = 'Left,Right,Bottom'
+# модель и усилие для заданий (запоминаются на этом ПК)
+$modelBox = New-Object System.Windows.Forms.ComboBox; $modelBox.DropDownStyle = 'DropDownList'
+$modelBox.Location = '434,129'; $modelBox.Size = '112,26'; $modelBox.Anchor = 'Right,Bottom'
+[void]$modelBox.Items.AddRange(@('Модель', 'opus', 'sonnet', 'haiku'))
+$effortBox = New-Object System.Windows.Forms.ComboBox; $effortBox.DropDownStyle = 'DropDownList'
+$effortBox.Location = '550,129'; $effortBox.Size = '108,26'; $effortBox.Anchor = 'Right,Bottom'
+[void]$effortBox.Items.AddRange(@('Усилие', 'low', 'medium', 'high', 'xhigh', 'max'))
+$prefFile = Join-Path $local 'prefs.txt'
+$pref = if (Test-Path $prefFile) { @([IO.File]::ReadAllText($prefFile).Split('|')) } else { @('', '') }
+$modelBox.SelectedIndex = [Math]::Max(0, $modelBox.Items.IndexOf($pref[0]))
+$effortBox.SelectedIndex = [Math]::Max(0, $effortBox.Items.IndexOf($(if ($pref.Count -gt 1) { $pref[1] } else { '' })))
+function Opt($cb) { if ($cb.SelectedIndex -gt 0) { [string]$cb.SelectedItem } else { '' } }
+$savePref = { [IO.File]::WriteAllText($prefFile, (Opt $modelBox) + '|' + (Opt $effortBox)) }
+$modelBox.Add_SelectedIndexChanged($savePref); $effortBox.Add_SelectedIndexChanged($savePref)
 $status.ForeColor = [System.Drawing.Color]::DimGray
-$bottom.Controls.AddRange(@($box, $send, $att, $chats, $new, $stop, $status))
+$bottom.Controls.AddRange(@($box, $send, $att, $chats, $new, $stop, $status, $modelBox, $effortBox))
 $script:progShown = 0
 $form.Controls.Add($hist); $form.Controls.Add($bottom)
 
@@ -135,7 +149,7 @@ $send.Add_Click({
         $dst = Join-Path $filesDir $id; New-Item -ItemType Directory $dst | Out-Null
         foreach ($f in $script:attach) { Copy-Item -LiteralPath $f -Destination $dst; $names += [IO.Path]::GetFileName($f) }
     }
-    $req = @{ id = $id; conv = $script:conv; text = $text; files = $names; pc = $env:COMPUTERNAME; user = $env:USERNAME }
+    $req = @{ id = $id; conv = $script:conv; text = $text; files = $names; pc = $env:COMPUTERNAME; user = $env:USERNAME; model = (Opt $modelBox); effort = (Opt $effortBox) }
     $tmp = Join-Path $inbox "$id.tmp"
     [IO.File]::WriteAllText($tmp, ($req | ConvertTo-Json), $utf8)
     Move-Item -LiteralPath $tmp -Destination (Join-Path $inbox "$id.ask.json")
@@ -188,11 +202,14 @@ $box.Add_KeyDown({ if ($_.KeyCode -eq 'Enter' -and $_.Control) { $send.PerformCl
 
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 2000
 $timer.Add_Tick({
-    $online = $false
+    $online = $false; $limit = ''
     try {
         $h = (ReadShared (Join-Path $root 'host.json')) | ConvertFrom-Json
-        $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]$h.time
-        $online = $age -lt 60
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $online = ($now - [double]$h.time) -lt 60
+        if ($h.limit_until -and [double]$h.limit_until -gt $now) {
+            $limit = [DateTimeOffset]::FromUnixTimeSeconds([long]$h.limit_until).LocalDateTime.ToString('HH:mm')
+        }
     } catch {}
     if ($script:pending) {
         $prog = Join-Path $outbox "$($script:pending).progress.txt"
@@ -216,7 +233,9 @@ $timer.Add_Tick({
         }
     }
     $files = if ($script:attach.Count) { '   Прикреплено файлов: ' + $script:attach.Count } else { '' }
-    if ($script:pending) {
+    if ($limit) {
+        $status.Text = "Лимит Claude исчерпан — задания продолжатся сами около $limit." + $files
+    } elseif ($script:pending) {
         if (Test-Path (Join-Path $inbox "$($script:pending).work.json")) { $status.Text = 'Claude работает…' + $files }
         elseif ($online) { $status.Text = 'Задание отправлено, ждём очереди…' + $files }
         else { $status.Text = 'Задание ждёт: рабочий ПК сейчас не на связи (начнёт, когда его включат).' + $files }
