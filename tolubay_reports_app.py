@@ -707,7 +707,6 @@ def prune_memorial_orders(folder: Path, pattern: str = "Сводный мемо�
 
 # ---------- «Формы Нацбанка» (формы 1, 2 + пробный баланс и выписки — письмом в Outlook) ----------
 
-NBF_DIR = APP_DIR / "ready-reports" / "Нацбанк формы"  # хранится только форма 2 (ей нужна форма прошлого дня)
 NBF_SETTINGS = APP_DIR / "nbkr-forms-settings.json"  # адрес «Кому» (данные пользователя, выкладка не трогает)
 NBF_TEMPLATES = APP_DIR / "nbkr-forms-templates"
 NBF_LOCK = threading.Lock()
@@ -740,10 +739,9 @@ def nbf_state(service: "ReportService", text: str = "") -> dict[str, Any]:
 
     day = datetime.strptime(text.strip(), "%d.%m.%Y").date() if text.strip() else nbf_report_day(service)
     treasury, loans = nbkr_forms.find_sources(nbf_all_dir(), day)
-    previous = nbkr_forms.previous_form2(NBF_DIR, day) if day.weekday() else None
     return {"day": day.strftime("%d.%m.%Y"), "to": nbf_settings().get("to", ""),
             "treasury": treasury.name if treasury else "", "loans": loans.name if loans else "",
-            "previous": previous.name if previous else "", "monday": day.weekday() == 0}
+            "monday": day.weekday() == 0}
 
 
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
@@ -846,30 +844,23 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
         files.append(form1)
 
         # форма 2: К 3.2 за день + форма прошлого рабочего дня этой недели
+        # форма 2: К3 за каждый день с понедельника по день отчёта (ничего не храним); праздник — АБС ничего не даёт
         new_days = [nf.read_k3(client.k3_report(day, tmp / "k3"), day)]
-        previous = nf.previous_form2(NBF_DIR, day) if day.weekday() else None
-        start = day - timedelta(days=day.weekday())  # нет формы за прошлые дни недели — К3 за недостающие дни
-        if previous:
-            m = nf.FORM2_NAME.match(previous.name)
-            start = date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1))) + timedelta(days=1)
-        filled = []
-        for back in range((day - start).days):
-            other = start + timedelta(days=back)
+        skipped = []
+        for back in range(day.weekday()):
+            other = day - timedelta(days=day.weekday() - back)
             try:
                 k3 = nf.read_k3(client.k3_report(other, tmp / "k3"), other)
             except (ValueError, IndexError, JobFailedError):
-                continue  # праздник: АБС за день ничего не даёт
-            if k3.vla or k3.kob:
+                k3 = None
+            if k3 and (k3.vla or k3.kob):
                 new_days.append(k3)
-                filled.append(f"{other:%d.%m}")
-        if filled:
-            notes.append("в форму 2 дни " + ", ".join(filled) + " взяты из К3 (формы за эти дни не было) — проверьте")
-        NBF_DIR.mkdir(parents=True, exist_ok=True)
-        form2 = NBF_DIR / nf.form2_name(day)
-        days = nf.build_form2(NBF_TEMPLATES / nf.FORM2_SAMPLE, previous, new_days, form2)
-        expected = day.weekday() + 1
-        if days < expected:
-            notes.append(f"в форме 2 дней: {days} из {expected} (праздник?)")
+            else:
+                skipped.append(f"{other:%d.%m}")
+        if skipped:
+            notes.append("в форме 2 нет дней " + ", ".join(skipped) + " — АБС за них ничего не дала (праздник?)")
+        form2 = tmp / nf.form2_name(day)
+        days = nf.build_form2(NBF_TEMPLATES / nf.FORM2_SAMPLE, new_days, form2)
         files.append(form2)
         files.append(trial)
         for group in nf.GROUPS:
@@ -884,7 +875,6 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
             nbf_outlook(to, nf.mail_subject(day), body, files)
         finally:
             tmp_holder.cleanup()
-        nf.prune_form2(NBF_DIR)
         settings = nbf_settings()
         if settings.get("to") != to:
             settings["to"] = to
@@ -1971,7 +1961,7 @@ function nfInfo(t,c){let e=document.getElementById('nf_info');e.className=c||'no
 async function nfInit(){if(window.__nfInit)return;window.__nfInit=1;await nfState()}
 async function nfState(){let s=document.getElementById('nf_src');s.className='note';s.textContent='Проверяю файлы в R:\\ALL…';try{let x=await api('/api/nbforms-state',{date:v('nf_date')});document.getElementById('nf_date').value=x.day;let to=document.getElementById('nf_to');if(!to.value)to.value=x.to;
 let part=(t,n)=>n?'✓ '+t+': '+nfEsc(n):'<span class="error">✗ '+t+': файла ещё нет</span>';
-s.innerHTML=part('казначейство',x.treasury)+'<br>'+part('кредитный отдел',x.loans)+'<br>'+(x.monday?'Понедельник — форма 2 начинается заново; остатки на начало дня — по пробному балансу.':(x.previous?'Форма 2: дописываю к «'+nfEsc(x.previous)+'»':'<span class="warn">Формы 2 за прошлые дни этой недели нет — будет только этот день</span>'))}catch(e){s.className='error';s.textContent=e.message}}
+s.innerHTML=part('казначейство',x.treasury)+'<br>'+part('кредитный отдел',x.loans)+'<br>'+(x.monday?'Понедельник: остатки на начало дня — по пробному балансу.':'Форма 2 — К3 за каждый день с понедельника.')}catch(e){s.className='error';s.textContent=e.message}}
 function nfRun(){if(!v('nf_to')){nfInfo('Укажите адрес «Кому»','error');return}if(!confirm('Сформировать формы за '+v('nf_date')+' и создать письмо на '+v('nf_to')+'?\nПисьмо только откроется в Outlook — отправляете вы сами.'))return;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.remove('hidden');document.getElementById(document.getElementById('nf_lg').value?'nf_pw':'nf_lg').focus()}
 function nfLoginCancel(){document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');nfInfo('Отменено','error')}
 async function nfRunWithLogin(e){e.preventDefault();let lg=v('nf_lg'),pw=document.getElementById('nf_pw').value;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');let r=document.getElementById('nf_result');r.innerHTML='';nfInfo('Формирую… (2–4 минуты: пробный баланс, отчёт по шаблону, опердневник, К3, 10 выписок)');

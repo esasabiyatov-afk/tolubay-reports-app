@@ -7,7 +7,7 @@
   лист 3 в понедельник: «Остаток на начало дня» — входящее сальдо пробного баланса за этот день;
   лист 4 — опердневник: принятые (Кт 20203, потом 20204) от 1 млн сом и закрытые (Дт 20203, 20204) от 500 тыс.
   на один счёт за день; ставка, срок, филиал — из карточки депозита (нужен вход с доступом ко всем филиалам).
-Форма №2 — «Отчёт К3» (K 3.2) за день дописывается к форме прошлого рабочего дня этой недели (в понедельник — новая).
+Форма №2 — «Отчёт К3» (K 3.2) за каждый день с понедельника по день отчёта (ничего не храним).
 Кроме форм в письмо идут пробный баланс и сводные выписки по 10 балансовым группам — всего 13 файлов.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,7 +31,6 @@ CURRENCY_LABEL = {417: "сом", 840: "доллар США", 978: "евро", 64
 WEEKDAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 FORM1_TEMPLATE = "Форма №1 0812 формула.xlsx"
 FORM2_SAMPLE = "Форма №2 образец.xlsx"
-FORM2_NAME = re.compile(r"^Форма №2 за (\d{2})\.(\d{2})\.(\d{2})\.xlsx$")
 SHEET_COR, SHEET_LOANS, SHEET_DEP, SHEET_ACC, SHEET_LIQ = (
     "1. Корсчета", "2. Выданные кредиты", "3. Инф. по вкладчикам", "4. Принятые и закрытые ср.вкл.", "5. Ликвидность")
 
@@ -356,62 +355,14 @@ def read_k3(path: Path, day: date) -> K3Day:
     return K3Day(day, vla, kob, ratio, accounts, sums)
 
 
-def previous_form2(folder: Path, day: date) -> Path | None:
-    """Последняя форма 2 этой же недели до дня (праздник пропущен — берём то, что было)."""
-    monday = day - timedelta(days=day.weekday())
-    best = None
-    for p in folder.glob("Форма №2 за *.xlsx"):
-        m = FORM2_NAME.match(p.name)
-        if not m:
-            continue
-        d = date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1)))
-        if monday <= d < day and (best is None or d > best[0]):
-            best = (d, p)
-    return best[1] if best else None
-
-
 TOP_FIRST, TOP_ROWS, AVG_ROW, BLOCK_FIRST, BLOCK_STEP, BLOCKS = 3, 12, 15, 20, 9, 5
 
 
-def _top_days(ws) -> list[tuple[date, float, float, float]]:
-    days = []
-    for r in range(TOP_FIRST, TOP_FIRST + TOP_ROWS):
-        v = ws.cell(r, 2).value
-        if isinstance(v, datetime) and ws.cell(r, 3).value not in (None, ""):
-            days.append((v.date(), _num(ws.cell(r, 3).value), _num(ws.cell(r, 4).value), _num(ws.cell(r, 5).value)))
-    return days
-
-
-def _read_block(ws, index: int) -> K3Day | None:
-    r = BLOCK_FIRST + BLOCK_STEP * index
-    title = str(ws.cell(r, 3).value or "")
-    m = re.search(r"(\d{2}\.\d{2}\.\d{4})", title)
-    if not m:
-        return None
-    accounts, sums = [], []
-    for row_codes, row_sums in ((r + 2, r + 3), (r + 5, r + 6)):
-        for c in range(2, ws.max_column + 1):
-            code = ws.cell(row_codes, c).value
-            if code in (None, ""):
-                continue
-            accounts.append(str(code).strip())
-            sums.append(_num(ws.cell(row_sums, c).value))
-    return K3Day(datetime.strptime(m.group(1), "%d.%m.%Y").date(), 0, 0, 0, accounts, sums)
-
-
-def build_form2(sample: Path, previous: Path | None, new_days: list[K3Day], out: Path) -> int:
-    """Дни недели: из прошлой формы + новые; таблица сверху, «Ср.значение», расшифровка — блок на своём дне недели
+def build_form2(sample: Path, new_days: list[K3Day], out: Path) -> int:
+    """Дни недели из К3: таблица сверху, «Ср.значение», расшифровка — блок на своём дне недели
     (пн — строка 20, вт — 29 … пт — 56; праздник — пустой блок). Вернуть число дней."""
     days: dict[date, tuple[float, float, float]] = {}
     blocks: dict[date, K3Day] = {}
-    if previous:
-        old = openpyxl.load_workbook(previous).worksheets[0]
-        for d, vla, kob, ratio in _top_days(old):
-            days[d] = (vla, kob, ratio)
-        for i in range(BLOCKS):
-            b = _read_block(old, i)
-            if b:
-                blocks[b.day] = b
     for k3 in new_days:
         days[k3.day] = (k3.vla, k3.kob, k3.ratio)
         blocks[k3.day] = k3
@@ -453,13 +404,3 @@ def build_form2(sample: Path, previous: Path | None, new_days: list[K3Day], out:
                 ws.cell(codes_row + 1, j).value = value
     wb.save(out)
     return len(order)
-
-
-def prune_form2(folder: Path, keep_days: int = 14) -> None:
-    border = datetime.now().timestamp() - keep_days * 86400
-    for p in folder.glob("Форма №2 за *.xlsx"):
-        try:
-            if p.stat().st_mtime < border:
-                p.unlink()
-        except OSError:
-            pass
