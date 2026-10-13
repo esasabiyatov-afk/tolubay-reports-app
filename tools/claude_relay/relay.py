@@ -53,7 +53,9 @@ SYSTEM = (
     "На ПК пользователя работает помощник: выполнить там команду PowerShell или Python, передать файл туда/оттуда — "
     "\"C:\\Users\\Карабаева Ж\\Documents\\Python_portable\\python.exe\" "
     "\"C:\\Users\\Карабаева Ж\\Documents\\tolubay-reports-app\\tools\\claude_relay\\remote.py\" (--help; "
-    "многострочный код и кавычки — через -f файл). Там Windows 8.1 32-бит, PowerShell 4, Python 3.11 с R:."
+    "многострочный код и кавычки — через -f файл). Там Windows 8.1 32-бит, PowerShell 4, Python 3.11 с R:. "
+    "Как пользователь называет компьютеры: его ПК UBUIO_03_BO — «03», рабочий ПК с Claude Code OVO-MAIL — «ОВО»; "
+    "в ответах называй их так же."
 )
 
 
@@ -292,7 +294,8 @@ def handle(ask_path):
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CHATS_MAX = 40
-_chat_cache = {}  # путь -> (mtime, пункт списка или None — не показывать)
+_chat_cache = {}  # путь -> (mtime, пункт списка или None, было ли задание с другого ПК, текст)
+CHATS_KEEP = WORK / "chats-keep.txt"
 
 
 def _clean_text(s):
@@ -341,9 +344,14 @@ def parse_session(path):
 def export_chats():
     """Разговоры с заданиями с другого ПК -> chats\\index.json и chats\\<id>.txt на сетевом диске.
 
-    Чаты, начатые только в приложении на этом ПК, не показываем (решение заказчика 13.10.2026)."""
+    Чаты, начатые только в приложении на этом ПК, не показываем (решение заказчика 13.10.2026),
+    кроме названий из chats-keep.txt (по строке на чат)."""
     out = SHARE / "chats"
     out.mkdir(exist_ok=True)
+    try:
+        keep_titles = {s.strip() for s in CHATS_KEEP.read_text(encoding="utf-8-sig").splitlines() if s.strip()}
+    except OSError:
+        keep_titles = set()
     files = [p for p in CLAUDE_PROJECTS.glob("*/*.jsonl")
              if "TolubayClaudeRelay" not in p.parent.name and not p.parent.name.endswith("Local-Temp")]
     files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
@@ -355,8 +363,8 @@ def export_chats():
             break
         mt = p.stat().st_mtime
         cached = _chat_cache.get(p)
-        if cached and cached[0] == mt and (cached[1] is None or (out / (p.stem + ".txt")).exists()):
-            item = cached[1]
+        if cached and cached[0] == mt:
+            _, item, remote, body = cached
         else:
             try:
                 title, cwd, body, remote = parse_session(p)
@@ -364,12 +372,14 @@ def export_chats():
                 log(f"чат {p.stem}: {e}")
                 continue
             item = None
-            if remote and body and cwd and Path(cwd).exists():
-                (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
+            if body and cwd and Path(cwd).exists():
                 item = {"id": p.stem, "title": title, "time": mt, "cwd": cwd}
-            _chat_cache[p] = (mt, item)
-        if item is None or item["title"] in titles:
+            _chat_cache[p] = (mt, item, remote, body)
+        if item is None or item["title"] in titles or not (remote or item["title"] in keep_titles):
             continue
+        txt = out / (p.stem + ".txt")
+        if not txt.exists() or txt.stat().st_mtime < mt:
+            txt.write_text(body, encoding="utf-8", newline="")
         titles.add(item["title"])
         items.append(item)
     write_json(out / "index.json", items)
