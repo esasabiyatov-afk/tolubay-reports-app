@@ -1552,12 +1552,13 @@ class TolubayClient:
         _, _, path = self._download_result((job.get("JobResults") or [])[0], Path(output_dir).expanduser().resolve(), "Отчет К3")
         return path
 
-    def account_statement_xls(self, account_no: str, day: date, output_dir: str | Path) -> Path:
-        """«Массив лицевых счетов» → «Выписка по счету» за один день (все валюты) — XLS, как кнопка АБС; только чтение."""
+    def account_statement_xls(self, account_no: str, day: date, output_dir: str | Path, currency: int | None = 417) -> Path:
+        """«Массив лицевых счетов» → «Выписка по счету» за один день (валюта; None — все) — XLS, как кнопка АБС; только чтение."""
         self._require_authenticated()
         stamp = f"{day:%d.%m.%Y} 0:00:00"
         query = urlencode({
-            "Accounts": account_no.strip(), "StartDate": stamp, "EndDate": stamp, "Currency.All": "True",
+            "Accounts": account_no.strip(), "StartDate": stamp, "EndDate": stamp,
+            **({"Currency.All": "True"} if currency is None else {"Currency.All": "False", "Currency.Value": str(currency)}),
             "DisplaySummaryBalancesEachDay": "false", "DisplaySummaryTurnoversEachDay": "false",
             "ExcludeAccountsWithoutTurnovers": "false", "ExcludeRevaluationTransactions": "true",
         })
