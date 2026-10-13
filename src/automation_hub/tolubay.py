@@ -107,6 +107,7 @@ REPORT_EXECUTE_PATHS = frozenset(
 # «Отчёт К3» (К 3.2 для формы 2): окно отчёта и запуск задания — только формирование отчёта
 K3_REPORT = f"{ROOT}/GeneralBook/K3Report"
 K3_REPORT_PATHS = frozenset({K3_REPORT, f"{K3_REPORT}/CheckService", f"{K3_REPORT}/Run"})
+ACCOUNT_STATEMENT = f"{ROOT}/GeneralBook/Account/StatementReport"  # «Массив лицевых счетов» → «Выписка по счету» (GET, ответ — ссылка на XLS)
 GENERAL_BOOK_VIEW = f"{GENERAL_BOOK_TRANSACTIONS}/View"  # кнопка «Просмотр» опердневника (GET, только показ)
 
 # The client-lookup launcher needs only these POST endpoints.  Although the
@@ -1550,6 +1551,35 @@ class TolubayClient:
         job = self._wait_for_job(key, timeout_seconds, old)
         _, _, path = self._download_result((job.get("JobResults") or [])[0], Path(output_dir).expanduser().resolve(), "Отчет К3")
         return path
+
+    def account_statement_xls(self, account_no: str, day: date, output_dir: str | Path) -> Path:
+        """«Массив лицевых счетов» → «Выписка по счету» за один день (все валюты) — XLS, как кнопка АБС; только чтение."""
+        self._require_authenticated()
+        stamp = f"{day:%d.%m.%Y} 0:00:00"
+        query = urlencode({
+            "Accounts": account_no.strip(), "StartDate": stamp, "EndDate": stamp, "Currency.All": "True",
+            "DisplaySummaryBalancesEachDay": "false", "DisplaySummaryTurnoversEachDay": "false",
+            "ExcludeAccountsWithoutTurnovers": "false", "ExcludeRevaluationTransactions": "true",
+        })
+        body, _, _ = self._request("GET", f"{ACCOUNT_STATEMENT}?{query}")
+        try:
+            answer = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ProtocolError("Выписка по счёту: АБС вернула не JSON") from exc
+        docs = answer.get("Documents") or []
+        if answer.get("State") != 0 or not docs:
+            raise ProtocolError(f"Выписка по счёту не сформирована: {answer.get('Message') or 'АБС не дала файл'}")
+        data, headers, _ = self._request("GET", str(docs[0]["Url"]))
+        if headers.get_content_type() == "text/html" or not data:
+            raise ProtocolError("Выписка по счёту: вместо файла пришла страница АБС")
+        name = self._content_disposition_name(headers) or str(docs[0].get("FileName") or f"AccountStatementReport-{account_no}.xls")
+        folder = Path(output_dir).expanduser().resolve()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        part = target.with_suffix(target.suffix + ".part")
+        part.write_bytes(data)
+        part.replace(target)
+        return target
 
     def transaction_view(self, position: int | str, positionn: int | str = 0) -> dict[str, Any]:
         """Окно «Просмотр» проводки опердневника (суммы в валюте и в сомах) — только показ."""

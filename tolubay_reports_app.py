@@ -753,6 +753,50 @@ def nbf_state(service: "ReportService", text: str = "") -> dict[str, Any]:
             "monday": day.weekday() == 0}
 
 
+# ---------- мини-вкладка «Выписка в ALL»: выписка по счёту из «Массива лицевых счетов» → R:\ALL ----------
+
+ACC_STATEMENT_ACCOUNT = "1166090100000684"  # 60901 «Доходы(убытки) по валюте» (курсовая разница)
+
+
+def acc_state(service: "ReportService", text: str = "") -> dict[str, Any]:
+    day = datetime.strptime(text.strip(), "%d.%m.%Y").date() if text.strip() else nbf_report_day(service)
+    target = nbf_all_dir() / f"AccountStatementReport-{ACC_STATEMENT_ACCOUNT} за {day:%d.%m.%Y}.xls"
+    return {"day": day.strftime("%d.%m.%Y"), "account": ACC_STATEMENT_ACCOUNT, "folder": str(nbf_all_dir()),
+            "name": target.name, "exists": target.exists()}
+
+
+def acc_run(service: "ReportService", text: str) -> dict[str, Any]:
+    """Скачать выписку за день отчёта и положить в R:\\ALL (только чтение АБС; запись — один файл в ALL)."""
+    import xlrd
+
+    day = datetime.strptime(text.strip(), "%d.%m.%Y").date()
+    form = service.with_relogin(lambda: service.require_client().transaction_form())
+    opday = datetime.fromisoformat(form["date"][:19]).date()
+    if day >= opday:
+        raise ValueError(f"День {day:%d.%m.%Y} в АБС ещё не закрыт (опердень {opday:%d.%m.%Y}) — выписка будет неполной. "
+                         "Дождитесь перехода дня.")
+    folder = nbf_all_dir()
+    if not folder.is_dir():
+        raise ValueError(f"Нет доступа к {folder} — файл не загружен")
+    with tempfile.TemporaryDirectory() as tmp:
+        got = service.with_relogin(lambda: service.require_client().account_statement_xls(ACC_STATEMENT_ACCOUNT, day, tmp))
+        sheet = xlrd.open_workbook(str(got)).sheet_by_index(0)
+        cells = [sheet.cell_value(r, c) for r in range(sheet.nrows) for c in range(sheet.ncols)]
+        if not any(ACC_STATEMENT_ACCOUNT in str(v) for v in cells):
+            raise ValueError("В скачанной выписке нет нужного счёта — файл не загружен")
+        period = [xlrd.xldate_as_datetime(v, 0).date() for v in sheet.row_values(2) if isinstance(v, float)]
+        if period != [day, day]:
+            raise ValueError(f"Выписка сформирована за другой период ({period}) — файл не загружен")
+        moves = sum(1 for v in (sheet.cell_value(r, 0) for r in range(sheet.nrows)) if str(v).startswith(f"{day:%Y-%m-%d}"))
+        target = folder / f"AccountStatementReport-{ACC_STATEMENT_ACCOUNT} за {day:%d.%m.%Y}.xls"
+        replaced = target.exists()
+        part = target.with_suffix(".xls.part")
+        shutil.copyfile(got, part)
+        os.replace(part, target)
+    print(f"[Выписка в ALL] {day:%d.%m.%Y}: {target} ({moves} проводок{', заменён' if replaced else ''})", flush=True)
+    return {"day": day.strftime("%d.%m.%Y"), "path": str(target), "name": target.name, "moves": moves, "replaced": replaced}
+
+
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -1769,7 +1813,11 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button></div>
+<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button></div>
+<div id="tab_accstmt" class="hidden"><section class="run"><h2>Выписка по счёту в папку ALL</h2>
+<div class="note">«Массив лицевых счетов» → «Выписка по счету» по счёту <b id="as_acc">1166090100000684</b> за день отчёта, все валюты. Файл кладётся на сервер в <span id="as_folder">R:\ALL</span>. Делать после перехода дня в АБС.</div>
+<div class="row" style="margin-top:6px"><label>За день<input id="as_date" style="width:110px" onchange="asState()"></label><button onclick="asRun()" style="padding:8px 18px;font-size:14px"><b>Скачать и загрузить в ALL</b></button><span id="as_info" class="note"></span></div>
+<div id="as_name" class="note"></div></section></div>
 <div id="nf_login_box" class="modal hidden"><form onsubmit="nfRunWithLogin(event)" autocomplete="off"><h2>Вход в АБС</h2><p class="note">Нужен вход, которому видны депозиты всех филиалов. Логин и пароль нигде не сохраняются.</p><label>Ваш логин АБС<input id="nf_lg" autocomplete="off"></label><label>Пароль<input id="nf_pw" type="password" autocomplete="new-password"></label><button><b>Войти и сформировать</b></button> <button type="button" onclick="nfLoginCancel()">Отмена</button></form></div>
 <div id="tab_nbforms" class="hidden"><section class="run"><h2>Формы 1, 2, пробный баланс и выписки — письмом в Outlook</h2>
 <div class="row"><label>За день<input id="nf_date" style="width:110px" onchange="nfState()"></label><label style="flex:1">Кому (почта; несколько — через ;)<input id="nf_to" placeholder="адрес@nbkr.kg"></label></div>
@@ -1974,7 +2022,10 @@ function nfLoginCancel(){document.getElementById('nf_pw').value='';document.getE
 async function nfRunWithLogin(e){e.preventDefault();let lg=v('nf_lg'),pw=document.getElementById('nf_pw').value;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');let r=document.getElementById('nf_result');r.innerHTML='';nfInfo('Формирую… (2–4 минуты: пробный баланс, отчёт по шаблону, опердневник, К3, 10 выписок)');
 try{let x=await api('/api/nbforms-run',{date:v('nf_date'),to:v('nf_to'),login:lg,password:pw});nfInfo('Готово за '+x.seconds+' с — письмо открыто в Outlook, проверьте и нажмите «Отправить»','ok');
 r.innerHTML='<ol>'+x.files.map(f=>'<li>'+nfEsc(f)+'</li>').join('')+'</ol><p class="note">Кредитов: '+x.loans+'; принятых вкладов: '+x.accepted+'; закрытых: '+x.closed+'; дней в форме 2: '+x.form2_days+'</p>'+x.notes.map(n=>'<p class="warn">'+nfEsc(n)+'</p>').join('')}catch(e){nfInfo(e.message,'error')}}
-function showTab(n){if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function asInfo(t,c){let e=document.getElementById('as_info');e.className=c||'note';e.textContent=t}
+async function asState(){try{let x=await api('/api/accstmt-state',{date:v('as_date')});document.getElementById('as_date').value=x.day;document.getElementById('as_acc').textContent=x.account;document.getElementById('as_folder').textContent=x.folder;document.getElementById('as_name').textContent='Файл: '+x.name+(x.exists?' — за этот день уже есть, будет заменён':'');window.__asAsk=x}catch(e){asInfo(e.message,'error')}}
+async function asRun(){await asState();let x=window.__asAsk;if(!x)return;if(!confirm('Скачать выписку по счёту '+x.account+' за '+x.day+' и положить в '+x.folder+'?'+(x.exists?'\nФайл за этот день уже есть — он будет заменён.':'')))return;asInfo('Скачиваю…');try{let r=await api('/api/accstmt-run',{date:x.day});asInfo('Готово: '+r.name+' — проводок за день: '+r.moves+(r.replaced?' (заменил прежний файл)':''),'ok')}catch(e){asInfo(e.message,'error')}}
+function showTab(n){if(n==='accstmt')asState();if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -2171,6 +2222,10 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
                     payload = nbkr_sign_files("", list(data.get("files") or []))
+                elif path == "/api/accstmt-state":  # мини-вкладка «Выписка в ALL»
+                    payload = acc_state(service, str(data.get("date", "")))
+                elif path == "/api/accstmt-run":
+                    payload = acc_run(service, str(data.get("date", "")))
                 elif path == "/api/nbforms-state":  # «Формы Нацбанка»: день отчёта, есть ли файлы в R:\ALL, адрес
                     payload = nbf_state(service, str(data.get("date", "")))
                 elif path == "/api/nbforms-run":  # личный вход каждый раз; письмо только открывается в Outlook
