@@ -33,6 +33,7 @@ from automation_hub.statements import TRANSFER_GROUPS, load_clients, print_pdf, 
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
     AuthenticationError,
+    JobFailedError,
     MemorialOrderUser,
     ProtocolError,
     TolubayClient,
@@ -702,6 +703,242 @@ def prune_memorial_orders(folder: Path, pattern: str = "Сводный мемо�
                 old.unlink()
         except OSError:
             pass  # открыт в Excel — удалим в другой раз
+
+
+# ---------- «Формы Нацбанка» (формы 1, 2 + пробный баланс и выписки — письмом в Outlook) ----------
+
+NBF_SETTINGS = APP_DIR / "nbkr-forms-settings.json"  # адрес «Кому» (данные пользователя, выкладка не трогает)
+NBF_TEMPLATES = APP_DIR / "nbkr-forms-templates"
+NBF_LOCK = threading.Lock()
+
+
+def nbf_all_dir() -> Path:
+    """Папка R:\\ALL, куда казначейство и кредитный отдел кладут свои части формы 1."""
+    local = Path("R:/ALL")
+    return local if local.is_dir() else Path(r"\\192.168.0.55\Server\ALL")
+
+
+def nbf_settings() -> dict[str, Any]:
+    try:
+        return json.loads(NBF_SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def nbf_save_to(to: str) -> str:
+    settings = nbf_settings()
+    settings["to"] = to.strip()
+    tmp = NBF_SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, NBF_SETTINGS)
+    return settings["to"]
+
+
+def nbf_report_day(service: "ReportService") -> date:
+    """День отчёта: последний рабочий день до опердня АБС (вечером после перехода — сегодня, утром — вчера)."""
+    form = service.with_relogin(lambda: service.require_client().transaction_form())
+    day = datetime.fromisoformat(form["date"][:19]).date() - timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def nbf_state(service: "ReportService", text: str = "") -> dict[str, Any]:
+    from automation_hub import nbkr_forms
+
+    day = datetime.strptime(text.strip(), "%d.%m.%Y").date() if text.strip() else nbf_report_day(service)
+    treasury, loans = nbkr_forms.find_sources(nbf_all_dir(), day)
+    return {"day": day.strftime("%d.%m.%Y"), "to": nbf_settings().get("to", ""),
+            "treasury": treasury.name if treasury else "", "loans": loans.name if loans else "",
+            "monday": day.weekday() == 0}
+
+
+# ---------- мини-вкладка «Выписка в ALL»: выписка по счёту из «Массива лицевых счетов» → R:\ALL ----------
+
+ACC_STATEMENT_ACCOUNT = "1166090100000684"  # 60901 «Доходы(убытки) по валюте» (курсовая разница)
+
+
+def acc_state(service: "ReportService", text: str = "") -> dict[str, Any]:
+    day = datetime.strptime(text.strip(), "%d.%m.%Y").date() if text.strip() else nbf_report_day(service)
+    target = nbf_all_dir() / f"AccountStatementReport-{ACC_STATEMENT_ACCOUNT} за {day:%d.%m.%Y}.xls"
+    return {"day": day.strftime("%d.%m.%Y"), "account": ACC_STATEMENT_ACCOUNT, "folder": str(nbf_all_dir()),
+            "name": target.name, "exists": target.exists()}
+
+
+def acc_run(service: "ReportService", text: str) -> dict[str, Any]:
+    """Скачать выписку за день отчёта и положить в R:\\ALL (только чтение АБС; запись — один файл в ALL)."""
+    import xlrd
+
+    day = datetime.strptime(text.strip(), "%d.%m.%Y").date()
+    form = service.with_relogin(lambda: service.require_client().transaction_form())
+    opday = datetime.fromisoformat(form["date"][:19]).date()
+    if day >= opday:
+        raise ValueError(f"День {day:%d.%m.%Y} в АБС ещё не закрыт (опердень {opday:%d.%m.%Y}) — выписка будет неполной. "
+                         "Дождитесь перехода дня.")
+    folder = nbf_all_dir()
+    if not folder.is_dir():
+        raise ValueError(f"Нет доступа к {folder} — файл не загружен")
+    with tempfile.TemporaryDirectory() as tmp:
+        got = service.with_relogin(lambda: service.require_client().account_statement_xls(ACC_STATEMENT_ACCOUNT, day, tmp))
+        sheet = xlrd.open_workbook(str(got)).sheet_by_index(0)
+        cells = [sheet.cell_value(r, c) for r in range(sheet.nrows) for c in range(sheet.ncols)]
+        if not any(ACC_STATEMENT_ACCOUNT in str(v) for v in cells):
+            raise ValueError("В скачанной выписке нет нужного счёта — файл не загружен")
+        period = [xlrd.xldate_as_datetime(v, 0).date() for v in sheet.row_values(2) if isinstance(v, float)]
+        if period != [day, day]:
+            raise ValueError(f"Выписка сформирована за другой период ({period}) — файл не загружен")
+        moves = sum(1 for v in (sheet.cell_value(r, 0) for r in range(sheet.nrows)) if str(v).startswith(f"{day:%Y-%m-%d}"))
+        target = folder / f"AccountStatementReport-{ACC_STATEMENT_ACCOUNT} за {day:%d.%m.%Y}.xls"
+        replaced = target.exists()
+        part = target.with_suffix(".xls.part")
+        shutil.copyfile(got, part)
+        os.replace(part, target)
+    print(f"[Выписка в ALL] {day:%d.%m.%Y}: {target} ({moves} проводок{', заменён' if replaced else ''})", flush=True)
+    return {"day": day.strftime("%d.%m.%Y"), "path": str(target), "name": target.name, "moves": moves, "replaced": replaced}
+
+
+def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
+    """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = Path(tmp) / "mail.json"
+        spec.write_text(json.dumps({"to": to, "subject": subject, "body": body, "files": [str(f) for f in files]},
+                                   ensure_ascii=False), encoding="utf-8")
+        script = SCRIPT_DIR / "src" / "automation_hub" / "outlook_mail.ps1"
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", str(script),
+                                 "-Spec", str(spec)], capture_output=True, timeout=120,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = result.stdout.decode("utf-8", errors="replace").strip()
+        if "NO_OUTLOOK" in out:
+            raise ValueError("На этом компьютере нет Outlook — письмо не создано, файлы сохранены в папке")
+        if not out.startswith("OK"):
+            raise ValueError("Outlook не создал письмо: " + (result.stderr.decode("cp866", errors="replace").strip()[-300:] or out))
+
+
+def nbf_run(service: "ReportService", text: str, to: str, login: str, password: str) -> dict[str, Any]:
+    """Формы 1, 2, пробный баланс и 10 сводных выписок за день → письмо в Outlook (только чтение АБС).
+
+    Вход — личный (у общего входа нет карточек депозитов филиалов); логин и пароль нигде не сохраняются.
+    """
+    from automation_hub import nbkr_forms as nf
+    from automation_hub.tolubay import ROOT
+
+    day = datetime.strptime(text.strip(), "%d.%m.%Y").date()
+    to = to.strip()
+    if not re.fullmatch(r"[^@\s;,]+@[^@\s;,]+\.[^@\s;,]+([;,]\s*[^@\s;,]+@[^@\s;,]+\.[^@\s;,]+)*", to):
+        raise ValueError("Укажите адрес почты «Кому» (несколько — через точку с запятой)")
+    treasury, loans = nf.find_sources(nbf_all_dir(), day)
+    missing = [what for what, path in (("казначейства «Форма №1 за ДД.ММ»", treasury),
+                                       ("кредитного отдела «Форма №1 ---ДД.ММ.ГГ»", loans)) if path is None]
+    if missing:
+        raise ValueError(f"В {nbf_all_dir()} нет файла " + " и ".join(missing) + f" за {day:%d.%m.%Y} — ничего не сделано")
+    if not NBF_LOCK.acquire(blocking=False):
+        raise ValueError("Формы уже формируются — дождитесь окончания")
+    started = time.monotonic()
+    notes: list[str] = []
+    try:
+        if not login.strip() or not password:
+            raise ValueError("Введите свой логин и пароль АБС")
+        try:
+            client = service._personal_client(login, password)  # noqa: SLF001 — тот же вход, что у «Провести»
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("ничего не проведено", "формы не сформированы")) from exc
+        tmp_holder = tempfile.TemporaryDirectory()
+        tmp = Path(tmp_holder.name)
+        d = day.strftime("%d.%m.%Y")
+        files: list[Path] = []
+
+        def report(path: str, fields: dict[str, Any], name: str) -> Path:
+            got = client.execute_report(f"{ROOT}/{path}/Execute", fields, tmp, fallback_name=name)
+            target = tmp / name
+            got.path.replace(target)
+            return target
+
+        trial = report("GeneralBook/TrialBalanceReport", {"Branch.All": "True", "Branch.Value": "5", "Period.StartDate": d,
+                                                          "Period.EndDate": d, "IncludeFinalTurnovers.Value": "false",
+                                                          "Value": "XLS"}, nf.trial_name(day))
+        tb = nf.read_trial_balance(trial)
+
+        # форма 1: шаблон — в АБС байт в байт (пересохранённый АБС не принимает), под своим именем на каждый запуск:
+        # АБС узнаёт задание по имени файла и дате — иначе можно получить результат прошлого запуска
+        template = NBF_TEMPLATES / nf.FORM1_TEMPLATE
+        sent = tmp / "work" / f"Форма №1 {datetime.now():%H%M%S%f}.xlsx"
+        sent.parent.mkdir()
+        shutil.copyfile(template, sent)
+        made = client.generate_template_report(sent, day, tmp / "abs")
+        form1 = tmp / nf.form1_name(day)
+        made.path.replace(form1)
+        opening = nf.opening_groups(template) if day.weekday() == 0 else None
+        if opening:
+            notes.append("понедельник: остатки на начало дня — по пробному балансу")
+        views: dict[tuple[Any, Any], dict[str, Any]] = {}
+
+        def som(t: dict[str, Any], account: str) -> float:
+            key = (t.get("Position"), t.get("Positionn") or 0)
+            if key not in views:
+                views[key] = client.transaction_view(*key)
+            return nf.som_from_view(views[key], account)
+
+        accepted, closed = nf.deposit_moves(client.day_transactions(d), som)
+        cards: dict[str, list[Any]] = {}
+        for items, is_closed in ((accepted, False), (closed, True)):
+            for dep in items:
+                owner = client.account_owner(dep.account)
+                dep.name = owner[1] if owner else dep.account
+                card = None
+                if owner:
+                    if owner[0] not in cards:
+                        cards[owner[0]] = client.get_accounts(owner[0], include_closed=True)
+                    card = next((a.data for a in cards[owner[0]] if a.account_no == dep.account), None)
+                nf.fill_card(dep, card, day, is_closed)
+                if dep.note == "карточка депозита не найдена":
+                    notes.append(f"{dep.name} ({dep.account}): карточка депозита не видна этому входу — ставку и срок впишите сами")
+                    dep.note = ""
+        info = nf.fill_form1(form1, treasury, loans, tb, opening, accepted, closed)
+        files.append(form1)
+
+        # форма 2: К 3.2 за день + форма прошлого рабочего дня этой недели
+        # форма 2: К3 за каждый день с понедельника по день отчёта (ничего не храним); праздник — АБС ничего не даёт
+        new_days = [nf.read_k3(client.k3_report(day, tmp / "k3"), day)]
+        skipped = []
+        for back in range(day.weekday()):
+            other = day - timedelta(days=day.weekday() - back)
+            try:
+                k3 = nf.read_k3(client.k3_report(other, tmp / "k3"), other)
+            except (ValueError, IndexError, JobFailedError):
+                k3 = None
+            if k3 and (k3.vla or k3.kob):
+                new_days.append(k3)
+            else:
+                skipped.append(f"{other:%d.%m}")
+        if skipped:
+            notes.append("Форма 2: за " + ", ".join(skipped) + " АБС ничего не дала — эти дни оставлены пустыми")
+        form2 = tmp / nf.form2_name(day)
+        days = nf.build_form2(NBF_TEMPLATES / nf.FORM2_SAMPLE, new_days, form2)
+        files.append(form2)
+        files.append(trial)
+        for group in nf.GROUPS:
+            files.append(report("BalanceGroupsStatementReport", {
+                "Branch.All": "True", "Branch.Value": "5", "Office.All": "True", "Office.Value": "19",
+                "BalanceGroups.Value": group, "Currency.All": "True", "Currency.Value": "417",
+                "Period.StartDate": d, "Period.EndDate": d, "DisplaySummaryBalancesEachDay.Value": "false",
+                "DisplaySummaryTurnoversEachDay.Value": "false", "ExcludeAccountsWithoutTurnovers.Value": "true",
+                "ExcludeRevaluationTransactions.Value": "true", "Value": "XLS"}, nf.statement_name(group)))
+        body = (f"Добрый день.\n\nЗа {d} во вложении:\n" + "\n".join(f"{i}. {f.name}" for i, f in enumerate(files, 1)))
+        try:
+            nbf_outlook(to, nf.mail_subject(day), body, files)
+        finally:
+            tmp_holder.cleanup()
+        if nbf_settings().get("to") != to:
+            nbf_save_to(to)
+        print(f"[Формы НБ] {d}: {len(files)} файлов за {time.monotonic() - started:.0f} с", flush=True)
+        return {"day": d, "files": [f.name for f in files], "notes": notes, "accepted": len(accepted),
+                "closed": len(closed), "loans": info["loans"], "form2_days": days, "seconds": round(time.monotonic() - started)}
+    except BaseException:
+        if "tmp_holder" in locals():
+            tmp_holder.cleanup()
+        raise
+    finally:
+        NBF_LOCK.release()
 
 
 def load_env(path: Path) -> None:
@@ -1560,6 +1797,8 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 details>summary{cursor:pointer;color:#56616f}
 .modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
 .passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only .top details{display:none!important}
+body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:none!important}
+.nbf-only .tabs,.nbf-only .top details{display:none!important}
 .tp-kind{display:flex;align-items:center;gap:10px;padding:8px 12px;border:3px solid #b42318;border-radius:8px;background:#fdecea;font-size:15px}.tp-kind select{font-size:15px;font-weight:600;width:auto;min-width:380px}.tp-kind.ks{border-color:#187342;background:#e7f5ec}
 .tp-small{font-size:11px;padding:2px 8px}.tp-day{font-size:17px;font-weight:700;margin:0 0 8px;color:#17212b}
 #tp_branches{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:6px 0}
@@ -1574,7 +1813,17 @@ details>summary{cursor:pointer;color:#56616f}
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button></div>
+<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button></div>
+<div id="tab_accstmt" class="hidden"><section class="run"><h2>Выписка по счёту в папку ALL</h2>
+<div class="note">«Массив лицевых счетов» → «Выписка по счету» по счёту <b id="as_acc">1166090100000684</b> за день отчёта, все валюты. Файл кладётся на сервер в <span id="as_folder">R:\ALL</span>. Делать после перехода дня в АБС.</div>
+<div class="row" style="margin-top:6px"><label>За день<input id="as_date" style="width:110px" onchange="asState()"></label><button onclick="asRun()" style="padding:8px 18px;font-size:14px"><b>Скачать и загрузить в ALL</b></button><span id="as_info" class="note"></span></div>
+<div id="as_name" class="note"></div></section></div>
+<div id="nf_login_box" class="modal hidden"><form onsubmit="nfRunWithLogin(event)" autocomplete="off"><h2>Вход в АБС</h2><p class="note">Нужен вход, которому видны депозиты всех филиалов. Логин и пароль нигде не сохраняются.</p><label>Ваш логин АБС<input id="nf_lg" autocomplete="off"></label><label>Пароль<input id="nf_pw" type="password" autocomplete="new-password"></label><button><b>Войти и сформировать</b></button> <button type="button" onclick="nfLoginCancel()">Отмена</button></form></div>
+<div id="tab_nbforms" class="hidden"><section class="run"><h2>Формы 1, 2, пробный баланс и выписки — письмом в Outlook</h2>
+<div class="row"><label>За день<input id="nf_date" style="width:110px" onchange="nfState()"></label><label style="flex:1">Кому (почта; несколько — через ;)<input id="nf_to" placeholder="адрес@nbkr.kg"></label></div>
+<div id="nf_src" class="note"></div>
+<div class="row"><button onclick="nfRun()" style="padding:8px 18px;font-size:14px"><b>Сформировать и создать письмо</b></button><span id="nf_info" class="note">13 файлов: форма 1, форма 2, пробный баланс, 10 сводных выписок. Письмо откроется в Outlook — проверьте и нажмите «Отправить» сами.</span></div>
+<div id="nf_result"></div></section></div>
 <div id="tp_login_box" class="modal hidden"><form onsubmit="tpPostWithLogin(event)" autocomplete="off"><h2>Вход для проведения</h2><p id="tp_login_msg" class="note"></p><label>Ваш логин АБС<input id="tp_lg" autocomplete="off"></label><label>Пароль<input id="tp_pw" type="password" autocomplete="new-password"></label><button><b>Войти и провести</b></button> <button type="button" onclick="tpLoginCancel()">Отмена</button></form></div>
 <div id="tab_topup" class="hidden"><section class="run"><div class="tp-day">Опердень АБС: <span id="tp_day">…</span></div><div class="row"><div id="tp_kind_box" class="tp-kind"><b>Операция:</b><select id="tp_kind" onchange="tpKindChanged()"><option value="ok">Пополнение о/к — ВЫДАЧА из кассы ГО</option><option value="ks">Пополнение к/с — ПРИЁМ в кассу ГО</option></select></div><button class="tp-small" onclick="tpBranch()" title="Что филиалы и ГО уже провели за опердень">Проводки филиалов</button></div>
 <div id="tp_branches"></div>
@@ -1652,6 +1901,7 @@ async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{
 function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
 async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;absUser(s.login);document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
 if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('main'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
+if(document.body.classList.contains('nbf-only')){setTimeout(()=>showTab('nbforms'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Формы Нацбанка'}
 const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping();setInterval(ping,20000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)absUser(s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
@@ -1761,7 +2011,21 @@ function tpLoginCancel(){let p=document.getElementById('tp_pw');p.value='';windo
 async function tpPostWithLogin(ev){ev.preventDefault();let run=window.__tpRun,pw=document.getElementById('tp_pw'),login=v('tp_lg'),password=pw.value;pw.value='';document.getElementById('tp_login_box').classList.add('hidden');window.__tpRun=null;if(!run)return;try{localStorage.setItem('tp_login',login)}catch(e){}let {pr,printer,doPrint}=run,go=document.getElementById('tp_go');go.disabled=true;go.textContent='Провожу…';tpInfo('Вход под '+login+' и проведение по одной, не закрывайте страницу…');try{let x=await api('/api/topup-post',{...pr.body,signature:pr.signature,print:doPrint,printer,login,password,repeat:!!pr.reps});window.__tpPrev=null;tpShowResults(x,printer)}catch(e){tpInfo(e.message,'error');go.disabled=false;go.textContent='Провести ещё раз (вход)'}finally{password='';if(window.__tpWait){let f=window.__tpWait;window.__tpWait=null;f()}}}
 function tpShowResults(x,printer){if(x.saved)window.__tpSavedAll=x.saved;let ok=x.results.filter(r=>r.ok),bad=x.results.find(r=>r.error),h='<h2>Результат ('+x.day+')</h2><table class="tp"><tr><th>Филиал</th><th>Валюта</th><th>Сумма</th><th>№ проводки</th><th>№ док.</th><th>Исполнитель</th><th>Итог</th><th>'+esc(x.order)+'</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.branch)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td>'+(r.position||'')+'</td><td>'+esc(r.document||'')+'</td><td>'+esc(r.user||'')+'</td><td>'+(r.ok?'<span class="ok">проведена, сверена</span>':'<span class="error">'+esc(r.error)+'</span>')+'</td><td>'+(r.printed?'напечатан':r.print_error?'<span class="error">'+esc(r.print_error)+'</span>':r.pdf?'сохранён':'')+'</td></tr>').join('')+'</table>';let rest=window.__tpLast=x.results.length;if(ok.length)h+='<button onclick="tpReprint()">Напечатать ордера ещё раз</button>';document.getElementById('tp_result').innerHTML=h;window.__tpDone={day:x.day,positions:ok.map(r=>r.position),kind:v('tp_kind'),printer};tpInfo(bad?'Проведено: '+ok.length+'. Остановлено на ошибке — остальные не проводились.':'Проведено и сверено: '+ok.length+'.',bad?'error':'ok')}
 async function tpReprint(){let d=window.__tpDone;if(!d)return;try{tpInfo('Печатаю…');let x=await api('/api/topup-print',d);tpInfo('Напечатано ордеров: '+x.printed,'ok')}catch(e){tpInfo(e.message,'error')}}
-function showTab(n){if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');for(const t of ['main','memorial','passive','statements','topup','nbkr']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function nfEsc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function nfInfo(t,c){let e=document.getElementById('nf_info');e.className=c||'note';e.textContent=t}
+async function nfInit(){if(window.__nfInit)return;window.__nfInit=1;await nfState()}
+async function nfState(){let s=document.getElementById('nf_src');s.className='note';s.textContent='Проверяю файлы в R:\\ALL…';try{let x=await api('/api/nbforms-state',{date:v('nf_date')});document.getElementById('nf_date').value=x.day;let to=document.getElementById('nf_to');if(!to.value)to.value=x.to;
+let part=(t,n)=>n?'✓ '+t+': '+nfEsc(n):'<span class="error">✗ '+t+': файла ещё нет</span>';
+s.innerHTML=part('казначейство',x.treasury)+'<br>'+part('кредитный отдел',x.loans)+'<br>'+(x.monday?'Понедельник: остатки на начало дня — по пробному балансу.':'Форма 2 — К3 за каждый день с понедельника.')}catch(e){s.className='error';s.textContent=e.message}}
+function nfRun(){if(!v('nf_to')){nfInfo('Укажите адрес «Кому»','error');return}if(!confirm('Сформировать формы за '+v('nf_date')+' и создать письмо на '+v('nf_to')+'?\nПисьмо только откроется в Outlook — отправляете вы сами.'))return;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.remove('hidden');document.getElementById(document.getElementById('nf_lg').value?'nf_pw':'nf_lg').focus()}
+function nfLoginCancel(){document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');nfInfo('Отменено','error')}
+async function nfRunWithLogin(e){e.preventDefault();let lg=v('nf_lg'),pw=document.getElementById('nf_pw').value;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');let r=document.getElementById('nf_result');r.innerHTML='';nfInfo('Формирую… (2–4 минуты: пробный баланс, отчёт по шаблону, опердневник, К3, 10 выписок)');
+try{let x=await api('/api/nbforms-run',{date:v('nf_date'),to:v('nf_to'),login:lg,password:pw});nfInfo('Готово за '+x.seconds+' с — письмо открыто в Outlook, проверьте и нажмите «Отправить»','ok');
+r.innerHTML='<ol>'+x.files.map(f=>'<li>'+nfEsc(f)+'</li>').join('')+'</ol><p class="note">Кредитов: '+x.loans+'; принятых вкладов: '+x.accepted+'; закрытых: '+x.closed+'; дней в форме 2: '+x.form2_days+'</p>'+x.notes.map(n=>'<p class="warn">'+nfEsc(n)+'</p>').join('')}catch(e){nfInfo(e.message,'error')}}
+function asInfo(t,c){let e=document.getElementById('as_info');e.className=c||'note';e.textContent=t}
+async function asState(){try{let x=await api('/api/accstmt-state',{date:v('as_date')});document.getElementById('as_date').value=x.day;document.getElementById('as_acc').textContent=x.account;document.getElementById('as_folder').textContent=x.folder;document.getElementById('as_name').textContent='Файл: '+x.name+(x.exists?' — за этот день уже есть, будет заменён':'');window.__asAsk=x}catch(e){asInfo(e.message,'error')}}
+async function asRun(){await asState();let x=window.__asAsk;if(!x)return;if(!confirm('Скачать выписку по счёту '+x.account+' за '+x.day+' и положить в '+x.folder+'?'+(x.exists?'\nФайл за этот день уже есть — он будет заменён.':'')))return;asInfo('Скачиваю…');try{let r=await api('/api/accstmt-run',{date:x.day});asInfo('Готово: '+r.name+' — проводок за день: '+r.moves+(r.replaced?' (заменил прежний файл)':''),'ok')}catch(e){asInfo(e.message,'error')}}
+function showTab(n){if(n==='accstmt')asState();if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -1824,7 +2088,8 @@ class Presence:
         server.shutdown()
 
 
-def make_handler(service: ReportService, passive_only: bool = False, presence: Presence | None = None) -> type[BaseHTTPRequestHandler]:
+def make_handler(service: ReportService, passive_only: bool = False, presence: Presence | None = None,
+                 nb_forms: bool | str = False) -> type[BaseHTTPRequestHandler]:
     presence = presence or Presence()
 
     class Handler(BaseHTTPRequestHandler):
@@ -1847,7 +2112,9 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
 
         def do_GET(self) -> None:  # noqa: N802
             if urlparse(self.path).path == "/":
-                page = PAGE.replace("<body>", '<body class="passive-only">', 1) if passive_only else PAGE
+                classes = " ".join(c for c, on in (("passive-only", passive_only), ("nb-forms", nb_forms),
+                                                   ("nbf-only", nb_forms == "only")) if on)
+                page = PAGE.replace("<body>", f'<body class="{classes}">', 1) if classes else PAGE
                 body = page.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1955,6 +2222,15 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
                     payload = nbkr_sign_files("", list(data.get("files") or []))
+                elif path == "/api/accstmt-state":  # мини-вкладка «Выписка в ALL»
+                    payload = acc_state(service, str(data.get("date", "")))
+                elif path == "/api/accstmt-run":
+                    payload = acc_run(service, str(data.get("date", "")))
+                elif path == "/api/nbforms-state":  # «Формы Нацбанка»: день отчёта, есть ли файлы в R:\ALL, адрес
+                    payload = nbf_state(service, str(data.get("date", "")))
+                elif path == "/api/nbforms-run":  # личный вход каждый раз; письмо только открывается в Outlook
+                    payload = nbf_run(service, str(data.get("date", "")), str(data.get("to", "")),
+                                      str(data.get("login", "")), str(data.get("password", "")))
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
                     form = service.with_relogin(lambda: service.require_client().transaction_form())
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}
@@ -2019,6 +2295,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--passive-only", action="store_true", help="Только вкладка «Пассив» (выпуск для сотрудников)")
+    parser.add_argument("--nb-forms", action="store_true", help="Показать вкладку «Формы Нацбанка» (пока в разработке)")
+    parser.add_argument("--nb-forms-only", action="store_true", help="Отдельное приложение: только «Формы Нацбанка»")
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/"
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
@@ -2044,7 +2322,8 @@ def main() -> None:
     service.auto_connect()
     service.prune_all_memorial_orders()
     presence = Presence()
-    server.RequestHandlerClass = make_handler(service, args.passive_only, presence)
+    server.RequestHandlerClass = make_handler(service, args.passive_only, presence,
+                                              "only" if args.nb_forms_only else args.nb_forms)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
     threading.Thread(target=nbkr_worker, args=(presence,), daemon=True).start()  # на ПК подписи — задания Нацбанка
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
