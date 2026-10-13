@@ -279,11 +279,34 @@ def nbkr_ensure_autostart() -> None:
     print(f"[Нацбанк] автозагрузка: {'ярлык создан' if link.exists() else 'ярлык НЕ создан'} {link}", flush=True)
 
 
+def app_version() -> float:
+    """Версия программы = самое позднее время изменения её файлов (выкладка на сервер их обновляет)."""
+    files = [Path(__file__), *(SCRIPT_DIR / "src" / "automation_hub").glob("*.py")]
+    return max((f.stat().st_mtime for f in files if f.is_file()), default=0.0)
+
+
+def auto_update(presence: "Presence") -> None:
+    """На всех ПК: выложена новая версия — перезапуск сам, когда ничего не выполняется (решение заказчика 13.10.2026).
+    Новый процесс стартует через 3 с с --restarted; открытая страница перезагрузится сама (версия в ответе на ping)."""
+    while True:
+        time.sleep(20)
+        try:
+            if app_version() == presence.version or presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked():
+                continue
+        except OSError:
+            continue  # сервер недоступен — попробуем позже
+        print(f"--- новая версия, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
+        utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
+        argv = [a for a in sys.argv if a not in ("--no-browser", "--restarted")]
+        args = " ".join(f'"{a}"' for a in [sys.executable, *utf8, *argv] if a)
+        subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & start "" {args} --no-browser --restarted',
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        os._exit(0)
+
+
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
     recovered = False
-    me = Path(__file__)
-    version = me.stat().st_mtime
     while True:
         time.sleep(NBKR_HEARTBEAT)
         try:
@@ -291,14 +314,6 @@ def nbkr_worker(presence: "Presence") -> None:
                 presence.keep_alive = False
                 continue
             presence.keep_alive = True  # ПК подписи: приложение не закрывается вместе со страницей
-            if me.stat().st_mtime != version and not NBKR_LOCK.locked() and not presence.busy:
-                # на сервер выложена новая версия — перезапускаемся сами (старый процесс уходит, новый стартует через 3 с)
-                print(f"--- новая версия, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
-                utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
-                args = " ".join(f'"{a}"' for a in [sys.executable, *utf8, *sys.argv] if a)
-                subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & start "" {args} --no-browser',
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                os._exit(0)
             NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
             if not recovered:  # задания, прерванные выключением/перезапуском, — снова в очередь
                 try:
@@ -1959,7 +1974,9 @@ function showLogin(m){document.getElementById('login_msg').textContent=m||'';let
 async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;absUser(s.login);document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login)}catch(err){m.className='error';m.textContent=err.message}}
 if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('main'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
 if(document.body.classList.contains('nbf-only')){setTimeout(()=>showTab('nbforms'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Формы Нацбанка'}
-const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).catch(()=>{});ping();setInterval(ping,20000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
+let __act=Date.now(),__ver=null,__newVer=false;for(const e of ['keydown','mousedown','input','wheel'])addEventListener(e,()=>{__act=Date.now()},true);
+const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).then(r=>r.json()).then(x=>{if(__ver===null)__ver=x.version;else if(x.version!==__ver)__newVer=true}).catch(()=>{});ping();setInterval(ping,20000);
+setInterval(()=>{if(__newVer&&Date.now()-__act>60000&&!document.querySelector('.modal:not(.hidden)'))location.reload()},5000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected)absUser(s.login);else showLogin(s.message)}catch(e){}})()
 function msg(t,c='ok'){let e=document.getElementById('status');e.className=c;e.textContent=t}
 function v(id){return document.getElementById(id).value.trim()}
@@ -2133,6 +2150,7 @@ class Presence:
         self.deadline = 0.0  # 0 — страница ещё не открывалась, не закрываем
         self.busy = 0  # запросы в работе (формирование отчёта, выбор папки) — не прерываем
         self.keep_alive = False  # ПК подписи: принимает задания Нацбанка — не закрываемся со страницей
+        self.version = app_version()  # с какой версией запущены (сравнивает auto_update, видит страница)
 
     def seen(self, bye: bool = False) -> None:
         with self.lock:
@@ -2195,7 +2213,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
             path = urlparse(self.path).path
             if path in ("/api/ping", "/api/bye"):
                 presence.seen(bye=path == "/api/bye")
-                self._json(HTTPStatus.OK, {"ok": True})
+                self._json(HTTPStatus.OK, {"ok": True, "version": presence.version})
                 return
             with presence.lock:
                 presence.busy += 1
@@ -2359,6 +2377,7 @@ def main() -> None:
     parser.add_argument("--passive-only", action="store_true", help="Только вкладка «Пассив» (выпуск для сотрудников)")
     parser.add_argument("--nb-forms", action="store_true", help="Показать вкладку «Формы Нацбанка» (пока в разработке)")
     parser.add_argument("--nb-forms-only", action="store_true", help="Отдельное приложение: только «Формы Нацбанка»")
+    parser.add_argument("--restarted", action="store_true", help="Перезапуск после обновления (сам, без открытия страницы)")
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/"
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
@@ -2384,6 +2403,9 @@ def main() -> None:
     service.auto_connect()
     service.prune_all_memorial_orders()
     presence = Presence()
+    if args.restarted:  # страница была открыта — она сама найдёт нас; если её уже нет — закроемся как обычно
+        presence.seen()
+    threading.Thread(target=auto_update, args=(presence,), daemon=True).start()
     server.RequestHandlerClass = make_handler(service, args.passive_only, presence,
                                               "only" if args.nb_forms_only else args.nb_forms)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
