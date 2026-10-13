@@ -765,10 +765,8 @@ def acc_state(service: "ReportService", text: str = "") -> dict[str, Any]:
             "name": target.name, "exists": target.exists()}
 
 
-def acc_run(service: "ReportService", text: str) -> dict[str, Any]:
-    """Скачать выписку за день отчёта и положить в R:\\ALL (только чтение АБС; запись — один файл в ALL)."""
-    import xlrd
-
+def _acc_ready(service: "ReportService", text: str) -> tuple[date, Path]:
+    """День закрыт в АБС (меньше опердня) и папка ALL доступна — иначе отказ."""
     day = datetime.strptime(text.strip(), "%d.%m.%Y").date()
     form = service.with_relogin(lambda: service.require_client().transaction_form())
     opday = datetime.fromisoformat(form["date"][:19]).date()
@@ -778,24 +776,76 @@ def acc_run(service: "ReportService", text: str) -> dict[str, Any]:
     folder = nbf_all_dir()
     if not folder.is_dir():
         raise ValueError(f"Нет доступа к {folder} — файл не загружен")
+    return day, folder
+
+
+def _acc_check(path: Path, day: date, must_have: str = "") -> int:
+    """Выписка АБС: период ровно этот день (и есть нужный счёт) — вернуть число проводок за день."""
+    import xlrd
+
+    sheet = xlrd.open_workbook(str(path)).sheet_by_index(0)
+    if must_have and not any(must_have in str(sheet.cell_value(r, c)) for r in range(sheet.nrows) for c in range(sheet.ncols)):
+        raise ValueError(f"В скачанной выписке нет счёта {must_have} — файл не загружен")
+    period = [xlrd.xldate_as_datetime(v, 0).date() for v in sheet.row_values(2) if isinstance(v, float)]
+    if period != [day, day]:
+        raise ValueError(f"Выписка сформирована за другой период ({period}) — файл не загружен")
+    return sum(1 for r in range(sheet.nrows) if str(sheet.cell_value(r, 0)).startswith(f"{day:%Y-%m-%d}"))
+
+
+def _acc_put(src: Path, target: Path) -> bool:
+    replaced = target.exists()
+    part = target.with_name(target.name + ".part")
+    shutil.copyfile(src, part)
+    os.replace(part, target)
+    return replaced
+
+
+def acc_run(service: "ReportService", text: str) -> dict[str, Any]:
+    """Выписка по счёту 1166090100000684 (сом) за день отчёта → R:\\ALL (только чтение АБС; запись — один файл в ALL)."""
+    day, folder = _acc_ready(service, text)
     with tempfile.TemporaryDirectory() as tmp:
-        got = service.with_relogin(lambda: service.require_client().account_statement_xls(ACC_STATEMENT_ACCOUNT, day, tmp))
-        sheet = xlrd.open_workbook(str(got)).sheet_by_index(0)
-        cells = [sheet.cell_value(r, c) for r in range(sheet.nrows) for c in range(sheet.ncols)]
-        if not any(ACC_STATEMENT_ACCOUNT in str(v) for v in cells):
-            raise ValueError("В скачанной выписке нет нужного счёта — файл не загружен")
-        period = [xlrd.xldate_as_datetime(v, 0).date() for v in sheet.row_values(2) if isinstance(v, float)]
-        if period != [day, day]:
-            raise ValueError(f"Выписка сформирована за другой период ({period}) — файл не загружен")
-        moves = sum(1 for v in (sheet.cell_value(r, 0) for r in range(sheet.nrows)) if str(v).startswith(f"{day:%Y-%m-%d}"))
+        got = service.with_relogin(lambda: service.require_client().account_statement_xls(ACC_STATEMENT_ACCOUNT, day, tmp, 417))
+        moves = _acc_check(got, day, ACC_STATEMENT_ACCOUNT)
         target = folder / f"AccountStatementReport-{ACC_STATEMENT_ACCOUNT} за {day:%d.%m.%Y}.xls"
-        replaced = target.exists()
-        part = target.with_suffix(".xls.part")
-        shutil.copyfile(got, part)
-        os.replace(part, target)
+        replaced = _acc_put(got, target)
     print(f"[Выписка в ALL] {day:%d.%m.%Y}: {target} ({moves} проводок{', заменён' if replaced else ''})", flush=True)
     return {"day": day.strftime("%d.%m.%Y"), "path": str(target), "name": target.name, "moves": moves, "replaced": replaced}
 
+
+CORR_GROUPS = "10102, 10103"  # корсчета в банках-нерезидентах и резидентах
+CORR_CURRENCIES = ((417, "KGS"), (840, "USD"), (978, "EUR"), (643, "RUB"), (398, "KZT"), (156, "CNY"))
+
+
+def corr_name(code: str, day: date) -> str:
+    return f"Сводная выписка 10102, 10103 {code} за {day:%d.%m.%Y}.xls"
+
+
+def corr_run(service: "ReportService", text: str) -> dict[str, Any]:
+    """Сводная выписка по балансовым группам 10102, 10103 за день — по каждой валюте отдельно; в ALL только валюты
+    с движением (только чтение АБС; запись — файлы в ALL)."""
+    from automation_hub.tolubay import ROOT
+
+    day, folder = _acc_ready(service, text)
+    d = day.strftime("%d.%m.%Y")
+    result = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for cur_id, code in CORR_CURRENCIES:
+            fields = {"Branch.All": "True", "Branch.Value": "5", "Office.All": "True", "Office.Value": "19",
+                      "BalanceGroups.Value": CORR_GROUPS, "Currency.All": "False", "Currency.Value": str(cur_id),
+                      "Period.StartDate": d, "Period.EndDate": d, "DisplaySummaryBalancesEachDay.Value": "false",
+                      "DisplaySummaryTurnoversEachDay.Value": "false", "ExcludeAccountsWithoutTurnovers.Value": "true",
+                      "ExcludeRevaluationTransactions.Value": "true", "Value": "XLS"}
+            got = service.with_relogin(lambda: service.require_client().execute_report(
+                f"{ROOT}/BalanceGroupsStatementReport/Execute", fields, Path(tmp) / code, fallback_name=code)).path
+            moves = _acc_check(got, day)
+            if not moves:
+                result.append({"currency": code, "moves": 0})
+                continue
+            target = folder / corr_name(code, day)
+            replaced = _acc_put(got, target)
+            result.append({"currency": code, "moves": moves, "name": target.name, "replaced": replaced})
+    print(f"[Корсчета в ALL] {d}: " + ", ".join(f"{r['currency']} {r['moves']}" for r in result), flush=True)
+    return {"day": d, "folder": str(folder), "currencies": result}
 
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
@@ -1815,9 +1865,16 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button></div>
 <div id="tab_accstmt" class="hidden"><section class="run"><h2>Выписка по счёту в папку ALL</h2>
-<div class="note">«Массив лицевых счетов» → «Выписка по счету» по счёту <b id="as_acc">1166090100000684</b> за день отчёта, все валюты. Файл кладётся на сервер в <span id="as_folder">R:\ALL</span>. Делать после перехода дня в АБС.</div>
-<div class="row" style="margin-top:6px"><label>За день<input id="as_date" style="width:110px" onchange="asState()"></label><button onclick="asRun()" style="padding:8px 18px;font-size:14px"><b>Скачать и загрузить в ALL</b></button><span id="as_info" class="note"></span></div>
-<div id="as_name" class="note"></div></section></div>
+<div class="note">Файлы кладутся на сервер в <span id="as_folder">R:\ALL</span>. Делать после перехода дня в АБС.</div>
+<div class="row" style="margin-top:6px"><label>За день<input id="as_date" style="width:110px" onchange="asState()"></label></div></section>
+<section class="run"><h2>Счёт 1166090100000684 (60901, курсовая разница)</h2>
+<div class="note">«Массив лицевых счетов» → «Выписка по счету», в сомах.</div>
+<div class="row" style="margin-top:6px"><button onclick="asRun()" style="padding:8px 18px;font-size:14px"><b>Скачать и загрузить в ALL</b></button><span id="as_info" class="note"></span></div>
+<div id="as_name" class="note"></div></section>
+<section class="run"><h2>Корсчета 10102, 10103</h2>
+<div class="note">«Сводная выписка по балансовым группам» 10102, 10103 — каждая валюта отдельным файлом; в ALL только валюты, где за день было движение.</div>
+<div class="row" style="margin-top:6px"><button onclick="csRun()" style="padding:8px 18px;font-size:14px"><b>Проверить и загрузить в ALL</b></button><span id="cs_info" class="note"></span></div>
+<div id="cs_result"></div></section></div>
 <div id="nf_login_box" class="modal hidden"><form onsubmit="nfRunWithLogin(event)" autocomplete="off"><h2>Вход в АБС</h2><p class="note">Нужен вход, которому видны депозиты всех филиалов. Логин и пароль нигде не сохраняются.</p><label>Ваш логин АБС<input id="nf_lg" autocomplete="off"></label><label>Пароль<input id="nf_pw" type="password" autocomplete="new-password"></label><button><b>Войти и сформировать</b></button> <button type="button" onclick="nfLoginCancel()">Отмена</button></form></div>
 <div id="tab_nbforms" class="hidden"><section class="run"><h2>Формы 1, 2, пробный баланс и выписки — письмом в Outlook</h2>
 <div class="row"><label>За день<input id="nf_date" style="width:110px" onchange="nfState()"></label><label style="flex:1">Кому (почта; несколько — через ;)<input id="nf_to" placeholder="адрес@nbkr.kg"></label></div>
@@ -2025,6 +2082,9 @@ r.innerHTML='<ol>'+x.files.map(f=>'<li>'+nfEsc(f)+'</li>').join('')+'</ol><p cla
 function asInfo(t,c){let e=document.getElementById('as_info');e.className=c||'note';e.textContent=t}
 async function asState(){try{let x=await api('/api/accstmt-state',{date:v('as_date')});document.getElementById('as_date').value=x.day;document.getElementById('as_acc').textContent=x.account;document.getElementById('as_folder').textContent=x.folder;document.getElementById('as_name').textContent='Файл: '+x.name+(x.exists?' — за этот день уже есть, будет заменён':'');window.__asAsk=x}catch(e){asInfo(e.message,'error')}}
 async function asRun(){await asState();let x=window.__asAsk;if(!x)return;if(!confirm('Скачать выписку по счёту '+x.account+' за '+x.day+' и положить в '+x.folder+'?'+(x.exists?'\nФайл за этот день уже есть — он будет заменён.':'')))return;asInfo('Скачиваю…');try{let r=await api('/api/accstmt-run',{date:x.day});asInfo('Готово: '+r.name+' — проводок за день: '+r.moves+(r.replaced?' (заменил прежний файл)':''),'ok')}catch(e){asInfo(e.message,'error')}}
+async function csRun(){await asState();let x=window.__asAsk;if(!x)return;if(!confirm('Проверить корсчета 10102, 10103 за '+x.day+' и положить выписки валют с движением в '+x.folder+'?'))return;let i=document.getElementById('cs_info'),r=document.getElementById('cs_result');i.className='note';i.textContent='Проверяю 6 валют…';r.innerHTML='';
+try{let y=await api('/api/corrstmt-run',{date:x.day});let up=y.currencies.filter(c=>c.moves);i.className='ok';i.textContent=up.length?'Загружено в ALL: '+up.length:'Движений не было — ничего не загружено';
+r.innerHTML='<table class="tp">'+y.currencies.map(c=>'<tr><td>'+c.currency+'</td><td>'+(c.moves?'движений: '+c.moves+' → '+nfEsc(c.name)+(c.replaced?' (заменён)':''):'<span class="note">без движения</span>')+'</td></tr>').join('')+'</table>'}catch(e){i.className='error';i.textContent=e.message}}
 function showTab(n){if(n==='accstmt')asState();if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -2226,6 +2286,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = acc_state(service, str(data.get("date", "")))
                 elif path == "/api/accstmt-run":
                     payload = acc_run(service, str(data.get("date", "")))
+                elif path == "/api/corrstmt-run":  # корсчета 10102, 10103 — по валютам, только с движением
+                    payload = corr_run(service, str(data.get("date", "")))
                 elif path == "/api/nbforms-state":  # «Формы Нацбанка»: день отчёта, есть ли файлы в R:\ALL, адрес
                     payload = nbf_state(service, str(data.get("date", "")))
                 elif path == "/api/nbforms-run":  # личный вход каждый раз; письмо только открывается в Outlook
