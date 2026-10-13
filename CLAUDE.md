@@ -232,7 +232,8 @@
   в chat-stable.ps1. Проверено на копии: сломанный chat.ps1 → открылось запасное с текстом ошибки.
 - Лимит Claude: ошибка с «limit … reset» → задание возвращается в очередь до времени сброса (LIMIT_UNTIL, host.json
   limit_until), окно пишет «продолжатся около ЧЧ:ММ». Окно: выбор модели (opus/sonnet/haiku) и усилия → --model/--effort.
-- «Чаты…»: relay раз в минуту выгружает 40 последних разговоров этого ПК (~/.claude/projects) в claude-chat\chats;
+- «Чаты…»: relay раз в минуту выгружает до 40 последних разговоров этого ПК (~/.claude/projects) в claude-chat\chats —
+  только те, где есть задание с другого ПК («[Задание с ПК …]»; чаты только из приложения не показываем — решение заказчика 13.10.2026);
   разговор из приложения продолжается копией (--fork-session). Лог — %LOCALAPPDATA%\TolubayClaudeRelay\relay.log.
 - Картинки: Claude кладёт PNG/JPG в claude-chat\outbox\<id>-files (путь — в начале задания), окно показывает их в ленте
   (лента — WebBrowser/HTML). Браузер: claude -p --chrome (Claude in Chrome), снимки страниц — chrome --headless.

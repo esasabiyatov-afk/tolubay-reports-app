@@ -292,7 +292,7 @@ def handle(ask_path):
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CHATS_MAX = 40
-_chat_cache = {}  # путь -> mtime уже выгруженного
+_chat_cache = {}  # путь -> (mtime, пункт списка или None — не показывать)
 
 
 def _clean_text(s):
@@ -303,8 +303,8 @@ def _clean_text(s):
 
 
 def parse_session(path):
-    """(название, папка, переписка в формате окна чата) из файла разговора Claude Code."""
-    title, first, cwd, parts = "", "", "", []
+    """(название, папка, переписка в формате окна чата, было ли задание с другого ПК) из файла разговора."""
+    title, first, cwd, parts, remote = "", "", "", [], False
     with open(path, encoding="utf-8") as f:
         for line in f:
             try:
@@ -322,6 +322,8 @@ def parse_session(path):
                 texts = [content]
             else:
                 texts = [b.get("text", "") for b in content or [] if b.get("type") == "text"]
+            if t == "user" and "[Задание с ПК " in "\n".join(texts):
+                remote = True
             text = _clean_text("\n".join(texts))
             if not text or text.startswith("<"):
                 continue
@@ -333,37 +335,40 @@ def parse_session(path):
             else:
                 parts.append([who, text])
     body = "".join(f"### {w}\r\n{x[:6000]}\r\n\r\n" for w, x in parts)
-    return title or first or path.stem, cwd, body
+    return title or first or path.stem, cwd, body, remote
 
 
 def export_chats():
-    """Последние разговоры этого ПК -> chats\\index.json и chats\\<id>.txt на сетевом диске."""
+    """Разговоры с заданиями с другого ПК -> chats\\index.json и chats\\<id>.txt на сетевом диске.
+
+    Чаты, начатые только в приложении на этом ПК, не показываем (решение заказчика 13.10.2026)."""
     out = SHARE / "chats"
     out.mkdir(exist_ok=True)
     files = [p for p in CLAUDE_PROJECTS.glob("*/*.jsonl")
              if "TolubayClaudeRelay" not in p.parent.name and not p.parent.name.endswith("Local-Temp")]
-    files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:CHATS_MAX]
-    index = read_json(out / "index.json", [])
-    known = {c["id"]: c for c in index}
+    files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
     # один чат часто лежит в нескольких файлах с одним названием (приложение продолжает длинный разговор
     # в новом файле; копии для другого ПК). Показываем только самый свежий из одноимённых — в нём всё последнее.
     items, titles = [], set()
     for p in files:  # files — от новых к старым
+        if len(items) >= CHATS_MAX:
+            break
         mt = p.stat().st_mtime
-        if _chat_cache.get(p) == mt and p.stem in known:
-            item = known[p.stem]
+        cached = _chat_cache.get(p)
+        if cached and cached[0] == mt and (cached[1] is None or (out / (p.stem + ".txt")).exists()):
+            item = cached[1]
         else:
             try:
-                title, cwd, body = parse_session(p)
+                title, cwd, body, remote = parse_session(p)
             except Exception as e:
                 log(f"чат {p.stem}: {e}")
                 continue
-            if not body or not cwd or not Path(cwd).exists():
-                continue
-            (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
-            _chat_cache[p] = mt
-            item = {"id": p.stem, "title": title, "time": mt, "cwd": cwd}
-        if item["title"] in titles:
+            item = None
+            if remote and body and cwd and Path(cwd).exists():
+                (out / (p.stem + ".txt")).write_text(body, encoding="utf-8", newline="")
+                item = {"id": p.stem, "title": title, "time": mt, "cwd": cwd}
+            _chat_cache[p] = (mt, item)
+        if item is None or item["title"] in titles:
             continue
         titles.add(item["title"])
         items.append(item)
