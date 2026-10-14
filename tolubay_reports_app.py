@@ -916,6 +916,61 @@ def corr_run(service: "ReportService", text: str) -> dict[str, Any]:
     return {"day": day.strftime("%d.%m.%Y"), "folder": str(folder), "accounts": accounts}
 
 
+# ---------- вкладка «Сверка казначейства»: книга «…akp….xlsx» из R:\ALL ↔ АБС (только чтение, ничего не пишет) ----------
+
+def tc_state(path_text: str = "") -> dict[str, Any]:
+    from automation_hub import treasury_check as tc
+
+    book = Path(path_text) if path_text.strip() else tc.find_book(nbf_all_dir())
+    if book is None or not book.is_file():
+        return {"file": "", "name": "", "days": [], "day": "", "folder": str(nbf_all_dir())}
+    days = tc.sheet_days(book)
+    return {"file": str(book), "name": book.name, "days": [f"{d:%d.%m.%Y}" for d in days],
+            "day": f"{days[-1]:%d.%m.%Y}" if days else "", "folder": str(nbf_all_dir())}
+
+
+def tc_run(service: "ReportService", path_text: str, text: str) -> dict[str, Any]:
+    """Корсчета 10102/10103 и «Итого обязательств» (кроме сома) с листа дня ↔ остатки и «Общий отчет по депозитам» АБС."""
+    from automation_hub import treasury_check as tc
+    from automation_hub.tolubay import ROOT
+
+    book = Path(path_text)
+    if not book.is_file():
+        raise ValueError("Файл казначейства не найден — выберите его кнопкой «…»")
+    day = tc.parse_day(text)
+    opday = _acc_opday(service)
+    if day > opday:
+        raise ValueError(f"День {day:%d.%m.%Y} в АБС ещё не наступил (опердень {opday:%d.%m.%Y})")
+    sheet = tc.read_treasury(book, day)
+    d = day.strftime("%d.%m.%Y")
+    with tempfile.TemporaryDirectory() as tmp:
+        fields = {"Branch.All": "True", "Branch.Value": "5", "Office.All": "True", "Office.Value": "19",
+                  "BalanceGroups.Value": CORR_GROUPS, "Currency.All": "True", "Currency.Value": "417",
+                  "Period.StartDate": d, "Period.EndDate": d, "DisplaySummaryBalancesEachDay.Value": "false",
+                  "DisplaySummaryTurnoversEachDay.Value": "false", "ExcludeAccountsWithoutTurnovers.Value": "false",
+                  "ExcludeRevaluationTransactions.Value": "true", "Value": "XLS"}
+        stmt = service.with_relogin(lambda: service.require_client().execute_report(
+            f"{ROOT}/BalanceGroupsStatementReport/Execute", fields, Path(tmp) / "corr", fallback_name="corr")).path
+        _acc_check(stmt, day)
+        balances = tc.abs_corr_balances(stmt)
+        report = service.with_relogin(lambda: service.require_client().deposits_full_report(
+            day, Path(tmp) / "dep", tc.REPORT_COLUMNS))
+        totals, clients = tc.abs_liabilities(report)
+    tre_clients = tc.treasury_clients(book, day)
+    corr = []
+    for (bank, cur), value in sorted(sheet["corr"].items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        a = round(balances.get((bank, cur), 0.0), 2)
+        corr.append({"bank": bank, "currency": cur, "treasury": round(value, 2), "abs": a, "diff": round(a - value, 2)})
+    liab = []
+    for cur, value in sheet["liabilities"].items():
+        a = round(totals.get(cur, 0.0), 2)
+        liab.append({"currency": cur, "treasury": round(value, 2), "abs": a, "diff": round(a - value, 2),
+                     "details": tc.differences(clients.get(cur, {}), tre_clients.get(cur, {})) if abs(a - value) >= 0.01 else []})
+    ok = all(abs(x["diff"]) < 0.01 for x in corr + liab)
+    print(f"[Сверка казначейства] {d}: {'всё сошлось' if ok else 'есть расхождения'}", flush=True)
+    return {"day": d, "file": book.name, "ok": ok, "corr": corr, "liabilities": liab}
+
+
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -1932,7 +1987,11 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button></div>
+<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button></div>
+<div id="tab_tcheck" class="hidden"><section class="run"><h2>Сверка отчёта казначейства с АБС</h2>
+<div class="note">Корсчета 10102, 10103 по валютам (USD, EUR, RUB, KZT, юань) и «Итого обязательств» по валютам кроме сома — с «Общим отчетом по депозитам» АБС (ЗАО АКБ Толубай, все валюты, 5 продуктов «Расчетный счет для …»). Можно посреди рабочего дня. Ничего не меняет и никуда не пишет.</div>
+<div class="row" style="margin-top:6px"><span>Файл:</span><b id="tc_name">ищу в ALL…</b><button class="tp-small" onclick="tcPick()" title="Выбрать файл казначейства">…</button><label>Лист за день<select id="tc_day" style="min-width:120px"></select></label><button onclick="tcRun()" style="padding:8px 18px;font-size:14px"><b>Сверить</b></button><span id="tc_info" class="note"></span></div>
+<div id="tc_result"></div></section></div>
 <div id="tab_accstmt" class="hidden"><section class="run"><h2>Выписка по счёту в папку ALL</h2>
 <div class="note">Файлы кладутся на сервер в <span id="as_folder">R:\ALL</span>.</div></section>
 <section class="run"><h2>Счёт 1166090100000684 (60901, курсовая разница)</h2>
@@ -2157,7 +2216,19 @@ function csTable(y,done){return '<table class="tp"><tr><th>Счёт</th><th>Ва
 async function csList(){let i=document.getElementById('cs_info'),r=document.getElementById('cs_result');i.className='note';i.textContent='Смотрю счета 10102, 10103…';try{let y=await api('/api/corrstmt-list',{date:v('cs_date')});let n=y.accounts.filter(a=>a.moves).length;i.textContent='Счетов: '+y.accounts.length+', с движением за '+y.day+': '+n;r.innerHTML=csTable(y,false)}catch(e){i.className='error';i.textContent=e.message}}
 async function csRun(){await asState();let x=window.__asAsk;if(!x)return;if(!confirm('Скачать выписки по корсчетам 10102, 10103 с движением за '+x.corr_day+' и положить в '+x.folder+'?'))return;let i=document.getElementById('cs_info'),r=document.getElementById('cs_result');i.className='note';i.textContent='Скачиваю…';
 try{let y=await api('/api/corrstmt-run',{date:x.corr_day});let n=y.accounts.filter(a=>a.uploaded).length;i.className='ok';i.textContent=n?'Загружено в ALL: '+n:'Движений не было — ничего не загружено';r.innerHTML=csTable(y,true)}catch(e){i.className='error';i.textContent=e.message}}
-function showTab(n){if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function tcFmt(x){return Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})}
+function tcInfo(t,c){let e=document.getElementById('tc_info');e.className=c||'note';e.textContent=t}
+function tcShow(x){window.__tcFile=x.file||'';document.getElementById('tc_name').textContent=x.name||('нет файла «…akp…» в '+x.folder+' — выберите кнопкой «…»');let s=document.getElementById('tc_day');s.innerHTML='';(x.days||[]).slice().reverse().forEach(d=>s.add(new Option(d,d)));if(x.day)s.value=x.day}
+async function tcState(){try{tcShow(await api('/api/tcheck-state',{file:window.__tcFile||''}))}catch(e){tcInfo(e.message,'error')}}
+async function tcPick(){try{let x=await api('/api/tcheck-pick',{file:window.__tcFile||''});if(!x.cancel)tcShow(x)}catch(e){tcInfo(e.message,'error')}}
+function tcRow(c,label){let ok=Math.abs(c.diff)<0.01;return '<tr class="'+(ok?'':'dup')+'"><td>'+label+'</td><td>'+c.currency+'</td><td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td></tr>'}
+async function tcRun(){let d=v('tc_day');if(!window.__tcFile||!d){tcInfo('Выберите файл и день','error');return}let r=document.getElementById('tc_result');r.innerHTML='';tcInfo('Сверяю: остатки корсчетов и «Общий отчет по депозитам» (до минуты)…');
+try{let x=await api('/api/tcheck-run',{file:window.__tcFile,date:d});tcInfo(x.ok?'Всё сошлось ('+x.file+', '+x.day+')':'Есть расхождения ('+x.file+', '+x.day+')',x.ok?'ok':'error');
+let h='<h2>Корсчета</h2><table class="tp"><tr><th>Банк</th><th>Вал.</th><th>Казначейство</th><th>АБС</th><th>Разница (АБС − казн.)</th></tr>'+x.corr.map(c=>tcRow(c,nfEsc(c.bank))).join('')+'</table>';
+h+='<h2>Итого обязательств</h2><table class="tp"><tr><th></th><th>Вал.</th><th>Казначейство</th><th>АБС (5 продуктов)</th><th>Разница (АБС − казн.)</th></tr>'+x.liabilities.map(c=>tcRow(c,'Итого')).join('')+'</table>';
+x.liabilities.filter(c=>c.details.length).forEach(c=>{h+='<details><summary>Откуда разница по '+c.currency+' (клиенты, у кого суммы не совпали)</summary><table class="tp"><tr><th>Клиент</th><th>Казначейство</th><th>АБС</th><th>Разница</th></tr>'+c.details.map(t=>'<tr><td>'+nfEsc(t.name)+'</td><td class="n">'+tcFmt(t.treasury)+'</td><td class="n">'+tcFmt(t.abs)+'</td><td class="n">'+tcFmt(t.diff)+'</td></tr>').join('')+'</table></details>'});
+r.innerHTML=h}catch(e){tcInfo(e.message,'error')}}
+function showTab(n){if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -2359,6 +2430,13 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = acc_state(service, str(data.get("date", "")), str(data.get("corr_date", "")))
                 elif path == "/api/accstmt-run":
                     payload = acc_run(service, str(data.get("date", "")))
+                elif path == "/api/tcheck-state":  # «Сверка казначейства»: книга и её дни
+                    payload = tc_state(str(data.get("file", "")))
+                elif path == "/api/tcheck-pick":
+                    picked = pick_path("file", str(data.get("file", "")) or str(nbf_all_dir()))
+                    payload = tc_state(picked) if picked else {"cancel": True}
+                elif path == "/api/tcheck-run":
+                    payload = tc_run(service, str(data.get("file", "")), str(data.get("date", "")))
                 elif path == "/api/corrstmt-list":  # счета 10102, 10103 и движения за день — только показать
                     payload = corr_list(service, str(data.get("date", "")))
                 elif path == "/api/corrstmt-run":  # корсчета 10102, 10103 — каждый счёт с движением отдельным файлом
