@@ -97,20 +97,31 @@ INCOME_ACCOUNTS = ("1166060100016193", "1166060100016294", "1166060200000258", "
 EXPENSE_ACCOUNTS = ("1168010300000168", "1168010400000195")
 
 
-def statement_turnover(statement_xls: Path) -> float:
-    """«Итого оборотов за период» выписки по счёту. Если в выписке есть блок RUB — берём только его (сомовый не берём)."""
-    sheet = xlrd.open_workbook(str(statement_xls)).sheet_by_index(0)
-    blocks: dict[str, float] = {}
-    cur = ""
-    for i in range(sheet.nrows):
-        first = str(sheet.cell_value(i, 0)).strip()
-        if re.fullmatch(r"[A-Z]{3}", first):
-            cur = first
-        elif first == "Итого оборотов за период":
-            value = next((_num(sheet.cell_value(i, j)) for j in range(1, sheet.ncols) if str(sheet.cell_value(i, j)).strip()), 0.0)
-            blocks[cur] = blocks.get(cur, 0.0) + value
-    return blocks["RUB"] if "RUB" in blocks else sum(blocks.values())
+RUB_ACCOUNT = "1166060200000258"  # решение заказчика 14.10.2026: рублёвые комиссии — только проводки с корреспондентом RUB_CORR
+RUB_CORR = "1161151900000534"
 
+
+def statement_turnover(statement_xls: Path, account: str = "") -> float:
+    """Обороты за период из выписки по счёту. Для RUB_ACCOUNT берём только проводки с корреспондентом RUB_CORR
+    (в нац. валюте: кредит минус дебет), у остальных счетов — «Итого оборотов за период»."""
+    sheet = xlrd.open_workbook(str(statement_xls)).sheet_by_index(0)
+    if account == RUB_ACCOUNT:
+        corr = deb = cred = None
+        total = 0.0
+        for i in range(sheet.nrows):
+            row = [str(sheet.cell_value(i, j)).strip() for j in range(sheet.ncols)]
+            if "Корреспондент" in row:
+                corr = row.index("Корреспондент")
+                nat = [j for j, x in enumerate(row) if x == "В нац. валюте"]
+                deb, cred = nat[0], nat[1]
+            elif corr is not None and row[corr] == RUB_CORR:
+                total += _num(row[cred]) - _num(row[deb])
+        return total
+    total = 0.0
+    for i in range(sheet.nrows):
+        if str(sheet.cell_value(i, 0)).strip() == "Итого оборотов за период":
+            total += next((_num(sheet.cell_value(i, j)) for j in range(1, sheet.ncols) if str(sheet.cell_value(i, j)).strip()), 0.0)
+    return total
 
 def abs_corr_balances(statement_xls: Path) -> dict[tuple[str, str], float]:
     """Остатки на конец дня по счетам 10102, 10103 из «Сводной выписки по балансовым группам» (все счета)."""
