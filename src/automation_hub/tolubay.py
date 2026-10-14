@@ -107,6 +107,8 @@ REPORT_EXECUTE_PATHS = frozenset(
 # «Отчёт К3» (К 3.2 для формы 2): окно отчёта и запуск задания — только формирование отчёта
 K3_REPORT = f"{ROOT}/GeneralBook/K3Report"
 K3_REPORT_PATHS = frozenset({K3_REPORT, f"{K3_REPORT}/CheckService", f"{K3_REPORT}/Run"})
+DEPOSITS_FULL_REPORT = f"{ROOT}/Deposits/DepositsFullReport"  # «Общий отчет по депозитам» (XML-отчёт с выбором столбцов)
+DEPOSITS_FULL_GENERATE = f"{DEPOSITS_FULL_REPORT}/Generate"  # запуск формирования — только отчёт, ничего не меняет
 ACCOUNT_STATEMENT = f"{ROOT}/GeneralBook/Account/StatementReport"  # «Массив лицевых счетов» → «Выписка по счету» (GET, ответ — ссылка на XLS)
 GENERAL_BOOK_VIEW = f"{GENERAL_BOOK_TRANSACTIONS}/View"  # кнопка «Просмотр» опердневника (GET, только показ)
 
@@ -488,6 +490,7 @@ class TolubayClient:
                     *REPORT_EXECUTE_PATHS,
                     *RBO_REPORT_FORMS,
                     *K3_REPORT_PATHS,
+                    DEPOSITS_FULL_GENERATE,
                 }
             )
         )
@@ -1551,6 +1554,58 @@ class TolubayClient:
         job = self._wait_for_job(key, timeout_seconds, old)
         _, _, path = self._download_result((job.get("JobResults") or [])[0], Path(output_dir).expanduser().resolve(), "Отчет К3")
         return path
+
+    def deposits_full_report(self, day: date, output_dir: str | Path, columns: tuple[str, ...], *, branch: str = "5",
+                             office: str = "19", currency: str = "-1", timeout_seconds: float = 300.0) -> Path:
+        """«Общий отчет по депозитам» на дату: параметры и галочки столбцов как в окне АБС → XLSX (только отчёт)."""
+        self._require_authenticated()
+        model = self._extract_js_json(self._get_text(DEPOSITS_FULL_REPORT), "viewModelJs")
+        names = [c.get("Text") for c in model.get("Columns") or []]
+        missing = [c for c in columns if c not in names]
+        if missing:
+            raise ProtocolError("В «Общем отчете по депозитам» нет столбцов: " + ", ".join(missing))
+        for col in model["Columns"]:
+            col["Selected"] = col.get("Text") in columns
+        values = {"Филиал": branch, "Отделение": office, "Валюта": currency, "Дата": day.strftime("%d.%m.%Y")}
+        for p in model.get("Parameters") or []:
+            if p.get("Name") in values:
+                p["Value"], p["Values"] = values[p["Name"]], [values[p["Name"]]]
+
+        def flat(prefix: str, value: Any, out: list[tuple[str, str]]) -> None:  # как jQuery.param для $.post
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    flat(f"{prefix}[{k}]" if prefix else str(k), v, out)
+            elif isinstance(value, list):
+                for i, v in enumerate(value):
+                    flat(f"{prefix}[{i}]" if isinstance(v, (dict, list)) else f"{prefix}[]", v, out)
+            elif isinstance(value, bool):
+                out.append((prefix, "true" if value else "false"))
+            else:
+                out.append((prefix, "" if value is None else str(value)))
+
+        pairs: list[tuple[str, str]] = []
+        flat("", model, pairs)
+        old = self._job_ids()
+        body, _, _ = self._request("POST", DEPOSITS_FULL_GENERATE, data=urlencode(pairs).encode("utf-8"), headers={
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest"})
+        answer = json.loads(body.decode("utf-8") or "{}")
+        if answer.get("error") or answer.get("status") not in (None, "ok"):
+            raise ProtocolError(f"«Общий отчет по депозитам» не запущен: {answer.get('error') or answer.get('message')}")
+        grid_model = self._extract_js_json(self._get_text(JOB_INDEX), "vmUniReferenceJs")
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            items = self._unwrap_load_response(self._post_json(JOB_LOAD, self._job_load_payload(grid_model))).get("Items") or []
+            job = next((i for i in items if str(i.get("ID")) not in old and "Депозитная база" in str(i.get("Name") or "")), None)
+            if job is not None and int(job.get("JobState", 0)) == 1:
+                if not job.get("JobResults"):
+                    raise JobFailedError(f"«Общий отчет по депозитам»: {job.get('Result') or 'без файла'}")
+                _, _, path = self._download_result(job["JobResults"][0], Path(output_dir).expanduser().resolve(), "Депозитная база")
+                return path
+            if job is not None and int(job.get("JobState", 0)) == 2:
+                raise JobFailedError("«Общий отчет по депозитам»: задача отменена")
+            if time.monotonic() >= deadline:
+                raise JobTimeoutError("«Общий отчет по депозитам» не сформировался за 5 минут")
+            self._sleep(self.config.poll_interval_seconds)
 
     def account_statement_xls(self, account_no: str, day: date, output_dir: str | Path, currency: int | None = 417) -> Path:
         """«Массив лицевых счетов» → «Выписка по счету» за один день (валюта; None — все) — XLS, как кнопка АБС; только чтение."""
