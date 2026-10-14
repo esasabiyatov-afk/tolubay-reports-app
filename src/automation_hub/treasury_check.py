@@ -127,12 +127,13 @@ def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict
         except (TypeError, ValueError):
             cur = str(r[ci["Валюта депозита"]])
         value = _num(r[ci["Основной счет. Остаток ном."]])  # в отчёте числа текстом с точкой — как замена точки на запятую
-        totals[cur] = totals.get(cur, 0.0) + value
         name = str(r[ci["Клиент"]] or "").strip()
         branch = str(r[ci["Филиал"]] or "").strip() if "Филиал" in ci else ""
-        if branch and name_key(branch) != name_key("ЗАО АКБ Толубай"):  # филиал — не головной банк
+        if branch and name_key(branch) != name_key("ЗАО АКБ Толубай"):  # решение заказчика 14.10.2026: берём только ЗАО АКБ Толубай
             branches[cur] = branches.get(cur, 0.0) + value
-        elif name_key(name) == name_key("ЗАО АКБ Толубай") and "невостр" in str(r[ci["Основной счет. Название"]] or "").lower():
+            continue
+        totals[cur] = totals.get(cur, 0.0) + value
+        if name_key(name) == name_key("ЗАО АКБ Толубай") and "невостр" in str(r[ci["Основной счет. Название"]] or "").lower():
             name = "Прочие обязательства"
         clients.setdefault(cur, {})[name] = clients.setdefault(cur, {}).get(name, 0.0) + value
     return totals, clients, branches
