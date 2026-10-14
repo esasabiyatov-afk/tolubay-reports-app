@@ -78,18 +78,65 @@ body { font-family: 'Segoe UI', sans-serif; font-size: 14px; margin: 8px 10px; b
 .who { font-weight: bold; margin-top: 12px; }
 .Вы { color: #4682b4; } .Claude { color: #e07b00; } .Ошибка { color: #b22222; }
 .txt { white-space: pre-wrap; word-wrap: break-word; }
-.step { color: #888; font-size: 12px; white-space: pre-wrap; word-wrap: break-word; }
-.file { margin: 4px 0; } .save { font-size: 12px; margin-left: 8px; }
+.step { color: #888; font-size: .85em; white-space: pre-wrap; word-wrap: break-word; }
+.file { margin: 4px 0; } .save { font-size: .85em; margin-left: 8px; }
 img { max-width: 100%; border: 1px solid #ccc; margin: 4px 0; cursor: pointer; display: block; }
 a { color: #1a5fb4; }
-</style></head><body></body></html>
+#qbtn { position: absolute; display: none; background: #fff; border: 1px solid #aaa; padding: 3px 10px; font-size: 13px; }
+</style>
+<script>
+// выделили текст в ленте — рядом кнопка «Ответить» (цитата уходит в поле ввода)
+function getSel() {
+  try {  // через копию выделенного: innerText сохраняет переносы между абзацами (String(selection) в IE — нет)
+    var sel = window.getSelection(); if (!sel.rangeCount) return '';
+    var d = document.createElement('div'); d.appendChild(sel.getRangeAt(0).cloneContents());
+    var q = d.querySelectorAll('#qbtn'); for (var i = 0; i < q.length; i++) q[i].parentNode.removeChild(q[i]);
+    d.style.position = 'absolute'; d.style.left = '-9999px'; document.body.appendChild(d);
+    var s = d.innerText; document.body.removeChild(d);
+    return (s || String(sel)).replace(/\r/g, '').replace(/\n{3,}/g, '\n\n');
+  } catch (e) { return ''; }
+}
+function getQuote() {
+  document.getElementById('qbtn').style.display = 'none';
+  var s = getSel(); return s.replace(/\s+/g, '') ? s : (window.qsel || '');
+}
+document.onmouseup = function (ev) {
+  ev = ev || window.event;
+  var t = ev.target || ev.srcElement, x = ev.clientX, y = ev.clientY;
+  if (t && t.parentNode && t.parentNode.id == 'qbtn') return;
+  setTimeout(function () {
+    var s = getSel(), b = document.getElementById('qbtn');
+    if (s.replace(/\s+/g, '')) {
+      window.qsel = s;
+      var sc = document.documentElement.scrollTop || document.body.scrollTop;
+      b.style.left = Math.max(0, Math.min(x + 4, document.body.clientWidth - 230)) + 'px';
+      b.style.top = (y + sc + 14) + 'px'; b.style.display = 'block';
+    } else { b.style.display = 'none'; }
+  }, 10);
+};
+</script></head><body><div id="feed"></div>
+<div id="qbtn"><a href="http://quote/0">&#8618; Ответить на выделенное</a></div></body></html>
 "@
-$hist.Add_DocumentCompleted({ if (-not $script:ready) { $script:ready = $true; LoadHist } })
+$hist.Add_DocumentCompleted({ if (-not $script:ready) { $script:ready = $true; ApplyFont; LoadHist } })
+
+# цитата выделенного текста — в поле ввода, как «ответить» в Claude
+function Quote {
+    $q = [string]$hist.Document.InvokeScript('getQuote')
+    if (-not $q.Trim()) { return }
+    $lines = ($q.Trim() -split "\r?\n" | ForEach-Object { '> ' + $_ }) -join "`r`n"
+    $pre = if ($box.Text.Trim()) { $box.Text.TrimEnd() + "`r`n`r`n" } else { '' }
+    $box.Text = $pre + $lines + "`r`n`r`n"; $box.SelectionStart = $box.Text.Length; $box.Focus()
+}
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+[void]$menu.Items.Add('Копировать', $null, { [void]$hist.Document.ExecCommand('Copy', $false, $null) })
+[void]$menu.Items.Add('Ответить на выделенное', $null, { Quote })
+$hist.ContextMenuStrip = $menu
 $hist.Add_Navigating({
     if (-not $script:ready) { return }
     $_.Cancel = $true
-    $m = [regex]::Match($_.Url.ToString(), '(open|save)/(\d+)')
+    $m = [regex]::Match($_.Url.ToString(), '(open|save|quote)/(\d+)')
     if (-not $m.Success) { return }
+    if ($m.Groups[1].Value -eq 'quote') { Quote; return }
     $f = $script:links[[int]$m.Groups[2].Value]
     if (-not (Test-Path -LiteralPath $f)) {
         [System.Windows.Forms.MessageBox]::Show('Файла уже нет (рабочий ПК хранит их 7 дней).') | Out-Null; return
@@ -114,31 +161,58 @@ $stop = New-Object System.Windows.Forms.Button; $stop.Text = 'Стоп'; $stop.L
 $queueLink = New-Object System.Windows.Forms.LinkLabel; $queueLink.Location = '8,111'; $queueLink.Size = '320,20'; $queueLink.Anchor = 'Left,Bottom'
 $attLink = New-Object System.Windows.Forms.LinkLabel; $attLink.Location = '334,111'; $attLink.Size = '324,20'; $attLink.Anchor = 'Left,Right,Bottom'
 $attLink.TextAlign = 'TopRight'
-$status = New-Object System.Windows.Forms.Label; $status.Location = '8,134'; $status.Size = '420,24'; $status.Anchor = 'Left,Right,Bottom'
+$status = New-Object System.Windows.Forms.Label; $status.Location = '8,134'; $status.Size = '650,24'; $status.Anchor = 'Left,Right,Bottom'
 $status.ForeColor = [System.Drawing.Color]::DimGray
-# модель и усилие для заданий (запоминаются на этом ПК)
-$modelBox = New-Object System.Windows.Forms.ComboBox; $modelBox.DropDownStyle = 'DropDownList'
-$modelBox.Location = '434,131'; $modelBox.Size = '112,26'; $modelBox.Anchor = 'Right,Bottom'
-[void]$modelBox.Items.AddRange(@('Модель', 'opus', 'sonnet', 'haiku'))
-$effortBox = New-Object System.Windows.Forms.ComboBox; $effortBox.DropDownStyle = 'DropDownList'
-$effortBox.Location = '550,131'; $effortBox.Size = '108,26'; $effortBox.Anchor = 'Right,Bottom'
-[void]$effortBox.Items.AddRange(@('Усилие', 'low', 'medium', 'high', 'xhigh', 'max'))
+$bottom.Controls.AddRange(@($box, $send, $att, $chats, $new, $stop, $queueLink, $attLink, $status))
+
+# верхняя панель, как в Claude: модель, усилие, «Сжать чат» и размер чата, шрифт, расход лимита
+$top = New-Object System.Windows.Forms.FlowLayoutPanel; $top.Dock = 'Top'; $top.AutoSize = $true
+$top.AutoSizeMode = 'GrowAndShrink'; $top.WrapContents = $true; $top.Padding = '4,4,4,2'
+function Combo($w, $items, $values) {
+    $cb = New-Object System.Windows.Forms.ComboBox; $cb.DropDownStyle = 'DropDownList'; $cb.Width = $w
+    [void]$cb.Items.AddRange($items); $cb.Tag = $values; $cb
+}
+$modelBox = Combo 230 @('Модель: обычная', 'Opus 5.5 — самая умная', 'Sonnet 5.5 — быстрее и экономнее', 'Haiku 4.5 — самая экономная') @('', 'opus', 'sonnet', 'haiku')
+$effortBox = Combo 190 @('Усилие: обычное', 'низкое (low)', 'среднее (medium)', 'высокое (high)', 'очень высокое (xhigh)', 'максимум (max)') @('', 'low', 'medium', 'high', 'xhigh', 'max')
+$compact = New-Object System.Windows.Forms.Button; $compact.Text = 'Сжать чат'; $compact.AutoSize = $true
+$ctxLabel = New-Object System.Windows.Forms.Label; $ctxLabel.AutoSize = $true; $ctxLabel.Margin = '3,7,10,0'
+$fontBtn = New-Object System.Windows.Forms.Button; $fontBtn.Text = 'Шрифт…'; $fontBtn.AutoSize = $true
+$usage = New-Object System.Windows.Forms.Label; $usage.AutoSize = $true; $usage.Margin = '6,7,3,0'
+$tips = New-Object System.Windows.Forms.ToolTip
+$tips.SetToolTip($compact, 'Claude кратко перескажет разговор сам себе: суть останется, а каждое следующее сообщение станет дешевле для лимита.')
+$tips.SetToolTip($usage, 'Сколько лимита подписки Claude уже потрачено (как /usage в Claude Code).')
+$top.Controls.AddRange(@($modelBox, $effortBox, $compact, $ctxLabel, $fontBtn, $usage))
+$form.Controls.Add($hist); $form.Controls.Add($bottom); $form.Controls.Add($top)
+
+# настройки этого ПК: модель|усилие|шрифт|размер
 $prefFile = Join-Path $local 'prefs.txt'
-$pref = if (Test-Path $prefFile) { @([IO.File]::ReadAllText($prefFile).Split('|')) } else { @('', '') }
-$modelBox.SelectedIndex = [Math]::Max(0, $modelBox.Items.IndexOf($pref[0]))
-$effortBox.SelectedIndex = [Math]::Max(0, $effortBox.Items.IndexOf($(if ($pref.Count -gt 1) { $pref[1] } else { '' })))
-function Opt($cb) { if ($cb.SelectedIndex -gt 0) { [string]$cb.SelectedItem } else { '' } }
-$savePref = { [IO.File]::WriteAllText($prefFile, (Opt $modelBox) + '|' + (Opt $effortBox)) }
-$modelBox.Add_SelectedIndexChanged($savePref); $effortBox.Add_SelectedIndexChanged($savePref)
-$bottom.Controls.AddRange(@($box, $send, $att, $chats, $new, $stop, $queueLink, $attLink, $status, $modelBox, $effortBox))
-$form.Controls.Add($hist); $form.Controls.Add($bottom)
+$pref = if (Test-Path $prefFile) { @([IO.File]::ReadAllText($prefFile).Split('|')) } else { @() }
+function PrefAt($i) { if ($pref.Count -gt $i) { $pref[$i] } else { '' } }
+$modelBox.SelectedIndex = [Math]::Max(0, [array]::IndexOf($modelBox.Tag, (PrefAt 0)))
+$effortBox.SelectedIndex = [Math]::Max(0, [array]::IndexOf($effortBox.Tag, (PrefAt 1)))
+$script:font = $form.Font
+try { if (PrefAt 2) { $script:font = New-Object System.Drawing.Font((PrefAt 2), [single](PrefAt 3)) } } catch {}
+function Opt($cb) { [string]$cb.Tag[[Math]::Max(0, $cb.SelectedIndex)] }
+function SavePref { [IO.File]::WriteAllText($prefFile, ((Opt $modelBox), (Opt $effortBox), $script:font.Name, [string]$script:font.SizeInPoints) -join '|') }
+$modelBox.Add_SelectedIndexChanged({ SavePref }); $effortBox.Add_SelectedIndexChanged({ SavePref })
+
+# шрифт ленты и поля ввода
+function ApplyFont {
+    $box.Font = $script:font
+    if ($script:ready) { $hist.Document.Body.Style = "font-family: '$($script:font.Name)', sans-serif; font-size: $($script:font.SizeInPoints)pt" }
+}
+$fontBtn.Add_Click({
+    $fd = New-Object System.Windows.Forms.FontDialog; $fd.Font = $script:font; $fd.ShowEffects = $false
+    $fd.MinSize = 8; $fd.MaxSize = 28
+    if ($fd.ShowDialog($form) -eq 'OK') { $script:font = $fd.Font; ApplyFont; SavePref }
+})
 
 function Enc($s) { [System.Net.WebUtility]::HtmlEncode([string]$s) }
 
 function Put($html) {
     if (-not $script:ready) { return }
     $el = $hist.Document.CreateElement('div'); $el.InnerHtml = $html
-    [void]$hist.Document.Body.AppendChild($el)
+    [void]$hist.Document.GetElementById('feed').AppendChild($el)
     $el.ScrollIntoView($false)
 }
 
@@ -195,12 +269,41 @@ function UpdateButtons {
     $waiting = $script:queue.Count - 1
     $queueLink.Text = if ($waiting -gt 0) { "В очереди ещё заданий: $waiting — посмотреть/убрать" } else { '' }
     $names = @($script:attach | ForEach-Object { [IO.Path]::GetFileName($_) })
-    $attLink.Text = if ($names.Count) { 'Вложения: ' + ($names -join ', ') + ' — убрать' } else { '' }
+    $attLink.Text = if ($names.Count) { "Вложения ($($names.Count)): " + ($names -join ', ') + ' — посмотреть/убрать' } else { '' }
+    $tips.SetToolTip($attLink, ($script:attach -join "`n"))
 }
 
 function AddAttach($path) { if (-not $script:attach.Contains($path)) { [void]$script:attach.Add($path) }; UpdateButtons }
 
-$attLink.Add_LinkClicked({ $script:attach.Clear(); UpdateButtons })
+# вложения: список с просмотром, открыть / убрать одно / убрать все
+$attLink.Add_LinkClicked({
+    $dlg = New-Object System.Windows.Forms.Form; $dlg.Text = 'Вложения'; $dlg.Size = New-Object System.Drawing.Size(700, 460)
+    $dlg.StartPosition = 'CenterParent'; $dlg.Font = $form.Font
+    $lb = New-Object System.Windows.Forms.ListBox; $lb.Dock = 'Left'; $lb.Width = 260; $lb.IntegralHeight = $false
+    foreach ($f in $script:attach) { [void]$lb.Items.Add([IO.Path]::GetFileName($f)) }
+    $pic = New-Object System.Windows.Forms.PictureBox; $pic.Dock = 'Fill'; $pic.SizeMode = 'Zoom'
+    $info = New-Object System.Windows.Forms.Label; $info.Dock = 'Fill'; $info.TextAlign = 'MiddleCenter'
+    $btns = New-Object System.Windows.Forms.FlowLayoutPanel; $btns.Dock = 'Bottom'; $btns.Height = 40
+    $open = New-Object System.Windows.Forms.Button; $open.Text = 'Открыть'; $open.AutoSize = $true
+    $rm1 = New-Object System.Windows.Forms.Button; $rm1.Text = 'Убрать это'; $rm1.AutoSize = $true
+    $rmAll = New-Object System.Windows.Forms.Button; $rmAll.Text = 'Убрать все'; $rmAll.AutoSize = $true
+    $btns.Controls.AddRange(@($open, $rm1, $rmAll))
+    $lb.Add_SelectedIndexChanged({
+        if ($pic.Image) { $pic.Image.Dispose(); $pic.Image = $null }
+        $info.Text = ''; $pic.Visible = $false
+        if ($lb.SelectedIndex -lt 0) { return }
+        $f = $script:attach[$lb.SelectedIndex]
+        try { $pic.Image = [System.Drawing.Image]::FromStream((New-Object IO.MemoryStream(, [IO.File]::ReadAllBytes($f)))); $pic.Visible = $true }
+        catch { $info.Text = "$([IO.Path]::GetFileName($f))`n$f`n$([Math]::Ceiling((Get-Item -LiteralPath $f).Length / 1KB)) КБ" }
+    })
+    $open.Add_Click({ if ($lb.SelectedIndex -ge 0) { Start-Process -FilePath $script:attach[$lb.SelectedIndex] } })
+    $rm1.Add_Click({ $k = $lb.SelectedIndex; if ($k -ge 0) { $script:attach.RemoveAt($k); $lb.Items.RemoveAt($k); UpdateButtons } })
+    $rmAll.Add_Click({ $script:attach.Clear(); UpdateButtons; $dlg.Close() })
+    $dlg.Controls.AddRange(@($pic, $info, $lb, $btns))
+    if ($lb.Items.Count) { $lb.SelectedIndex = 0 }
+    [void]$dlg.ShowDialog($form)
+    if ($pic.Image) { $pic.Image.Dispose() }
+})
 
 $queueLink.Add_LinkClicked({
     $dlg = New-Object System.Windows.Forms.Form; $dlg.Text = 'Очередь заданий'; $dlg.Size = New-Object System.Drawing.Size(560, 360)
@@ -226,26 +329,36 @@ $stop.Add_Click({
     if (Current) { [IO.File]::WriteAllText((Join-Path $inbox "$(Current).cancel"), 'stop'); $stop.Enabled = $false }
 })
 
-$send.Add_Click({
-    $text = $box.Text.Trim()
-    if (-not $text) { return }
+function SendTask($text, $shown) {
     $id = NewId
-    $names = @()
+    $names = @(); $copies = @()
     if ($script:attach.Count) {
         $dst = Join-Path $filesDir $id; New-Item -ItemType Directory $dst | Out-Null
-        foreach ($f in $script:attach) { Copy-Item -LiteralPath $f -Destination $dst; $names += [IO.Path]::GetFileName($f) }
+        foreach ($f in $script:attach) { Copy-Item -LiteralPath $f -Destination $dst; $names += [IO.Path]::GetFileName($f); $copies += Join-Path $dst ([IO.Path]::GetFileName($f)) }
     }
     $req = @{ id = $id; conv = $script:conv; text = $text; files = $names; pc = $env:COMPUTERNAME; user = $env:USERNAME; model = (Opt $modelBox); effort = (Opt $effortBox) }
     $tmp = Join-Path $inbox "$id.tmp"
     [IO.File]::WriteAllText($tmp, ($req | ConvertTo-Json), $utf8)
     Move-Item -LiteralPath $tmp -Destination (Join-Path $inbox "$id.ask.json")
-    $shown = $text; if ($names.Count) { $shown += "`n[файлы: " + ($names -join ', ') + "]" }
     if ($script:queue.Count) { $shown += "`n(в очереди — начнётся после текущего задания)" }
     AddHist 'Вы' $shown
-    $box.Clear(); $script:attach.Clear()
+    foreach ($c in $copies) { AddHist 'Файл' $c }  # вложения видно в ленте (картинки — целиком)
+    $script:attach.Clear()
     if (-not $script:queue.Count) { $script:progShown = 0; $script:shownFiles = @() }
-    $one = $text -replace '\s+', ' '; [void]$script:queue.Add("$id`t" + $one.Substring(0, [Math]::Min(80, $one.Length)))
+    $one = $shown -replace '\s+', ' '; [void]$script:queue.Add("$id`t" + $one.Substring(0, [Math]::Min(80, $one.Length)))
     SaveQueue; UpdateButtons
+}
+
+$send.Add_Click({
+    $text = $box.Text.Trim()
+    if (-not $text) { return }
+    SendTask $text $text; $box.Clear()
+})
+
+$compact.Add_Click({
+    $keep = @($script:attach); $script:attach.Clear()  # вложения ждут обычного сообщения
+    SendTask '/compact' '(сжать чат)'
+    foreach ($f in $keep) { [void]$script:attach.Add($f) }; UpdateButtons
 })
 
 $att.Add_Click({
@@ -270,7 +383,7 @@ $box.Add_KeyDown({
 
 function StartConv($conv) {
     $script:conv = $conv; [IO.File]::WriteAllText($convFile, $conv)
-    if ($script:ready) { $hist.Document.Body.InnerHtml = '' }; $script:links.Clear()
+    if ($script:ready) { $hist.Document.GetElementById('feed').InnerHtml = '' }; $script:links.Clear()
     if (Test-Path $histFile) { Move-Item $histFile (Join-Path $local ('history-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.txt')) }
     $script:attach.Clear(); UpdateButtons
 }
@@ -280,7 +393,8 @@ $new.Add_Click({ StartConv (NewId) })
 $chats.Add_Click({
     $ix = Join-Path $root 'chats\index.json'
     if (-not (Test-Path $ix)) { [System.Windows.Forms.MessageBox]::Show('Список чатов ещё не готов — рабочий ПК выкладывает его раз в минуту.') | Out-Null; return }
-    $list = @((ReadShared $ix) | ConvertFrom-Json | ForEach-Object { $_ })
+    $list = New-Object System.Collections.ArrayList
+    foreach ($c in @((ReadShared $ix) | ConvertFrom-Json | ForEach-Object { $_ })) { [void]$list.Add($c) }
     $dlg = New-Object System.Windows.Forms.Form; $dlg.Text = 'Чаты рабочего ПК'; $dlg.Size = New-Object System.Drawing.Size(640, 480)
     $dlg.StartPosition = 'CenterParent'; $dlg.Font = $form.Font
     $lb = New-Object System.Windows.Forms.ListBox; $lb.Dock = 'Fill'; $lb.IntegralHeight = $false
@@ -288,10 +402,23 @@ $chats.Add_Click({
         $when = (FromUnix $c.time).ToString('dd.MM HH:mm')
         [void]$lb.Items.Add("$when   $($c.title)")
     }
-    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Открыть'; $ok.Dock = 'Bottom'; $ok.Height = 34
+    $btns = New-Object System.Windows.Forms.FlowLayoutPanel; $btns.Dock = 'Bottom'; $btns.Height = 40
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Открыть'; $ok.AutoSize = $true
+    $del = New-Object System.Windows.Forms.Button; $del.Text = 'Удалить из списка'; $del.AutoSize = $true
+    $btns.Controls.AddRange(@($ok, $del))
     $ok.Add_Click({ if ($lb.SelectedIndex -ge 0) { $dlg.DialogResult = 'OK' } })
     $lb.Add_DoubleClick({ if ($lb.SelectedIndex -ge 0) { $dlg.DialogResult = 'OK' } })
-    $dlg.Controls.Add($lb); $dlg.Controls.Add($ok)
+    $del.Add_Click({
+        $k = $lb.SelectedIndex; if ($k -lt 0) { return }
+        $c = $list[$k]
+        if ([System.Windows.Forms.MessageBox]::Show($dlg, "Удалить чат «$($c.title)» из списка?", 'Чаты', 'YesNo') -ne 'Yes') { return }
+        $req = @{ chat = $c.id; title = $c.title }
+        $tmp = Join-Path $inbox "$(NewId).tmp"; [IO.File]::WriteAllText($tmp, ($req | ConvertTo-Json), $utf8)
+        Move-Item -LiteralPath $tmp -Destination ($tmp -replace '\.tmp$', '.delchat.json')
+        if ($script:conv -eq "s:$($c.id)") { StartConv (NewId) }
+        $list.RemoveAt($k); $lb.Items.RemoveAt($k)
+    })
+    $dlg.Controls.Add($lb); $dlg.Controls.Add($btns)
     if ($dlg.ShowDialog($form) -ne 'OK') { return }
     $c = $list[$lb.SelectedIndex]
     StartConv ('s:' + $c.id)
@@ -300,6 +427,24 @@ $chats.Add_Click({
     LoadHist
     AddStep "(открыт чат «$($c.title)» — пишите, Claude продолжит с этим контекстом)"
 })
+
+# расход лимита подписки и размер текущего чата (рабочий ПК пишет их в host.json)
+function ShowUsage($h) {
+    $u = $h.usage; $txt = ''; $max = 0
+    if ($u -and $u.t) {
+        $parts = @()
+        if ($null -ne $u.s) { $parts += "5 ч — $([Math]::Round([double]$u.s))% (сброс в $((FromUnix $u.sr).ToString('HH:mm')))"; $max = [Math]::Max($max, [double]$u.s) }
+        if ($null -ne $u.w) { $parts += "неделя — $([Math]::Round([double]$u.w))% (сброс $((FromUnix $u.wr).ToString('dd.MM в HH:mm')))"; $max = [Math]::Max($max, [double]$u.w) }
+        $txt = 'Лимит: ' + ($parts -join ', ')
+        if ((UnixNow) - [double]$u.t -gt 1800) { $txt += " — на $((FromUnix $u.t).ToString('HH:mm'))" }
+    }
+    $usage.Text = $txt
+    $usage.ForeColor = if ($max -ge 90) { [System.Drawing.Color]::Firebrick } elseif ($max -ge 75) { [System.Drawing.Color]::DarkOrange } else { [System.Drawing.Color]::DimGray }
+    $ctx = 0
+    if ($h.ctx) { $p = $h.ctx.PSObject.Properties[$script:conv]; if ($p) { $ctx = [double]$p.Value } }
+    $ctxLabel.Text = if ($ctx) { "чат ~$([Math]::Round($ctx / 1000)) тыс. токенов" } else { '' }
+    $ctxLabel.ForeColor = if ($ctx -gt 80000) { [System.Drawing.Color]::DarkOrange } else { [System.Drawing.Color]::DimGray }
+}
 
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 2000
 $timer.Add_Tick({
@@ -323,6 +468,7 @@ $timer.Add_Tick({
         if ($h.limit_until -and [double]$h.limit_until -gt $now) {
             $limit = (FromUnix $h.limit_until).ToString('HH:mm')
         }
+        ShowUsage $h
     } catch {}
     # текущее задание: ход работы, файлы, ответ; готово — следующее в очереди
     while (Current) {
@@ -355,7 +501,7 @@ $timer.Add_Tick({
         elseif ($online) { $status.Text = 'Задание отправлено, ждём очереди…' }
         else { $status.Text = 'Задание ждёт: рабочий ПК сейчас не на связи (начнёт, когда его включат).' }
     } else {
-        $status.Text = if ($online) { 'На связи. Ctrl+Enter — отправить, Ctrl+V — снимок.' } else { 'Рабочий ПК не на связи — задание можно отправить, выполнится позже.' }
+        $status.Text = if ($online) { 'На связи. Ctrl+Enter — отправить, Ctrl+V — снимок, выделите текст в ленте — «Ответить».' } else { 'Рабочий ПК не на связи — задание можно отправить, выполнится позже.' }
     }
 })
 

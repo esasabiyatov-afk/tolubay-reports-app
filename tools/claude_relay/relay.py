@@ -36,6 +36,8 @@ EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 LIMIT_UNTIL = 0.0  # лимит Claude исчерпан — задания ждут до этого времени
 KEEP_DAYS = 7
 COMPACT_AT = 80_000  # токенов в чате — дальше перед следующим заданием /compact
+USAGE = {}  # расход лимита подписки для окна: s/w — % за 5 ч / неделю, sr/wr — когда сброс, t — когда узнали
+LAST_COMPACT = {}  # compact_metadata последнего /compact (pre_tokens, post_tokens)
 
 SYSTEM = (
     "Пользователь пишет с другого компьютера без интернета; задания и ответы передаются файлами через "
@@ -97,11 +99,36 @@ def heartbeat(busy=""):
         (WORK / "alive").touch()
     except OSError:
         pass
+    # размер чатов (токены) — окно показывает у кнопки «Сжать чат»
+    ctx = {k: v["ctx"] for k, v in read_json(STATE, {}).items() if isinstance(v, dict) and v.get("ctx")}
     try:  # «на связи» — не повод ронять задание
         write_json(SHARE / "host.json", {"time": time.time(), "pc": os.environ.get("COMPUTERNAME", ""), "busy": busy,
-                                         "limit_until": LIMIT_UNTIL if LIMIT_UNTIL > time.time() else 0})
+                                         "limit_until": LIMIT_UNTIL if LIMIT_UNTIL > time.time() else 0,
+                                         "usage": USAGE, "ctx": ctx})
     except OSError:
         pass
+
+
+def fetch_usage():
+    """Расход лимита подписки (как /usage в Claude Code) — тем же входом, что у claude; токен никуда не пишем."""
+    try:
+        import urllib.request
+        c = json.loads((Path.home() / ".claude" / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+        if c.get("expiresAt", 0) / 1000 < time.time():
+            return  # вход обновит сам claude при следующем задании
+        req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+            "Authorization": "Bearer " + c["accessToken"], "anthropic-beta": "oauth-2025-04-20"})
+        d = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+
+        def ts(s):
+            return datetime.datetime.fromisoformat(s).timestamp() if s else 0
+        for key, src in (("s", "five_hour"), ("w", "seven_day")):
+            if d.get(src):
+                USAGE[key] = d[src].get("utilization") or 0
+                USAGE[key + "r"] = ts(d[src].get("resets_at"))
+        USAGE["t"] = time.time()
+    except Exception as e:
+        log(f"лимит: не узнал ({str(e)[:100]})")
 
 
 def step_line(block):
@@ -194,6 +221,17 @@ def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", 
                 s = step_line(b)
                 if s:
                     progress(s)
+        elif ev.get("type") == "rate_limit_event":  # расход лимита приходит по ходу работы
+            for key, src in (("s", "five_hour"), ("w", "seven_day")):
+                w = ((ev.get("rate_limit_info") or {}).get("unifiedWindows") or {}).get(src)
+                if w:
+                    USAGE[key] = round((w.get("utilization") or 0) * 100)
+                    USAGE[key + "r"] = w.get("resetsAt") or 0
+                    USAGE["t"] = time.time()
+        elif ev.get("subtype") == "compact_boundary":
+            LAST_COMPACT.clear()
+            LAST_COMPACT.update(ev.get("compact_metadata") or {})
+            ctx = LAST_COMPACT.get("post_tokens") or ctx
         elif ev.get("type") == "result":
             result = ev
     proc.wait()
@@ -273,7 +311,31 @@ def handle(ask_path):
         fork = not ours  # начатый в приложении — продолжаем копией, чтобы не мешать открытому окну
     cwd = cur["cwd"] if cur and Path(cur["cwd"]).exists() else str(PROJECT)
     model, effort = req.get("model") or "", req.get("effort") or ""
+
+    def save(sid, ctx):
+        if not sid:
+            return
+        sessions = read_json(STATE, {})
+        sessions[conv] = {"sid": sid, "cwd": cwd, "ctx": ctx}
+        if fork or (cur or {}).get("from"):
+            sessions[conv]["from"] = (cur or {}).get("from") or cur["sid"]  # копия чата из приложения
+        write_json(STATE, sessions)
+
     try:
+        if req.get("text", "").strip() == "/compact":  # кнопка «Сжать чат» в окне
+            if not cur:
+                answer["text"] = "Этот разговор ещё пустой — сжимать нечего."
+            else:
+                progress("Сжимаю чат (краткий пересказ)…")
+                _, sid, ctx = run_claude(rid, "/compact", cur["sid"], progress, cwd, fork, model, effort)
+                save(sid, ctx)
+                pre = LAST_COMPACT.get("pre_tokens") or cur.get("ctx") or 0
+                answer["text"] = (f"Чат сжат: было ~{pre // 1000} тыс. токенов, пересказ — ~{ctx // 1000} тыс. "
+                                  "Claude помнит суть, следующие сообщения в этом чате дешевле.")
+            write_json(SHARE / "outbox" / (rid + ".answer.json"), answer)
+            work_path.unlink(missing_ok=True)
+            log(f"{rid}: ручное сжатие — готово")
+            return
         if cur and not fork and needs_compact(cur):
             progress("Чат длинный — сначала сжимаю его (краткий пересказ), чтобы меньше тратить лимит…")
             try:
@@ -288,12 +350,7 @@ def handle(ask_path):
                 raise
             progress("(старый разговор не найден — начат новый)")
             result, sid, ctx = run_claude(rid, text, None, progress, cwd, False, model, effort)
-        if sid:
-            sessions = read_json(STATE, {})
-            sessions[conv] = {"sid": sid, "cwd": cwd, "ctx": ctx}
-            if fork or (cur or {}).get("from"):
-                sessions[conv]["from"] = (cur or {}).get("from") or cur["sid"]  # копия чата из приложения
-            write_json(STATE, sessions)
+        save(sid, ctx)
         answer["text"] = result
     except LimitHit as e:
         global LIMIT_UNTIL
@@ -317,6 +374,27 @@ CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CHATS_MAX = 40
 _chat_cache = {}  # путь -> (mtime, пункт списка или None, было ли задание с другого ПК, текст)
 CHATS_KEEP = WORK / "chats-keep.txt"
+CHATS_HIDDEN = WORK / "chats-hidden.txt"  # «удалённые» в окне чаты (по названию); сами файлы разговоров не трогаем
+
+
+def read_titles(p):
+    try:
+        return {s.strip() for s in p.read_text(encoding="utf-8-sig").splitlines() if s.strip()}
+    except OSError:
+        return set()
+
+
+def hide_chats():
+    """Окно попросило удалить чат из списка (inbox\\<id>.delchat.json) — запомнить его название в chats-hidden.txt."""
+    asks = list((SHARE / "inbox").glob("*.delchat.json"))
+    for p in asks:
+        title = (read_json(p, {}).get("title") or "").strip()
+        if title and title not in read_titles(CHATS_HIDDEN):
+            with open(CHATS_HIDDEN, "a", encoding="utf-8") as f:
+                f.write(title + "\n")
+            log(f"чат «{title}» убран из списка")
+        p.unlink(missing_ok=True)
+    return bool(asks)
 
 
 def _clean_text(s):
@@ -369,10 +447,7 @@ def export_chats():
     кроме названий из chats-keep.txt (по строке на чат)."""
     out = SHARE / "chats"
     out.mkdir(exist_ok=True)
-    try:
-        keep_titles = {s.strip() for s in CHATS_KEEP.read_text(encoding="utf-8-sig").splitlines() if s.strip()}
-    except OSError:
-        keep_titles = set()
+    keep_titles, hidden = read_titles(CHATS_KEEP), read_titles(CHATS_HIDDEN)
     files = [p for p in CLAUDE_PROJECTS.glob("*/*.jsonl")
              if "TolubayClaudeRelay" not in p.parent.name and not p.parent.name.endswith("Local-Temp")]
     files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
@@ -396,7 +471,8 @@ def export_chats():
             if body and cwd and Path(cwd).exists():
                 item = {"id": p.stem, "title": title, "time": mt, "cwd": cwd}
             _chat_cache[p] = (mt, item, remote, body)
-        if item is None or item["title"] in titles or not (remote or item["title"] in keep_titles):
+        if item is None or item["title"] in titles or item["title"] in hidden \
+                or not (remote or item["title"] in keep_titles):
             continue
         txt = out / (p.stem + ".txt")
         if not txt.exists() or txt.stat().st_mtime < mt:
@@ -447,7 +523,7 @@ def main():
             os.replace(p, p.with_name(p.name.replace(".work.json", ".ask.json")))
         except OSError:
             pass
-    last_clean = last_chats = 0
+    last_clean = last_chats = last_usage = 0
     code = {p: p.stat().st_mtime for p in (WATCH / "relay.py", WATCH / "net_worker.py", WATCH / "net_tunnel.py")
             if p.exists()}
 
@@ -472,7 +548,10 @@ def main():
             for p in (SHARE / "inbox").glob("*.cancel"):  # «Стоп» для уже законченного
                 if p.stat().st_mtime < time.time() - 60:
                     p.unlink(missing_ok=True)
-            if time.time() - last_chats > 60:
+            if time.time() - last_usage > 600:
+                fetch_usage()
+                last_usage = time.time()
+            if hide_chats() or time.time() - last_chats > 60:
                 try:
                     export_chats()
                 except Exception as e:
