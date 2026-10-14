@@ -107,8 +107,10 @@ def abs_corr_balances(statement_xls: Path) -> dict[tuple[str, str], float]:
     return result
 
 
-def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
-    """«Общий отчет по депозитам»: сумма «Остаток ном.» по 5 продуктам — по валютам и по клиентам (для расшифровки)."""
+def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict[str, float]], dict[str, float]]:
+    """«Общий отчет по депозитам»: сумма «Остаток ном.» по 5 продуктам — по валютам, по клиентам (для расшифровки)
+    и отдельно счета филиалов (Толубай-Запад, БФ). Невостребованные счета самого банка — клиент «Прочие обязательства»
+    (у казначейства они в строке «Прочие обязательства»)."""
     wb = openpyxl.load_workbook(report_xlsx, read_only=True)
     rows = list(wb.worksheets[0].iter_rows(values_only=True))
     wb.close()
@@ -116,6 +118,7 @@ def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict
     ci = {str(x or "").strip(): j for j, x in enumerate(rows[head])}
     totals: dict[str, float] = {}
     clients: dict[str, dict[str, float]] = {}
+    branches: dict[str, float] = {}
     for r in rows[head + 1:]:
         if not r or str(r[ci["Продукт"]] or "").strip() not in PRODUCTS:
             continue
@@ -126,8 +129,13 @@ def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict
         value = _num(r[ci["Основной счет. Остаток ном."]])  # в отчёте числа текстом с точкой — как замена точки на запятую
         totals[cur] = totals.get(cur, 0.0) + value
         name = str(r[ci["Клиент"]] or "").strip()
+        branch = str(r[ci["Филиал"]] or "").strip() if "Филиал" in ci else ""
+        if branch and name_key(branch) != name_key("ЗАО АКБ Толубай"):  # филиал — не головной банк
+            branches[cur] = branches.get(cur, 0.0) + value
+        elif name_key(name) == name_key("ЗАО АКБ Толубай") and "невостр" in str(r[ci["Основной счет. Название"]] or "").lower():
+            name = "Прочие обязательства"
         clients.setdefault(cur, {})[name] = clients.setdefault(cur, {}).get(name, 0.0) + value
-    return totals, clients
+    return totals, clients, branches
 
 
 def name_key(text: str) -> str:
