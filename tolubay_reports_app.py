@@ -956,6 +956,16 @@ def tc_run(service: "ReportService", path_text: str, text: str) -> dict[str, Any
         report = service.with_relogin(lambda: service.require_client().deposits_full_report(
             day, Path(tmp) / "dep", tc.REPORT_COLUMNS))
         totals, clients, branches = tc.abs_liabilities(report)
+        pnl_abs = {}
+        for key, accounts in (("income", tc.INCOME_ACCOUNTS), ("expense", tc.EXPENSE_ACCOUNTS)):
+            pnl_abs[key] = 0.0
+            for acc in accounts:
+                xls = service.with_relogin(lambda a=acc: service.require_client().account_statement_xls(a, day, Path(tmp) / "pnl", None))
+                pnl_abs[key] += tc.statement_turnover(xls)
+    pnl = []
+    for key, label in (("income", "Операционные доходы за день (сом)"), ("expense", "Операционные расходы за день (сом)")):
+        t, a = round(sheet["pnl"].get(key, 0.0), 2), round(pnl_abs[key], 2)
+        pnl.append({"label": label, "treasury": t, "abs": a, "diff": round(a - t, 2)})
     tre_clients = tc.treasury_clients(book, day)
     corr = []
     for (bank, cur), value in sorted(sheet["corr"].items(), key=lambda kv: (kv[0][0], kv[0][1])):
@@ -968,9 +978,9 @@ def tc_run(service: "ReportService", path_text: str, text: str) -> dict[str, Any
         liab.append({"currency": cur, "treasury": round(value, 2), "abs": a, "diff": round(a - value, 2),
                      "branches": b, "diff_no_branches": round(a - b - value, 2),
                      "details": tc.differences(clients.get(cur, {}), tre_clients.get(cur, {})) if abs(a - value) >= 0.01 else []})
-    ok = all(abs(x["diff"]) < 0.01 for x in corr + liab)
+    ok = all(abs(x["diff"]) < 0.01 for x in corr + liab + pnl)
     print(f"[Сверка казначейства] {d}: {'всё сошлось' if ok else 'есть расхождения'}", flush=True)
-    return {"day": d, "file": book.name, "ok": ok, "corr": corr, "liabilities": liab}
+    return {"day": d, "file": book.name, "ok": ok, "corr": corr, "liabilities": liab, "pnl": pnl}
 
 
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
@@ -2228,6 +2238,7 @@ async function tcRun(){let d=v('tc_day');if(!window.__tcFile||!d){tcInfo('Выб
 try{let x=await api('/api/tcheck-run',{file:window.__tcFile,date:d});tcInfo(x.ok?'Всё сошлось ('+x.file+', '+x.day+')':'Есть расхождения ('+x.file+', '+x.day+')',x.ok?'ok':'error');
 let h='<h2>Корсчета</h2><table class="tp"><tr><th>Банк</th><th>Вал.</th><th>Казначейство</th><th>АБС</th><th>Разница (АБС − казн.)</th></tr>'+x.corr.map(c=>tcRow(c,nfEsc(c.bank))).join('')+'</table>';
 h+='<h2>Итого обязательств</h2><table class="tp"><tr><th></th><th>Вал.</th><th>Казначейство</th><th>АБС (5 продуктов)</th><th>Разница (АБС − казн.)</th></tr>'+x.liabilities.map(c=>tcRow(c,'Итого')).join('')+'</table>';
+h+='<h2>Операционные доходы и расходы</h2><table class="tp"><tr><th></th><th>Казначейство</th><th>АБС (выписки)</th><th>Разница (АБС − казн.)</th></tr>'+x.pnl.map(c=>{let ok=Math.abs(c.diff)<0.01;return '<tr class="'+(ok?'':'dup')+'"><td>'+c.label+'</td><td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td></tr>'}).join('')+'</table>';
 x.liabilities.filter(c=>c.details.length).forEach(c=>{h+='<details><summary>Откуда разница по '+c.currency+' (клиенты, у кого суммы не совпали)</summary><p class="note">Счета филиалов (Запад, БФ) в сверку не входят — в АБС они на '+tcFmt(c.branches)+'</p><table class="tp"><tr><th>Клиент</th><th>Казначейство</th><th>АБС</th><th>Разница</th></tr>'+c.details.map(t=>'<tr><td>'+nfEsc(t.name)+'</td><td class="n">'+tcFmt(t.treasury)+'</td><td class="n">'+tcFmt(t.abs)+'</td><td class="n">'+tcFmt(t.diff)+'</td></tr>').join('')+'</table></details>'});
 r.innerHTML=h}catch(e){tcInfo(e.message,'error')}}
 function showTab(n){if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
