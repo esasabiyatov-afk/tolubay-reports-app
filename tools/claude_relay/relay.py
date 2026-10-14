@@ -35,6 +35,7 @@ MODELS = {"opus", "sonnet", "haiku"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 LIMIT_UNTIL = 0.0  # лимит Claude исчерпан — задания ждут до этого времени
 KEEP_DAYS = 7
+COMPACT_AT = 80_000  # токенов в чате — дальше перед следующим заданием /compact
 
 SYSTEM = (
     "Пользователь пишет с другого компьютера без интернета; задания и ответы передаются файлами через "
@@ -162,7 +163,7 @@ def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", 
     proc.stdin.close()
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put(x) for x in proc.stdout] + [lines.put(None)], daemon=True).start()
-    result, start, last_beat = None, time.time(), 0
+    result, start, last_beat, ctx = None, time.time(), 0, 0
     cancel = SHARE / "inbox" / (rid + ".cancel")
     while True:
         if time.time() - last_beat > 5:
@@ -185,6 +186,10 @@ def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", 
         except ValueError:
             continue
         if ev.get("type") == "assistant":
+            u = (ev.get("message") or {}).get("usage") or {}
+            if u:
+                ctx = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                  "cache_read_input_tokens"))
             for b in (ev.get("message") or {}).get("content") or []:
                 s = step_line(b)
                 if s:
@@ -202,7 +207,15 @@ def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", 
         if limit_until(msg):
             raise LimitHit(limit_until(msg))
         raise RuntimeError(msg)
-    return result.get("result") or "", result.get("session_id")
+    return result.get("result") or "", result.get("session_id"), ctx
+
+
+def needs_compact(cur):
+    """Чат длинный: каждое сообщение перечитывает его целиком и съедает лимит — пора сжать."""
+    if cur.get("ctx") is not None:
+        return cur["ctx"] > COMPACT_AT
+    files = list(CLAUDE_PROJECTS.glob(f"*/{cur['sid']}.jsonl"))  # размер ещё не знаем (старая запись)
+    return bool(files) and files[0].stat().st_size > 1_000_000
 
 
 def handle(ask_path):
@@ -261,15 +274,23 @@ def handle(ask_path):
     cwd = cur["cwd"] if cur and Path(cur["cwd"]).exists() else str(PROJECT)
     model, effort = req.get("model") or "", req.get("effort") or ""
     try:
+        if cur and not fork and needs_compact(cur):
+            progress("Чат длинный — сначала сжимаю его (краткий пересказ), чтобы меньше тратить лимит…")
+            try:
+                run_claude(rid, "/compact", cur["sid"], progress, cwd, False, model, effort)
+                log(f"{rid}: чат {cur['sid'][:8]} сжат (было ~{cur.get('ctx', '?')} токенов)")
+            except RuntimeError as e:
+                log(f"{rid}: сжать не вышло: {e}")
         try:
-            result, sid = run_claude(rid, text, cur and cur["sid"], progress, cwd, fork, model, effort)
+            result, sid, ctx = run_claude(rid, text, cur and cur["sid"], progress, cwd, fork, model, effort)
         except RuntimeError as e:
             if not cur or "Остановлено" in str(e) or "2 часов" in str(e):
                 raise
             progress("(старый разговор не найден — начат новый)")
-            result, sid = run_claude(rid, text, None, progress, cwd, False, model, effort)
+            result, sid, ctx = run_claude(rid, text, None, progress, cwd, False, model, effort)
         if sid:
-            sessions[conv] = {"sid": sid, "cwd": cwd}
+            sessions = read_json(STATE, {})
+            sessions[conv] = {"sid": sid, "cwd": cwd, "ctx": ctx}
             if fork or (cur or {}).get("from"):
                 sessions[conv]["from"] = (cur or {}).get("from") or cur["sid"]  # копия чата из приложения
             write_json(STATE, sessions)
