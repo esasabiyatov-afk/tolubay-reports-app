@@ -961,7 +961,7 @@ def tc_run(service: "ReportService", path_text: str, text: str) -> dict[str, Any
             pnl_abs[key] = 0.0
             for acc in accounts:
                 xls = service.with_relogin(lambda a=acc: service.require_client().account_statement_xls(a, day, Path(tmp) / "pnl", None))
-                pnl_abs[key] += tc.statement_turnover(xls)
+                pnl_abs[key] += tc.statement_turnover(xls, acc)
     pnl = []
     for key, label in (("income", "Операционные доходы за день (сом)"), ("expense", "Операционные расходы за день (сом)")):
         t, a = round(sheet["pnl"].get(key, 0.0), 2), round(pnl_abs[key], 2)
