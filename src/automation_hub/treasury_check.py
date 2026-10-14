@@ -54,11 +54,16 @@ def read_treasury(book: Path, day: date) -> dict[str, Any]:
     name = f"{day:%d.%m.%y}А"
     if name not in wb.sheetnames:
         raise ValueError(f"В книге {book.name} нет листа {name}")
-    rows = [list(r) for r in wb[name].iter_rows(min_row=1, max_row=200, max_col=8, values_only=True)]
+    rows = [list(r) for r in wb[name].iter_rows(min_row=1, max_row=200, max_col=16, values_only=True)]
     wb.close()
     label = lambda r: str(r[1] or "").strip() if len(r) > 1 else ""  # noqa: E731
     corr: dict[tuple[str, str], float] = {}
     liabilities: dict[str, float] = {}
+    pnl: dict[str, float] = {}  # «Операционные доходы/расходы» за день (сом): подпись в M, сумма в P
+    for r in rows[:40]:
+        low = " ".join(str(r[12] or "").lower().split()) if len(r) > 12 else ""
+        if low in ("операционные доходы", "операционные расходы") and isinstance(r[15], (int, float)):
+            pnl["income" if "доход" in low else "expense"] = float(r[15])
     in_liab = False
     for r in rows:
         text = label(r)
@@ -85,7 +90,26 @@ def read_treasury(book: Path, day: date) -> dict[str, Any]:
         raise ValueError(f"На листе {name} не нашёл строк корсчетов")
     if not liabilities:
         raise ValueError(f"На листе {name} не нашёл строку «Итого» обязательств")
-    return {"corr": corr, "liabilities": liabilities}
+    return {"corr": corr, "liabilities": liabilities, "pnl": pnl}
+
+
+INCOME_ACCOUNTS = ("1166060100016193", "1166060100016294", "1166060200000258", "1166060200006019", "1166060200006120")
+EXPENSE_ACCOUNTS = ("1168010300000168", "1168010400000195")
+
+
+def statement_turnover(statement_xls: Path) -> float:
+    """«Итого оборотов за период» выписки по счёту. Если в выписке есть блок RUB — берём только его (сомовый не берём)."""
+    sheet = xlrd.open_workbook(str(statement_xls)).sheet_by_index(0)
+    blocks: dict[str, float] = {}
+    cur = ""
+    for i in range(sheet.nrows):
+        first = str(sheet.cell_value(i, 0)).strip()
+        if re.fullmatch(r"[A-Z]{3}", first):
+            cur = first
+        elif first == "Итого оборотов за период":
+            value = next((_num(sheet.cell_value(i, j)) for j in range(1, sheet.ncols) if str(sheet.cell_value(i, j)).strip()), 0.0)
+            blocks[cur] = blocks.get(cur, 0.0) + value
+    return blocks["RUB"] if "RUB" in blocks else sum(blocks.values())
 
 
 def abs_corr_balances(statement_xls: Path) -> dict[tuple[str, str], float]:
