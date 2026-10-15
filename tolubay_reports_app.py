@@ -25,7 +25,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, payments  # noqa: E402
+from automation_hub import branch_topup, payments, payments_book  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -47,6 +47,8 @@ TEMPLATES_FILE = APP_DIR / "templates.json"
 PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
 STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
 PAYMENTS_BIK_FILE = APP_DIR / "payments-bik.json"  # перечень БИК вкладки «Проплаты» (правит заказчик)
+PAYMENTS_BOOKS_DIR = os.environ.get(  # книги отчёта «Проплаты» по месяцам; {year} — год
+    "TOLUBAY_PAYMENTS_DIR", r"R:\Банк\Управление бухгалтерского учета и отчетности\Операционный отдел\Проплаты\Проплаты {year}")
 TOPUP_CASHIERS_FILE =APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры: с кем прошёл полный цикл проводок
 TOPUP_BRANCH_KEYS = {"ФТЗ": "FTZ", "БФ": "BF"}  # ключи филиалов на странице
 TOPUP_ORDERS_DIR = APP_DIR / "ready-reports" / "кассовые ордера"  # PDF ордеров пополнений — хранятся сутки
@@ -1475,6 +1477,14 @@ class ReportService:
             target.unlink(missing_ok=True)
         return result
 
+    def payments_book(self, day_text: str, ids: list[Any], overwrite: bool) -> dict[str, Any]:
+        """Отчёт «Проплаты» в книгу месяца: отмеченные платёжки клиентов ГО + итоги филиалов."""
+        day = datetime.strptime(day_text.strip(), "%d.%m.%Y").date()
+        items = self.with_relogin(lambda: self.require_client().list_clearing_gross(day))
+        data = payments_book.summary(items, {int(i) for i in ids})
+        result = payments_book.write(PAYMENTS_BOOKS_DIR, day, data, APP_DIR / "payments-backup", overwrite)
+        return {**result, "branches": data["branches"]}
+
     def run_passive_report(self, day_text: str, skip_vu: bool = False, overwrite: bool = False) -> dict[str, Any]:
         """Лист «Пассив» за день по сохранённым настройкам (по умолчанию пишет в тестовую папку passive-test)."""
         report = self.forms[MEMORIAL_ORDER_REPORT]
@@ -2018,7 +2028,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <div id="tab_payments" class="hidden"><section class="run"><h2>Проплаты: исходящий клиринг</h2>
 <div class="note">Журнал «Клиринг/гросс» АБС: филиал ЗАО АКБ Толубай, исполнитель — все, тип — Клиринг, вид — Исходящие. Платёжки с БИК из перечня ниже выделены и по умолчанию не отмечены — решаете сами. Печать — по порядку журнала.</div>
 <div class="row" style="margin-top:6px"><label>За день<input id="pm_date" style="width:110px"></label><label>Принтер<select id="pm_printer" style="min-width:200px"></select></label><button onclick="pmLoad()" style="padding:8px 18px;font-size:14px"><b>Показать платежи</b></button><span id="pm_info" class="note"></span></div></section>
-<section id="pm_box" class="hidden"><div class="row"><button onclick="pmRun(false)"><b>Печатать отмеченные</b></button><button onclick="pmRun(true)">Просмотр без печати</button><span id="pm_count" class="note"></span></div><div id="pm_table"></div></section>
+<section id="pm_box" class="hidden"><div class="row"><button onclick="pmRun(false)"><b>Печатать отмеченные</b></button><button onclick="pmRun(true)">Просмотр без печати</button><button onclick="pmBook(false)" title="Отмеченные платёжки клиентов + итоги филиалов — в книгу «Проплаты» месяца (лист дня)"><b>Записать в «Проплаты»</b></button><span id="pm_count" class="note"></span></div><div id="pm_table"></div></section>
 <section><details><summary>Перечень БИК (не берут или есть проблемы)</summary><div class="note">По строке: БИК и название. Сейчас — филиалы Оптима Банка из присланных реквизитов. Можно править и дописывать.</div>
 <textarea id="pm_biks" rows="10" style="width:100%"></textarea><div class="row"><button onclick="pmSaveBiks()"><b>Сохранить перечень</b></button><span id="pm_biks_info" class="note"></span></div></details></section></div>
 <div id="tab_tcheck" class="hidden"><section class="run"><h2>Сверка отчёта казначейства с АБС</h2>
@@ -2269,6 +2279,7 @@ function pmRender(){let box=document.getElementById('pm_box');box.classList.togg
 async function pmLoad(){try{pmInfo('Загружаю журнал из АБС…');let x=await api('/api/payments-list',{date:v('pm_date')});pmRows=x.rows;if(!pmInit){pmInit=true;let p=document.getElementById('pm_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;try{let s=localStorage.getItem('st_printer');if(s&&x.printers.includes(s))p.value=s}catch(e){}}document.getElementById('pm_biks').value=Object.entries(x.biks).map(([b,n])=>b+' '+n).join(String.fromCharCode(10));pmRender();let bad=pmRows.filter(r=>r.flag).length;pmInfo(pmRows.length?'Платежей: '+pmRows.length+(bad?'. С БИК из перечня: '+bad+' — выделены, не отмечены':'. БИК из перечня нет'):'За этот день исходящего клиринга нет',bad?'error':'ok')}catch(e){pmInfo(e.message,'error')}}
 async function pmSaveBiks(){let e=document.getElementById('pm_biks_info');try{let x=await api('/api/payments-biks-save',{text:v('pm_biks')});e.className='ok';e.textContent='Сохранено: '+Object.keys(x.biks).length+' БИК';if(pmRows.length)pmLoad()}catch(er){e.className='error';e.textContent=er.message}}
 async function pmRun(preview){let ids=[...document.querySelectorAll('.pm_ck:checked')].map(c=>pmRows[+c.dataset.i].id);if(!ids.length){pmInfo('Ничего не отмечено','error');return}let p=v('pm_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{pmInfo(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/payments-print',{date:v('pm_date'),ids,printer:p,preview});if(w)w.location='/statements-preview.pdf?'+Date.now();pmInfo((preview?'Собрано':'Отправлено на печать')+': платёжек '+x.payments+', листов '+x.pages+(x.notes.length?'. Не получилось: '+x.notes.join('; '):''),x.notes.length?'error':'ok')}catch(e){if(w)w.close();pmInfo(e.message,'error')}}
+async function pmBook(overwrite){let ids=[...document.querySelectorAll('.pm_ck:checked')].map(c=>pmRows[+c.dataset.i].id);try{pmInfo('Записываю в книгу «Проплаты»…');let x=await api('/api/payments-book',{date:v('pm_date'),ids,overwrite});if(x.filled){if(confirm('Лист '+x.sheet+' в книге «Проплаты» уже заполнен. Заменить его данные?'))return pmBook(true);pmInfo('Не записано: лист уже заполнен');return}let b=Object.entries(x.branches).map(([n,s])=>n+' '+s.count+' шт.').join(', ');pmInfo('Записано в лист '+x.sheet+(x.created?' (лист создан)':'')+': клиентов '+x.clients+', платёжек '+x.payments+'; '+b,'ok')}catch(e){pmInfo(e.message,'error')}}
 function showTab(n){if(n==='payments'&&!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -2533,6 +2544,9 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/payments-print":
                     payload = service.payments_print(str(data.get("date", "")), list(data.get("ids") or []),
                                                      str(data.get("printer", "")), bool(data.get("preview", False)))
+                elif path == "/api/payments-book":  # «Проплаты»: запись отчёта в книгу месяца на R:
+                    payload = service.payments_book(str(data.get("date", "")), list(data.get("ids") or []),
+                                                    bool(data.get("overwrite", False)))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
