@@ -1,7 +1,8 @@
 """Отчёт «Проплаты» (книга R:\\Банк\\...\\Проплаты\\Проплаты ГГГГ\\<Месяц> ГГГГ.xlsx, лист ДДММГГГГ).
 
-Решения заказчика 15.10.2026: клиенты ЗАО АКБ Толубай — по строке на отправителя (первым сам банк), кол-во платёжек
-и сумма формулой «=a+b+…» (одна платёжка — числом); филиалы — только общее кол-во и сумма в своих строках.
+Решения заказчика 15.10.2026: клиенты ЗАО АКБ Толубай — по строке на отправителя (первым сам банк), сумма формулой
+«=a+b+…» (одна платёжка — числом), кол-во — формулой по числу слагаемых; пустые строки клиентов скрыты; филиалы —
+только общее кол-во и сумма в своих строках; K52 — итог журнала АБС (L55 «=J52-K52» = 0 — всё сошлось).
 Строки ищем по подписям (у части листов всё сдвинуто на строку). Запись — копия → проверка, что остальные листы
 не изменились → резервная копия → подмена файла одним действием (как «Пассив»)."""
 from __future__ import annotations
@@ -41,10 +42,13 @@ def summary(items: list[dict[str, Any]], ids: set[int]) -> dict[str, Any]:
     """Клиенты ГО (только отмеченные ids) и итоги филиалов (все исходящие клиринга филиалов)."""
     clients: dict[str, dict[str, Any]] = {}
     branches = {name: {"count": 0, "sum": 0.0} for name in BRANCHES.values()}
+    total = 0.0  # «Итоговая сумма» журнала АБС: все исходящие клиринга всех филиалов, статус «Все» → ячейка K52
     for t in sorted(items, key=lambda t: int(t.get("PaymentID") or 0)):
         if str(t.get("PaymentType") or "").strip() != "Клиринг" \
-                or not str(t.get("DirectionType") or "").strip().casefold().startswith("исходящ") \
-                or not str(t.get("OperationStatus") or "").strip().casefold().startswith(STATUSES):
+                or not str(t.get("DirectionType") or "").strip().casefold().startswith("исходящ"):
+            continue
+        total = round(total + float(t.get("TransferSumm") or 0), 2)
+        if not str(t.get("OperationStatus") or "").strip().casefold().startswith(STATUSES):
             continue
         office, amount = str(t.get("OfficeName") or "").strip(), float(t.get("TransferSumm") or 0)
         if office == HEAD_OFFICE:
@@ -62,7 +66,7 @@ def summary(items: list[dict[str, Any]], ids: set[int]) -> dict[str, Any]:
                 branches[name]["count"] += 1
                 branches[name]["sum"] = round(branches[name]["sum"] + amount, 2)
     ordered = ([clients.pop("")] if "" in clients else []) + list(clients.values())
-    return {"clients": ordered, "branches": branches}
+    return {"clients": ordered, "branches": branches, "total": total}
 
 
 def _layout(ws: Any) -> dict[str, Any]:
@@ -80,7 +84,18 @@ def _layout(ws: Any) -> dict[str, Any]:
         raise ValueError(f"В листе «{ws.title.strip()}» не нашёл строки «Итого от ЗАО АКБ…» и строки филиалов")
     match = re.search(r"E10:E(\d+)", str(ws[f"E{total}"].value or ""))
     last = int(match.group(1)) if match else total - 2
-    return {"first": 10, "last": last, "total": total, "branch": rows, "between": range(total + 1, min(rows.values()))}
+    # сверка с АБС: J52 «=E29+E44+E46», K52 — итог журнала, L55 «=J52-K52» (0 — всё сошлось)
+    check = next((r for r in range(total + 1, ws.max_row + 1)
+                  if str(ws[f"J{r}"].value or "").replace(" ", "").startswith(f"=E{total}+")
+                  and any(str(ws[f"L{x}"].value or "").replace(" ", "") == f"=J{r}-K{r}" for x in range(r, r + 6))), None)
+    return {"first": 10, "last": last, "total": total, "branch": rows, "between": range(total + 1, min(rows.values())),
+            "check": check}
+
+
+def _count(r: int) -> str:
+    """Кол-во документов = число слагаемых в формуле суммы (FORMULATEXT — Excel 2013+, на 03 стоит 2013)."""
+    text = f"_xlfn.FORMULATEXT(E{r})"
+    return f'=IFERROR(LEN({text})-LEN(SUBSTITUTE({text},"+",""))+1,IF(E{r}="",0,1))'
 
 
 def _fill(ws: Any, data: dict[str, Any]) -> dict[str, Any]:
@@ -92,16 +107,19 @@ def _fill(ws: Any, data: dict[str, Any]) -> dict[str, Any]:
     for i, r in enumerate(range(lay["first"], lay["last"] + 1)):
         c = clients[i] if i < len(clients) else None
         amounts = c["amounts"] if c else []
-        values = {"C": c["name"] if c else None, "D": len(amounts) if c else None,
+        values = {"C": c["name"] if c else None, "D": _count(r) if c else None,
                   "E": (amounts[0] if len(amounts) == 1 else "=" + "+".join(map(_amount, amounts))) if c else None}
         for col, value in values.items():
             ws[f"{col}{r}"].value = value
             expected[f"{col}{r}"] = value
+        ws.row_dimensions[r].hidden = c is None  # пустые строки скрыты, заполненные видны
     for name, r in lay["branch"].items():
         b = data["branches"][name]
         for col, value in (("D", b["count"]), ("E", b["sum"])):
             ws[f"{col}{r}"].value = value
             expected[f"{col}{r}"] = value
+    if lay["check"]:
+        ws[f"K{lay['check']}"].value = expected[f"K{lay['check']}"] = data["total"]
     return expected
 
 
@@ -145,6 +163,7 @@ def write(books_dir: str, day: date, data: dict[str, Any], backup_dir: Path, ove
                 for col in "DE":
                     if ws[f"{col}{r}"].value not in (None, "", 0):
                         ws[f"{col}{r}"].value = None
+                        ws.row_dimensions[r].hidden = True
             if base is not None:
                 wb.remove(src)
                 ws.title = sheet
