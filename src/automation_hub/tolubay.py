@@ -1050,7 +1050,8 @@ class TolubayClient:
         pdf, _, _ = self._request("GET", html.unescape(match.group(1)))
         if not pdf.startswith(b"%PDF"):
             raise ProtocolError(f"Справка по счёту {account_no} пришла не в PDF")
-        path = Path(output_dir) / f"spravka-{account_no}-{day_from}-{day_to}.pdf"  # дневная и месячная — разные файлы
+        # дневная и месячная — разные файлы; валюта в имени: один номер бывает в сомах и рублях (МИА, 15.10.2026)
+        path = Path(output_dir) / f"spravka-{account_no}-{currency_id}-{day_from}-{day_to}.pdf"
         path.write_bytes(pdf)
         return path
 
