@@ -83,6 +83,70 @@ def find_book(folder: Path, name: str) -> Path | None:
     return next((p for p in folder.glob("*.xlsx") if not p.name.startswith("~") and norm(p.name) == wanted), None)
 
 
+PDF_SCRIPT = Path(__file__).with_name("passive_pdf.ps1")
+PDF_TIMEOUT = 90  # секунд; неактивированный Excel может повиснуть на окне «Активируйте Office»
+
+
+def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
+    """Печать листа без открытия книги (просьба заказчика 15.10.2026): копия книги → Excel без окна сохраняет лист
+    в PDF (область печати A1:P111, 1×1 стр. — из листа) → на принтер, как «Выписки». Книга на R: не занимается."""
+    import shutil
+    import subprocess
+
+    from .passive_safe import _excel_pids
+    from .statements import print_pdf
+
+    work = work_dir / f"print-{time.time_ns()}"
+    work.mkdir(parents=True)
+    try:
+        copy, pdf = work / "book.xlsx", work / f"Пассив {sheet}.pdf"
+        shutil.copy2(book, copy)
+        before = _excel_pids()
+        try:
+            done = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PDF_SCRIPT),
+                 "-Book", str(copy), "-Sheet", sheet, "-Pdf", str(pdf)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=PDF_TIMEOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            for pid in _excel_pids() - before:  # снимаем только запущенный нами Excel
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+            raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с (возможно, окно активации Office)") from exc
+        if done.returncode or "OK" not in done.stdout or not pdf.is_file():
+            raise ValueError(f"Excel не подготовил лист к печати: {(done.stderr or done.stdout).strip()[:300]}")
+        print_pdf(pdf, printer, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def day_sheet_name(book: Path, day: datetime) -> str:
+    """Имя листа дня в книге (бывает с пробелом в конце)."""
+    import openpyxl
+
+    wanted = day.strftime("%d%m%Y")
+    names = openpyxl.load_workbook(book, read_only=True).sheetnames
+    found = next((n for n in names if n.strip() == wanted), None)
+    if found is None:
+        raise ValueError(f"В книге «{book.name}» нет листа за {day:%d.%m.%Y} — сначала сформируйте Пассив.")
+    return found
+
+
+def print_passive(day_text: str, settings: dict[str, Any], app_dir: Path, printer: str) -> dict[str, Any]:
+    """Печать уже готового листа за день, без формирования и без открытия книги."""
+    day = datetime.strptime(day_text, "%d.%m.%Y")
+    paths = resolve_paths(settings, app_dir)
+    book = book_path(paths, day.year, day.month)
+    if not book.is_file():
+        raise ValueError(f"Нет книги {book}")
+    sheet = day_sheet_name(book, day)
+    work_dir = Path(paths["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    print_sheet(book, sheet, printer, work_dir)
+    return {"file": str(book), "sheet": sheet}
+
+
 def income_cells(client: Any, template: Path, day: datetime, work_dir: Path) -> dict[str, float]:
     """Курсы (D1:F1) и доходы за обнал./п\\п/сейфы (I95..I105) — как есть из отчёта по шаблону вал.xlsx на дату листа.
 
@@ -115,8 +179,10 @@ def run_passive(
     app_dir: Path,
     skip_vu: bool = False,
     overwrite: bool = False,
+    printer: str = "",
 ) -> dict[str, Any]:
-    """Формирует лист за день по настройкам. memorial_fields(user_id, day_text) → поля формы мемориального ордера."""
+    """Формирует лист за день по настройкам. memorial_fields(user_id, day_text) → поля формы мемориального ордера.
+    printer — сразу напечатать лист на этот принтер, книгу не открывать."""
     started = last = time.monotonic()
 
     def step(name: str) -> None:  # время шагов — в app.log, чтобы видеть, что медленно на конкретном ПК
@@ -230,7 +296,15 @@ def run_passive(
             except Exception as exc:  # noqa: BLE001 — пассив уже записан; про Actpass только предупреждаем
                 notes.append(f"Лист в «{actpass.name}» не скопирован: {exc}")
         step("копия в Actpass")
-    if rules.get("open_after", True):
+    printed = False
+    if printer:  # на печать — книгу не открываем (лист уже записан; ошибка печати — только замечание)
+        try:
+            print_sheet(book, sheet, printer, work_dir)
+            printed = True
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"Лист записан, но не напечатан: {exc}")
+        step("печать")
+    elif rules.get("open_after", True):
         try:
             os.startfile(book)  # noqa: S606 — открыть готовую книгу в Excel на новом листе
         except OSError as exc:
@@ -243,4 +317,5 @@ def run_passive(
         "counts": {item["label"]: item["count"] for kind in data["employees"].values() for item in kind},
         "requests": [row["name"] for row in data["requests"]],
         "notes": notes,
+        "printed": printed,
     }
