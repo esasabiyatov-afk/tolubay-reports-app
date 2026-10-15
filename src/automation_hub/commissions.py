@@ -17,7 +17,6 @@ CREDIT = "1166060100016294"  # «Комиссия за перевод-юр.ли�
 CREDIT_GROUP = "60601"
 RUB, KGS = 643, 417
 HEAD_OFFICE = 19
-DEFAULT_COMMENT = "Комиссия за перевод согласно распоряжению"
 MAX_COMMENT = 500
 
 
