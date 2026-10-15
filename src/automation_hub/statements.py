@@ -363,6 +363,12 @@ def print_pdf(pdf: Path, printer: str, work: Path, *, actual_size: bool = False)
 
 
 def printers() -> dict[str, Any]:
+    """Принтеры этого ПК и принтер по умолчанию — прямо из Windows (winspool), доли секунды. PowerShell запускался
+    ~3 с на 03 при каждом открытии вкладки; остаётся запасным, если вызов Windows не сработал."""
+    try:
+        return _printers_winspool()
+    except Exception:  # noqa: BLE001
+        pass
     script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Drawing; $d=(New-Object System.Drawing.Printing.PrinterSettings).PrinterName;"
               "[System.Drawing.Printing.PrinterSettings]::InstalledPrinters | % { ($(if($_ -eq $d){'*'}else{' '})) + $_ }")
     out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
@@ -371,6 +377,31 @@ def printers() -> dict[str, Any]:
     names = [line[1:] for line in out.splitlines() if line.strip()]
     default = next((line[1:] for line in out.splitlines() if line.startswith("*")), names[0] if names else "")
     return {"printers": names, "default": default}
+
+
+def _printers_winspool() -> dict[str, Any]:
+    import ctypes
+    from ctypes import wintypes
+
+    class PrinterInfo4(ctypes.Structure):
+        _fields_ = [("pPrinterName", wintypes.LPWSTR), ("pServerName", wintypes.LPWSTR), ("Attributes", wintypes.DWORD)]
+
+    winspool = ctypes.WinDLL("winspool.drv")
+    flags = 0x2 | 0x4  # PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS — как InstalledPrinters
+    needed, count = wintypes.DWORD(), wintypes.DWORD()
+    winspool.EnumPrintersW(flags, None, 4, None, 0, ctypes.byref(needed), ctypes.byref(count))
+    buffer = ctypes.create_string_buffer(max(needed.value, 1))
+    if not winspool.EnumPrintersW(flags, None, 4, buffer, needed, ctypes.byref(needed), ctypes.byref(count)):
+        raise OSError("EnumPrintersW")
+    infos = ctypes.cast(buffer, ctypes.POINTER(PrinterInfo4))
+    names = [infos[i].pPrinterName for i in range(count.value)]
+    size = wintypes.DWORD(0)
+    winspool.GetDefaultPrinterW(None, ctypes.byref(size))
+    default_buffer = ctypes.create_unicode_buffer(max(size.value, 1))
+    default = default_buffer.value if winspool.GetDefaultPrinterW(default_buffer, ctypes.byref(size)) else ""
+    if not names:
+        raise OSError("нет принтеров")
+    return {"printers": names, "default": default if default in names else names[0]}
 
 
 def run_statements(

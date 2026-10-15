@@ -45,7 +45,8 @@ def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: P
         return []
     rs, bank = set(rules["client_groups"]), tuple(rules["bank_groups"])
     # пишем владельцев счетов (как в поиске клиента по счёту), а не названия счетов: 80303/11501 → «ЗАО АКБ Толубай»
-    owners = {a: client.account_owner(a) for t in found for a in (t["debit"], t["credit"])}
+    accounts = list(dict.fromkeys(a for t in found for a in (t["debit"], t["credit"])))
+    owners = dict(zip(accounts, client.parallel([lambda c, a=a: c.account_owner(a) for a in accounts])))
     names = {a: o[1] for a, o in owners.items() if o}
     shown = lambda account: account[3:8] in rs or bool(bank and account[3:8].startswith(bank))  # noqa: E731 — физ. лицо не пишем
     totals: dict[tuple[str, str], dict[str, Any]] = {}  # (строка, направление) → сумма; порядок — по первому появлению
@@ -83,6 +84,70 @@ def find_book(folder: Path, name: str) -> Path | None:
     return next((p for p in folder.glob("*.xlsx") if not p.name.startswith("~") and norm(p.name) == wanted), None)
 
 
+PDF_SCRIPT = Path(__file__).with_name("passive_pdf.ps1")
+PDF_TIMEOUT = 90  # секунд; неактивированный Excel может повиснуть на окне «Активируйте Office»
+
+
+def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
+    """Печать листа без открытия книги (просьба заказчика 15.10.2026): копия книги → Excel без окна сохраняет лист
+    в PDF (область печати A1:P111, 1×1 стр. — из листа) → на принтер, как «Выписки». Книга на R: не занимается."""
+    import shutil
+    import subprocess
+
+    from .passive_safe import _excel_pids
+    from .statements import print_pdf
+
+    work = work_dir / f"print-{time.time_ns()}"
+    work.mkdir(parents=True)
+    try:
+        copy, pdf = work / "book.xlsx", work / f"Пассив {sheet}.pdf"
+        shutil.copy2(book, copy)
+        before = _excel_pids()
+        try:
+            done = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PDF_SCRIPT),
+                 "-Book", str(copy), "-Sheet", sheet, "-Pdf", str(pdf)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=PDF_TIMEOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            for pid in _excel_pids() - before:  # снимаем только запущенный нами Excel
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+            raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с (возможно, окно активации Office)") from exc
+        if done.returncode or "OK" not in done.stdout or not pdf.is_file():
+            raise ValueError(f"Excel не подготовил лист к печати: {(done.stderr or done.stdout).strip()[:300]}")
+        print_pdf(pdf, printer, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def day_sheet_name(book: Path, day: datetime) -> str:
+    """Имя листа дня в книге (бывает с пробелом в конце)."""
+    import openpyxl
+
+    wanted = day.strftime("%d%m%Y")
+    names = openpyxl.load_workbook(book, read_only=True).sheetnames
+    found = next((n for n in names if n.strip() == wanted), None)
+    if found is None:
+        raise ValueError(f"В книге «{book.name}» нет листа за {day:%d.%m.%Y} — сначала сформируйте Пассив.")
+    return found
+
+
+def print_passive(day_text: str, settings: dict[str, Any], app_dir: Path, printer: str) -> dict[str, Any]:
+    """Печать уже готового листа за день, без формирования и без открытия книги."""
+    day = datetime.strptime(day_text, "%d.%m.%Y")
+    paths = resolve_paths(settings, app_dir)
+    book = book_path(paths, day.year, day.month)
+    if not book.is_file():
+        raise ValueError(f"Нет книги {book}")
+    sheet = day_sheet_name(book, day)
+    work_dir = Path(paths["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    print_sheet(book, sheet, printer, work_dir)
+    return {"file": str(book), "sheet": sheet}
+
+
 def income_cells(client: Any, template: Path, day: datetime, work_dir: Path) -> dict[str, float]:
     """Курсы (D1:F1) и доходы за обнал./п\\п/сейфы (I95..I105) — как есть из отчёта по шаблону вал.xlsx на дату листа.
 
@@ -115,8 +180,10 @@ def run_passive(
     app_dir: Path,
     skip_vu: bool = False,
     overwrite: bool = False,
+    printer: str = "",
 ) -> dict[str, Any]:
-    """Формирует лист за день по настройкам. memorial_fields(user_id, day_text) → поля формы мемориального ордера."""
+    """Формирует лист за день по настройкам. memorial_fields(user_id, day_text) → поля формы мемориального ордера.
+    printer — сразу напечатать лист на этот принтер, книгу не открывать."""
     started = last = time.monotonic()
 
     def step(name: str) -> None:  # время шагов — в app.log, чтобы видеть, что медленно на конкретном ПК
@@ -130,7 +197,7 @@ def run_passive(
     paths = resolve_paths(settings, app_dir)
     work_dir, backup_dir = Path(paths["work_dir"]), Path(paths["backup_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
-    for old in work_dir.iterdir():  # скачанные отчёты нужны только во время сборки — старше суток удаляем
+    for old in work_dir.rglob("*"):  # скачанные отчёты нужны только во время сборки — старше суток удаляем
         try:
             if old.is_file() and time.time() - old.stat().st_mtime > 86400:
                 old.unlink()
@@ -157,63 +224,58 @@ def run_passive(
     data: dict[str, Any] = {"block1": [] if skip_vu else read_vu(str(vu_path), rules["vu_threshold"])}
     step("проверка книги и файл «ву»")
 
-    osv = client.execute_report(
-        "TurnoverBalanceSheetByAccountsReport",
-        {
-            "Branch.All": "True", "Branch.Value": rules["branch_id"], "Office.All": "False", "Office.Value": rules["office_id"],
-            "Currency.All": "False", "Currency.Value": rules["currency_id"],
-            "BalanceGroups.Value": ",".join(rules["client_groups"]),
-            "AccountGroups.Value": "", "IncludeFinalTurnovers.Value": "false", "IncludeSummariesByAllAccounts.Value": "",
-            "DisplayCalculationsInNationalCurrency.Value": "false",
-            "Period.StartDate": day_text, "Period.EndDate": day_text, "Value": "XLS",
-        },
-        work_dir,
-        fallback_name="osv",
-    )
-    data["balances"] = balances_from_xls(str(osv.path), rules)
-    step("остатки (ведомость АБС)")
-
-    items = client.list_clearing_gross(day_text)
-    blocks = clearing_blocks(items, rules)
-    data["incoming"], data["outgoing"] = blocks["incoming"], blocks["outgoing"]
-    data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
-    data["requests"] = top_requests(blocks["incoming"], rules["requests_top"], rules.get("requests_exclude", []))  # клиент снимет завтра
-    step("клиринг/гросс")
     early_notes: list[str] = ["Сформировано без «ву»: блок клиентов из «ву» пустой."] if skip_vu else []  # замечания до записи книги
     data["internal"] = internal_rows(client, day_text, rules, work_dir, early_notes)
     step("внутренние проплаты (опердневник)")
 
+    users = {user.name: user.user_id for user in client.list_memorial_order_users(rules["branch_id"])}
+    for person in settings["oka"]:
+        if person["name"] not in users:
+            raise ValueError(f"Сотрудника ОКА «{person['name']}» нет в списке АБС (проверьте настройки)")
+    osv_fields = {
+        "Branch.All": "True", "Branch.Value": rules["branch_id"], "Office.All": "False", "Office.Value": rules["office_id"],
+        "Currency.All": "False", "Currency.Value": rules["currency_id"],
+        "BalanceGroups.Value": ",".join(rules["client_groups"]),
+        "AccountGroups.Value": "", "IncludeFinalTurnovers.Value": "false", "IncludeSummariesByAllAccounts.Value": "",
+        "DisplayCalculationsInNationalCurrency.Value": "false",
+        "Period.StartDate": day_text, "Period.EndDate": day_text, "Value": "XLS",
+    }
     cash_fields = {
         "FileFormat.Value": "", "Branch.All": "False", "Branch.Value": rules["branch_id"], "Office.All": "False",
         "Office.Value": rules["office_id"], "User.All": "True", "Currency.All": "False",
         "Currency.Value": rules["currency_id"], "ReportDate.Date": day_text, "Value": "XLS",
     }
-    cash_in = cash_lines(str(client.execute_report("CashIncomeJournalReport", cash_fields, work_dir, fallback_name="cash_in").path), rules)
-    cash_out = cash_lines(str(client.execute_report("CashWithdrawalJournalReport", cash_fields, work_dir, fallback_name="cash_out").path), rules)
+
+    def report(action: str, fields: dict[str, str], folder: str) -> Callable[[Any], str]:
+        # своя папка у каждого отчёта: одноимённые файлы (ордера разных сотрудников) не затирают друг друга
+        return lambda c: str(c.execute_report(action, fields, work_dir / folder, fallback_name=folder).path)
+
+    # отчёты АБС независимы — берём одновременно на нескольких сессиях (по очереди было ~9 с)
+    tasks = [report("TurnoverBalanceSheetByAccountsReport", osv_fields, "osv"),
+             lambda c: c.list_clearing_gross(day_text),
+             report("CashIncomeJournalReport", cash_fields, "cash_in"),
+             report("CashWithdrawalJournalReport", cash_fields, "cash_out"),
+             lambda c: income_cells(c, Path(paths["rates_template"]), day, work_dir / "income"),  # курсы и доходы (вал.xlsx)
+             *[report(memorial_action, memorial_fields(users[p["name"]], day_text), f"mo-{i}") for i, p in enumerate(settings["oka"])]]
+    osv, items, cash_in_xls, cash_out_xls, cells, *memorials = client.parallel(tasks)
+    step("отчёты АБС: остатки, клиринг/гросс, касса, курсы, ордера ОКА")
+
+    data["balances"] = balances_from_xls(osv, rules)
+    blocks = clearing_blocks(items, rules)
+    data["incoming"], data["outgoing"] = blocks["incoming"], blocks["outgoing"]
+    data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
+    data["requests"] = top_requests(blocks["incoming"], rules["requests_top"], rules.get("requests_exclude", []))  # клиент снимет завтра
+    cash_in, cash_out = cash_lines(cash_in_xls, rules), cash_lines(cash_out_xls, rules)
     rko_names = [person["name"] for person in settings["rko"]]
     data["cash_in"], data["cash_out"] = cash_block(cash_in, rko_names, rules), cash_block(cash_out, rko_names, rules)
-    step("кассовые журналы")
-
     rko = rko_counts(items, cash_in + cash_out, rko_names, rules)
-    users = {user.name: user.user_id for user in client.list_memorial_order_users(rules["branch_id"])}
-    oka: dict[str, int] = {}
-    for person in settings["oka"]:
-        if person["name"] not in users:
-            raise ValueError(f"Сотрудника ОКА «{person['name']}» нет в списке АБС (проверьте настройки)")
-        report = client.execute_report(
-            memorial_action, memorial_fields(users[person["name"]], day_text), work_dir, fallback_name="mo_" + person["name"]
-        )
-        oka[person["name"]] = memorial_order_count(str(report.path))
-    step("мемориальные ордера ОКА")
+    oka = {p["name"]: memorial_order_count(path) for p, path in zip(settings["oka"], memorials)}
     data["employees"] = {
         "rko": [{"label": person["label"], "count": rko[person["name"]]} for person in settings["rko"]],
         "oka": [{"label": person["label"], "count": oka[person["name"]]} for person in settings["oka"]],
     }
-
-    # курсы и доходы: отчёт по шаблону вал.xlsx (см. income_cells)
-    data["cells"] = income_cells(client, Path(paths["rates_template"]), day, work_dir)
+    data["cells"] = cells
     data["cells"][REQUESTS_DATE_CELL] = next_workday(day)  # «Заявки на …» — вместо формулы =TODAY()+1
-    step("курсы и доходы (шаблон)")
 
     sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir, writer=rules.get("writer", "python"))
     notes = early_notes + notes
@@ -230,7 +292,15 @@ def run_passive(
             except Exception as exc:  # noqa: BLE001 — пассив уже записан; про Actpass только предупреждаем
                 notes.append(f"Лист в «{actpass.name}» не скопирован: {exc}")
         step("копия в Actpass")
-    if rules.get("open_after", True):
+    printed = False
+    if printer:  # на печать — книгу не открываем (лист уже записан; ошибка печати — только замечание)
+        try:
+            print_sheet(book, sheet, printer, work_dir)
+            printed = True
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"Лист записан, но не напечатан: {exc}")
+        step("печать")
+    elif rules.get("open_after", True):
         try:
             os.startfile(book)  # noqa: S606 — открыть готовую книгу в Excel на новом листе
         except OSError as exc:
@@ -243,4 +313,5 @@ def run_passive(
         "counts": {item["label"]: item["count"] for kind in data["employees"].values() for item in kind},
         "requests": [row["name"] for row in data["requests"]],
         "notes": notes,
+        "printed": printed,
     }

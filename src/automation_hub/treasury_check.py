@@ -54,11 +54,16 @@ def read_treasury(book: Path, day: date) -> dict[str, Any]:
     name = f"{day:%d.%m.%y}А"
     if name not in wb.sheetnames:
         raise ValueError(f"В книге {book.name} нет листа {name}")
-    rows = [list(r) for r in wb[name].iter_rows(min_row=1, max_row=200, max_col=8, values_only=True)]
+    rows = [list(r) for r in wb[name].iter_rows(min_row=1, max_row=200, max_col=16, values_only=True)]
     wb.close()
     label = lambda r: str(r[1] or "").strip() if len(r) > 1 else ""  # noqa: E731
     corr: dict[tuple[str, str], float] = {}
     liabilities: dict[str, float] = {}
+    pnl: dict[str, float] = {}  # «Операционные доходы/расходы» за день (сом): подпись в M, сумма в P
+    for r in rows[:40]:
+        low = " ".join(str(r[12] or "").lower().split()) if len(r) > 12 else ""
+        if low in ("операционные доходы", "операционные расходы") and isinstance(r[15], (int, float)):
+            pnl["income" if "доход" in low else "expense"] = float(r[15])
     in_liab = False
     for r in rows:
         text = label(r)
@@ -85,8 +90,38 @@ def read_treasury(book: Path, day: date) -> dict[str, Any]:
         raise ValueError(f"На листе {name} не нашёл строк корсчетов")
     if not liabilities:
         raise ValueError(f"На листе {name} не нашёл строку «Итого» обязательств")
-    return {"corr": corr, "liabilities": liabilities}
+    return {"corr": corr, "liabilities": liabilities, "pnl": pnl}
 
+
+INCOME_ACCOUNTS = ("1166060100016193", "1166060100016294", "1166060200000258", "1166060200006019", "1166060200006120", "1166010300000167")
+EXPENSE_ACCOUNTS = ("1168010300000168", "1168010400000195", "1168010300000673")
+
+
+RUB_ACCOUNT = "1166060200000258"  # решение заказчика 14.10.2026: рублёвые комиссии — только проводки с корреспондентом RUB_CORR
+RUB_CORR = "1161151900000534"
+
+
+def statement_turnover(statement_xls: Path, account: str = "") -> float:
+    """Обороты за период из выписки по счёту. Для RUB_ACCOUNT берём только проводки с корреспондентом RUB_CORR
+    (в нац. валюте: кредит минус дебет), у остальных счетов — «Итого оборотов за период»."""
+    sheet = xlrd.open_workbook(str(statement_xls)).sheet_by_index(0)
+    if account == RUB_ACCOUNT:
+        corr = deb = cred = None
+        total = 0.0
+        for i in range(sheet.nrows):
+            row = [str(sheet.cell_value(i, j)).strip() for j in range(sheet.ncols)]
+            if "Корреспондент" in row:
+                corr = row.index("Корреспондент")
+                nat = [j for j, x in enumerate(row) if x == "В нац. валюте"]
+                deb, cred = nat[0], nat[1]
+            elif corr is not None and row[corr] == RUB_CORR:
+                total += _num(row[cred]) - _num(row[deb])
+        return total
+    total = 0.0
+    for i in range(sheet.nrows):
+        if str(sheet.cell_value(i, 0)).strip() == "Итого оборотов за период":
+            total += next((_num(sheet.cell_value(i, j)) for j in range(1, sheet.ncols) if str(sheet.cell_value(i, j)).strip()), 0.0)
+    return total
 
 def abs_corr_balances(statement_xls: Path) -> dict[tuple[str, str], float]:
     """Остатки на конец дня по счетам 10102, 10103 из «Сводной выписки по балансовым группам» (все счета)."""
@@ -107,8 +142,10 @@ def abs_corr_balances(statement_xls: Path) -> dict[tuple[str, str], float]:
     return result
 
 
-def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
-    """«Общий отчет по депозитам»: сумма «Остаток ном.» по 5 продуктам — по валютам и по клиентам (для расшифровки)."""
+def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict[str, float]], dict[str, float]]:
+    """«Общий отчет по депозитам»: сумма «Остаток ном.» по 5 продуктам — по валютам, по клиентам (для расшифровки)
+    и отдельно счета филиалов (Толубай-Запад, БФ). Невостребованные счета самого банка — клиент «Прочие обязательства»
+    (у казначейства они в строке «Прочие обязательства»)."""
     wb = openpyxl.load_workbook(report_xlsx, read_only=True)
     rows = list(wb.worksheets[0].iter_rows(values_only=True))
     wb.close()
@@ -116,6 +153,7 @@ def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict
     ci = {str(x or "").strip(): j for j, x in enumerate(rows[head])}
     totals: dict[str, float] = {}
     clients: dict[str, dict[str, float]] = {}
+    branches: dict[str, float] = {}
     for r in rows[head + 1:]:
         if not r or str(r[ci["Продукт"]] or "").strip() not in PRODUCTS:
             continue
@@ -124,10 +162,16 @@ def abs_liabilities(report_xlsx: Path) -> tuple[dict[str, float], dict[str, dict
         except (TypeError, ValueError):
             cur = str(r[ci["Валюта депозита"]])
         value = _num(r[ci["Основной счет. Остаток ном."]])  # в отчёте числа текстом с точкой — как замена точки на запятую
-        totals[cur] = totals.get(cur, 0.0) + value
         name = str(r[ci["Клиент"]] or "").strip()
+        branch = str(r[ci["Филиал"]] or "").strip() if "Филиал" in ci else ""
+        if branch and name_key(branch) != name_key("ЗАО АКБ Толубай"):  # решение заказчика 14.10.2026: берём только ЗАО АКБ Толубай
+            branches[cur] = branches.get(cur, 0.0) + value
+            continue
+        totals[cur] = totals.get(cur, 0.0) + value
+        if name_key(name) == name_key("ЗАО АКБ Толубай") and "невостр" in str(r[ci["Основной счет. Название"]] or "").lower():
+            name = "Прочие обязательства"
         clients.setdefault(cur, {})[name] = clients.setdefault(cur, {}).get(name, 0.0) + value
-    return totals, clients
+    return totals, clients, branches
 
 
 def name_key(text: str) -> str:

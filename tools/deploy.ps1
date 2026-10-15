@@ -7,7 +7,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $repo 'release\Tolubay-Passive'
 if (-not (Test-Path -LiteralPath $source)) { throw "Нет сборки $source — сначала tools\build_release.ps1" }
 New-Item -ItemType Directory -Force -Path $Target | Out-Null
-$keepFiles = '.env', 'passive-settings.json', 'statements-templates.json', 'templates.json', 'topup-cashiers.json', 'app.log', 'app.log.1'
+$keepFiles = '.env', 'passive-settings.json', 'statements-templates.json', 'templates.json', 'topup-cashiers.json', 'payments-bik.json','app.log', 'app.log.1'
 $keepDirs = (Join-Path $Target 'app\passive-work'), (Join-Path $Target 'app\passive-test'), (Join-Path $Target 'app\ready-reports')
 # /E — с подпапками, без удаления лишнего; /XF и /XD — данные пользователей; /R /W — занятый файл повторить пару раз
 robocopy $source $Target /E /XF @keepFiles /XD @keepDirs /R:2 /W:3 /NP /NDL /NFL /NJH /NJS

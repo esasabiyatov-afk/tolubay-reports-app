@@ -23,3 +23,5 @@ nbkr-portal/
 nbkr-queue/
 
 .env.bak*
+payments-bik.json
+payments-backup/
