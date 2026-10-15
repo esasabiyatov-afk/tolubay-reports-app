@@ -19,6 +19,7 @@ from .tolubay import ProtocolError
 OFFICE = "ЗАО АКБ Толубай"
 PAYMENT_TYPE = "Клиринг"
 DIRECTION = "Исходящий"  # DirectionType в журнале: «Исходящий платеж»
+STATUSES = ("создан", "подтвержд")  # показываем и печатаем только «Создан» и «Подтверждён»
 
 # Реквизиты ОАО «Оптима Банк» (rekvisit_optima_bank_soms.pdf, приложение №1): БИК → филиал.
 DEFAULT_BIKS = {
@@ -75,7 +76,8 @@ def outgoing_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows = [t for t in items
             if str(t.get("OfficeName") or "").strip() == OFFICE
             and str(t.get("PaymentType") or "").strip() == PAYMENT_TYPE
-            and str(t.get("DirectionType") or "").strip().casefold().startswith(DIRECTION.casefold())]
+            and str(t.get("DirectionType") or "").strip().casefold().startswith(DIRECTION.casefold())
+            and str(t.get("OperationStatus") or "").strip().casefold().startswith(STATUSES)]
     return sorted(rows, key=lambda t: (str(t.get("OperationDate") or ""), int(t.get("PaymentID") or 0)))
 
 
