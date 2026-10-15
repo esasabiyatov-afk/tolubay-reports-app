@@ -1729,6 +1729,20 @@ class ReportService:
         form = self.require_client().transaction_form()
         return {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y"), "rate": form["rates"].get(commissions.RUB)}
 
+    def komis_account(self, account: Any) -> dict[str, Any]:
+        """Название счёта дебета, как форма АБС показывает при вводе номера (только чтение)."""
+        account = re.sub(r"\s", "", str(account or ""))
+        if not re.fullmatch(r"\d{16}", account):
+            raise ValueError("Счёт — 16 цифр")
+        infos = {account: self.require_client().account_info(account)}
+        rub = next((i for i in infos[account] if i.get("CurrencyID") == commissions.RUB), None)
+        if rub is None:
+            names = [str(i.get("AccountName") or "").strip() for i in infos[account]]
+            return {"name": names[0] if names else "", "error": "рублёвого счёта нет" if names else "счёт не найден"}
+        bad = rub["IsCashAccount"] or rub["IsSpecialBalanceGroupMember"] or not str(rub["BalanceGroup"]).startswith("20") \
+            or rub["OfficeID"] != commissions.HEAD_OFFICE
+        return {"name": str(rub.get("AccountName") or "").strip(), "error": "не расчётный счёт клиента ГО" if bad else ""}
+
     def _komis_build(self, client: TolubayClient, items: list[dict[str, Any]]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
         """Комиссии по строкам вкладки: справки по счетам, тела запросов, такие же проводки за день. Ничего не пишет."""
         plans = commissions.plan(items)
@@ -2136,7 +2150,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <div id="tp_login_box" class="modal hidden"><form onsubmit="tpPostWithLogin(event)" autocomplete="off"><h2>Вход для проведения</h2><p id="tp_login_msg" class="note"></p><label>Ваш логин АБС<input id="tp_lg" autocomplete="off"></label><label>Пароль<input id="tp_pw" type="password" autocomplete="new-password"></label><button><b>Войти и провести</b></button> <button type="button" onclick="tpLoginCancel()">Отмена</button></form></div>
 <div id="tab_komis" class="hidden"><section class="run"><div class="tp-day">Опердень АБС: <span id="km_day">…</span> <span id="km_rate" class="note"></span></div>
 <div class="note">Каждая строка — отдельная проводка: дебет — рублёвый расчётный счёт клиента (вводите сами), кредит — 1166060100016294 «Комиссия за перевод-юр.лица» в сомах на эквивалент по курсу АБС. «+» — ещё строка: счёт и назначение копируются, сумма — нет.</div>
-<table class="tp" id="km_rows"><tr><th>Счёт по дебету (RUB)</th><th>Сумма, руб</th><th>Эквивалент, сом</th><th>Назначение (можно править)</th><th></th></tr></table>
+<table class="tp" id="km_rows"><tr><th>Счёт по дебету (RUB)</th><th>Название счёта (из АБС)</th><th>Сумма, руб</th><th>Эквивалент, сом</th><th>Назначение (можно править)</th><th></th></tr></table>
 <div class="row" style="margin-top:6px"><button onclick="kmPreview()"><b>Проверить</b></button></div>
 <div id="km_info" class="note"></div><div id="km_result"></div>
 <p class="note">Сначала «Проверить» — затем появится кнопка «Провести». Проводки уходят по одной под вашей учёткой АБС; после каждой — сверка с опердневником.</p></section></div>
@@ -2305,9 +2319,13 @@ document.getElementById('nb_result').innerHTML='<table class="tp">'+x.results.ma
 nbInfo(bad?'Не подписано: '+bad+'. Подписанные — в '+x.signed_folder:'Готово. Подписанные — в '+x.signed_folder,bad?'error':'ok');await nbLoad();nbReady();if(bad)nbInfo('Не подписано: '+bad,'error')}catch(e){nbInfo(e.message,'error')}}
 function kmDef(){let d=new Date(),p=n=>String(n).padStart(2,'0');return 'Комиссия за перевод с/р 06/1192 от '+p(d.getDate())+'/'+p(d.getMonth()+1)+'/'+d.getFullYear()}
 function kmKgs(tr){let s=tr.querySelector('.km_sum').value.replace(/[\s ]/g,'').replace(',','.'),r=window.__kmRate,c=tr.querySelector('.km_kgs');c.textContent=(r&&/^\d+(\.\d{1,2})?$/.test(s)&&+s>0)?parseFloat((+s*r).toFixed(2)).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}):''}
+const KM_NAMES={};
+async function kmName(tr){let a=tr.querySelector('.km_dt').value.replace(/\s/g,''),c=tr.querySelector('.km_nm');c.textContent='';c.style.color='';if(!/^\d{16}$/.test(a))return;
+if(!KM_NAMES[a]){c.textContent='…';KM_NAMES[a]=api('/api/komis-account',{account:a}).catch(e=>{delete KM_NAMES[a];return {name:'',error:e.message}})}
+let x=await KM_NAMES[a];if(tr.querySelector('.km_dt').value.replace(/\s/g,'')!==a)return;c.textContent=x.name+(x.error?(x.name?' — ':'')+x.error:'');c.style.color=x.error?'#b00020':''}
 function kmInfo(t,c='note'){let e=document.getElementById('km_info');e.className=c;e.textContent=t}
 function kmClear(){window.__kmPrev=null;document.getElementById('km_result').innerHTML=''}
-function kmRow(dt,cm,after){let tr=document.createElement('tr');tr.innerHTML='<td><input class="km_dt" style="width:170px" placeholder="16 цифр"></td><td><input class="km_sum" style="width:120px;text-align:right"></td><td class="km_kgs" style="width:120px;text-align:right" title="Рубли × курс RUB из АБС, как считает форма АБС; окончательно — при «Проверить»"></td><td><input class="km_cm" style="width:560px"></td><td style="white-space:nowrap"><button class="tp-small" title="Ещё строка: счёт и назначение копируются, сумма — нет"><b>+</b></button> <button class="tp-small" title="Убрать строку">×</button></td>';tr.querySelector('.km_dt').value=dt||'';tr.querySelector('.km_cm').value=cm==null?kmDef():cm;let [p,x]=tr.querySelectorAll('button');p.onclick=()=>{kmClear();kmRow(tr.querySelector('.km_dt').value,tr.querySelector('.km_cm').value,tr)};x.onclick=()=>{if(document.querySelectorAll('#km_rows .km_dt').length>1){tr.remove();kmClear()}};tr.querySelectorAll('input').forEach(i=>i.oninput=kmClear);tr.querySelector('.km_sum').addEventListener('input',()=>kmKgs(tr));if(after)after.after(tr);else document.getElementById('km_rows').appendChild(tr);(dt?tr.querySelector('.km_sum'):tr.querySelector('.km_dt')).focus()}
+function kmRow(dt,cm,after){let tr=document.createElement('tr');tr.innerHTML='<td><input class="km_dt" style="width:170px" placeholder="16 цифр"></td><td class="km_nm" style="width:300px;font-size:12px"></td><td><input class="km_sum" style="width:120px;text-align:right"></td><td class="km_kgs" style="width:120px;text-align:right" title="Рубли × курс RUB из АБС, как считает форма АБС; окончательно — при «Проверить»"></td><td><input class="km_cm" style="width:420px"></td><td style="white-space:nowrap"><button class="tp-small" title="Ещё строка: счёт и назначение копируются, сумма — нет"><b>+</b></button> <button class="tp-small" title="Убрать строку">×</button></td>';tr.querySelector('.km_dt').value=dt||'';tr.querySelector('.km_cm').value=cm==null?kmDef():cm;let [p,x]=tr.querySelectorAll('button');p.onclick=()=>{kmClear();kmRow(tr.querySelector('.km_dt').value,tr.querySelector('.km_cm').value,tr)};x.onclick=()=>{if(document.querySelectorAll('#km_rows .km_dt').length>1){tr.remove();kmClear()}};tr.querySelectorAll('input').forEach(i=>i.oninput=kmClear);tr.querySelector('.km_sum').addEventListener('input',()=>kmKgs(tr));tr.querySelector('.km_dt').addEventListener('input',()=>kmName(tr));kmName(tr);if(after)after.after(tr);else document.getElementById('km_rows').appendChild(tr);(dt?tr.querySelector('.km_sum'):tr.querySelector('.km_dt')).focus()}
 function kmBody(){return {rows:[...document.querySelectorAll('#km_rows .km_dt')].map(i=>{let tr=i.closest('tr');return {debit:i.value.trim(),amount:tr.querySelector('.km_sum').value.trim(),comment:tr.querySelector('.km_cm').value}})}}
 async function kmInit(){if(!document.querySelector('#km_rows .km_dt'))kmRow('',null);try{let x=await api('/api/komis-day');document.getElementById('km_day').textContent=x.day;document.getElementById('km_rate').textContent='курс RUB '+x.rate;window.__kmRate=x.rate;document.querySelectorAll('#km_rows .km_kgs').forEach(c=>kmKgs(c.closest('tr')))}catch(e){document.getElementById('km_day').textContent='не загрузился'}}
 async function kmPreview(){kmClear();try{kmInfo('Проверяю в АБС…');let body=kmBody(),x=await api('/api/komis-preview',body);document.getElementById('km_day').textContent=x.day;let reps=x.rows.filter(r=>r.duplicates).length,h='<table class="tp"><tr><th>Дебет (RUB)</th><th>Сумма, руб</th><th>Курс</th><th>Эквивалент, сом</th><th>Кредит (KGS)</th><th>Назначение</th></tr>'+x.rows.map(r=>'<tr'+(r.duplicates?' class="rep" title="Такая же комиссия уже есть в опердне: '+r.duplicates+'"':'')+'><td>'+r.debit+'<br><span class="note">'+esc(r.debit_name)+'</span></td><td class="n">'+tpFmt(r.amount)+'</td><td class="n">'+r.rate+'</td><td class="n">'+tpFmt(r.equivalent)+'</td><td>'+r.credit+'<br><span class="note">'+esc(r.credit_name)+'</span></td><td>'+esc(r.comment)+'</td></tr>').join('')+'</table>';if(reps)h+='<p class="warn">Жёлтые строки: с этого счёта такая же сумма в рублях на 1166060100016294 уже проведена сегодня. Если это не ошибка — отметьте галочку у кнопки «Провести».</p>';h+='<details><summary>Запросы в АБС (для сверки)</summary><textarea readonly style="height:260px">'+esc(x.rows.map(r=>JSON.stringify(r.payload,null,1)).join('\n\n'))+'</textarea></details>';let box=document.getElementById('km_result');box.innerHTML=h;window.__kmPrev={body,signature:x.signature,day:x.day,n:x.rows.length,reps};let p=document.createElement('div');p.className='row';p.style.margin='8px 0';p.innerHTML=(reps?'<label class="warn"><input type="checkbox" id="km_repeat" style="width:auto"> Да, провести ещё раз ('+reps+' пров.)</label>':'')+'<button id="km_go" style="padding:6px 18px;font-size:13px;background:#187342;color:#fff;border:0;border-radius:4px"><b>Провести '+x.rows.length+' пров. датой '+x.day+'</b></button>';box.prepend(p);document.getElementById('km_go').onclick=kmPost;kmInfo('Проверено проводок: '+x.rows.length+'. В АБС пока ничего не отправлялось.','ok')}catch(e){kmInfo(e.message,'error')}}
@@ -2622,6 +2640,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                         raise ValueError("Сессия АБС оборвалась во время проведения — проверьте опердневник, что успело провестись") from exc
                 elif path == "/api/komis-day":
                     payload = service.with_relogin(service.komis_day)
+                elif path == "/api/komis-account":
+                    payload = service.with_relogin(lambda: service.komis_account(data.get("account")))
                 elif path == "/api/komis-preview":
                     payload = service.with_relogin(lambda: service.komis_preview(list(data.get("rows") or [])))
                 elif path == "/api/komis-post":  # личный вход каждый раз; без перевхода посреди проведения
