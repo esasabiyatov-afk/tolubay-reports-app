@@ -886,21 +886,28 @@ class TolubayClient:
         return path
 
     def find_transactions(self, day: str, *, document_no: str = "", debit: str = "", credit: str = "",
-                          position: str = "") -> list[dict[str, Any]]:
-        """Поиск проводок опердневника за день (все, не только неподтверждённые): по № документа и/или счетам."""
+                          position: str = "", max_pages: int = 100) -> list[dict[str, Any]]:
+        """Поиск проводок опердневника за день (все, не только неподтверждённые): по № документа и/или счетам.
+        АБС отдаёт по 20 строк на страницу — читаем все страницы (15.10.2026 проводка по счёту клиента была на 3-й)."""
         self._require_authenticated()
-        fields = {
-            "PagingInfo.Page": "1", "Branch.All": "True", "Branch.Value": "", "Office.All": "True", "Office.Value": "",
-            "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
-            "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
-            "AllAccounts": "True", "trnsactionParam.DebetAccountNo": debit, "trnsactionParam.CreditAccountNo": credit,
-            "trnsactionParam.Sumn": "", "trnsactionParam.Position": position, "trnsactionParam.DocumentNo": document_no,
-            "trnsactionParam.Comment": "",
-        }
-        payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
-        if payload.get("State") != 0 or not isinstance(payload.get("Transactions"), list):
-            raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
-        return [t for t in payload["Transactions"] if isinstance(t, dict)]
+        result: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            fields = {
+                "PagingInfo.Page": str(page), "Branch.All": "True", "Branch.Value": "", "Office.All": "True", "Office.Value": "",
+                "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
+                "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
+                "AllAccounts": "True", "trnsactionParam.DebetAccountNo": debit, "trnsactionParam.CreditAccountNo": credit,
+                "trnsactionParam.Sumn": "", "trnsactionParam.Position": position, "trnsactionParam.DocumentNo": document_no,
+                "trnsactionParam.Comment": "",
+            }
+            payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
+            if payload.get("State") != 0 or not isinstance(payload.get("Transactions"), list):
+                raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
+            items = [t for t in payload["Transactions"] if isinstance(t, dict)]
+            if not items:
+                return result
+            result += items
+        raise ProtocolError(f"Опердневник за {day}: больше {max_pages} страниц по поиску, остановлено")
 
     def day_transactions(self, day: str, max_pages: int = 300) -> list[dict[str, Any]]:
         """Все проводки опердневника за день (по всем филиалам и пользователям), страница за страницей."""
