@@ -72,13 +72,15 @@ def save_biks(path: Path, text: str) -> dict[str, str]:
 
 
 def outgoing_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Фильтры журнала: филиал ЗАО АКБ Толубай, тип Клиринг, вид Исходящие; порядок — как в журнале (по времени)."""
+    """Фильтры журнала: филиал ЗАО АКБ Толубай, тип Клиринг, вид Исходящие; порядок — от старых к новым.
+
+    Порядок по PaymentID (растёт с каждой новой платёжкой): время OperationDate после отправки у всей пачки одно."""
     rows = [t for t in items
             if str(t.get("OfficeName") or "").strip() == OFFICE
             and str(t.get("PaymentType") or "").strip() == PAYMENT_TYPE
             and str(t.get("DirectionType") or "").strip().casefold().startswith(DIRECTION.casefold())
             and str(t.get("OperationStatus") or "").strip().casefold().startswith(STATUSES)]
-    return sorted(rows, key=lambda t: (str(t.get("OperationDate") or ""), int(t.get("PaymentID") or 0)))
+    return sorted(rows, key=lambda t: int(t.get("PaymentID") or 0))
 
 
 def describe(t: dict[str, Any], biks: dict[str, str]) -> dict[str, Any]:
@@ -98,7 +100,7 @@ def list_payments(client: Any, day_text: str, biks: dict[str, str]) -> list[dict
 
 
 def print_payments(client: Any, day_text: str, ids: list[int], printer: str, preview: Path | None = None) -> dict[str, Any]:
-    """Печать выбранных платёжек по порядку журнала: верхняя копия, по две на лист (как в «Выписках»)."""
+    """Печать выбранных платёжек от старых к новым: верхняя копия, по две на лист (как в «Выписках»)."""
     _worker("check", timeout=120)
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     wanted = {int(i) for i in ids}
@@ -107,13 +109,21 @@ def print_payments(client: Any, day_text: str, ids: list[int], printer: str, pre
         raise ValueError("Не выбрано ни одной платёжки")
     work = Path(tempfile.mkdtemp(prefix="tolubay-proplaty-"))
     try:
+        def pdf(t: dict[str, Any]) -> Any:
+            def load(c: Any) -> Any:
+                try:
+                    return c.payment_order_pdf(t, work)  # файл payment-<ID>.pdf — у каждой свой
+                except (ProtocolError, ValueError) as exc:  # одна платёжка не должна срывать всю печать
+                    return exc
+            return load
+
         jobs: list[dict[str, Any]] = []
         notes: list[str] = []
-        for t in rows:
-            try:
-                jobs.append({"pdf": str(client.payment_order_pdf(t, work)), "top_half": True})
-            except (ProtocolError, ValueError) as exc:
-                notes.append(f"перевод {t.get('PaymentID')}: {exc}")
+        for t, result in zip(rows, client.parallel([pdf(t) for t in rows])):  # одновременно на нескольких сессиях АБС
+            if isinstance(result, Exception):
+                notes.append(f"перевод {t.get('PaymentID')}: {result}")
+            else:
+                jobs.append({"pdf": str(result), "top_half": True})
         if not jobs:
             raise ValueError("Печатные формы не получены: " + "; ".join(notes))
         job_file = work / "job.json"

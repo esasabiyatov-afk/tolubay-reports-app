@@ -45,7 +45,8 @@ def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: P
         return []
     rs, bank = set(rules["client_groups"]), tuple(rules["bank_groups"])
     # пишем владельцев счетов (как в поиске клиента по счёту), а не названия счетов: 80303/11501 → «ЗАО АКБ Толубай»
-    owners = {a: client.account_owner(a) for t in found for a in (t["debit"], t["credit"])}
+    accounts = list(dict.fromkeys(a for t in found for a in (t["debit"], t["credit"])))
+    owners = dict(zip(accounts, client.parallel([lambda c, a=a: c.account_owner(a) for a in accounts])))
     names = {a: o[1] for a, o in owners.items() if o}
     shown = lambda account: account[3:8] in rs or bool(bank and account[3:8].startswith(bank))  # noqa: E731 — физ. лицо не пишем
     totals: dict[tuple[str, str], dict[str, Any]] = {}  # (строка, направление) → сумма; порядок — по первому появлению
@@ -196,7 +197,7 @@ def run_passive(
     paths = resolve_paths(settings, app_dir)
     work_dir, backup_dir = Path(paths["work_dir"]), Path(paths["backup_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
-    for old in work_dir.iterdir():  # скачанные отчёты нужны только во время сборки — старше суток удаляем
+    for old in work_dir.rglob("*"):  # скачанные отчёты нужны только во время сборки — старше суток удаляем
         try:
             if old.is_file() and time.time() - old.stat().st_mtime > 86400:
                 old.unlink()
@@ -223,63 +224,58 @@ def run_passive(
     data: dict[str, Any] = {"block1": [] if skip_vu else read_vu(str(vu_path), rules["vu_threshold"])}
     step("проверка книги и файл «ву»")
 
-    osv = client.execute_report(
-        "TurnoverBalanceSheetByAccountsReport",
-        {
-            "Branch.All": "True", "Branch.Value": rules["branch_id"], "Office.All": "False", "Office.Value": rules["office_id"],
-            "Currency.All": "False", "Currency.Value": rules["currency_id"],
-            "BalanceGroups.Value": ",".join(rules["client_groups"]),
-            "AccountGroups.Value": "", "IncludeFinalTurnovers.Value": "false", "IncludeSummariesByAllAccounts.Value": "",
-            "DisplayCalculationsInNationalCurrency.Value": "false",
-            "Period.StartDate": day_text, "Period.EndDate": day_text, "Value": "XLS",
-        },
-        work_dir,
-        fallback_name="osv",
-    )
-    data["balances"] = balances_from_xls(str(osv.path), rules)
-    step("остатки (ведомость АБС)")
-
-    items = client.list_clearing_gross(day_text)
-    blocks = clearing_blocks(items, rules)
-    data["incoming"], data["outgoing"] = blocks["incoming"], blocks["outgoing"]
-    data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
-    data["requests"] = top_requests(blocks["incoming"], rules["requests_top"], rules.get("requests_exclude", []))  # клиент снимет завтра
-    step("клиринг/гросс")
     early_notes: list[str] = ["Сформировано без «ву»: блок клиентов из «ву» пустой."] if skip_vu else []  # замечания до записи книги
     data["internal"] = internal_rows(client, day_text, rules, work_dir, early_notes)
     step("внутренние проплаты (опердневник)")
 
+    users = {user.name: user.user_id for user in client.list_memorial_order_users(rules["branch_id"])}
+    for person in settings["oka"]:
+        if person["name"] not in users:
+            raise ValueError(f"Сотрудника ОКА «{person['name']}» нет в списке АБС (проверьте настройки)")
+    osv_fields = {
+        "Branch.All": "True", "Branch.Value": rules["branch_id"], "Office.All": "False", "Office.Value": rules["office_id"],
+        "Currency.All": "False", "Currency.Value": rules["currency_id"],
+        "BalanceGroups.Value": ",".join(rules["client_groups"]),
+        "AccountGroups.Value": "", "IncludeFinalTurnovers.Value": "false", "IncludeSummariesByAllAccounts.Value": "",
+        "DisplayCalculationsInNationalCurrency.Value": "false",
+        "Period.StartDate": day_text, "Period.EndDate": day_text, "Value": "XLS",
+    }
     cash_fields = {
         "FileFormat.Value": "", "Branch.All": "False", "Branch.Value": rules["branch_id"], "Office.All": "False",
         "Office.Value": rules["office_id"], "User.All": "True", "Currency.All": "False",
         "Currency.Value": rules["currency_id"], "ReportDate.Date": day_text, "Value": "XLS",
     }
-    cash_in = cash_lines(str(client.execute_report("CashIncomeJournalReport", cash_fields, work_dir, fallback_name="cash_in").path), rules)
-    cash_out = cash_lines(str(client.execute_report("CashWithdrawalJournalReport", cash_fields, work_dir, fallback_name="cash_out").path), rules)
+
+    def report(action: str, fields: dict[str, str], folder: str) -> Callable[[Any], str]:
+        # своя папка у каждого отчёта: одноимённые файлы (ордера разных сотрудников) не затирают друг друга
+        return lambda c: str(c.execute_report(action, fields, work_dir / folder, fallback_name=folder).path)
+
+    # отчёты АБС независимы — берём одновременно на нескольких сессиях (по очереди было ~9 с)
+    tasks = [report("TurnoverBalanceSheetByAccountsReport", osv_fields, "osv"),
+             lambda c: c.list_clearing_gross(day_text),
+             report("CashIncomeJournalReport", cash_fields, "cash_in"),
+             report("CashWithdrawalJournalReport", cash_fields, "cash_out"),
+             lambda c: income_cells(c, Path(paths["rates_template"]), day, work_dir / "income"),  # курсы и доходы (вал.xlsx)
+             *[report(memorial_action, memorial_fields(users[p["name"]], day_text), f"mo-{i}") for i, p in enumerate(settings["oka"])]]
+    osv, items, cash_in_xls, cash_out_xls, cells, *memorials = client.parallel(tasks)
+    step("отчёты АБС: остатки, клиринг/гросс, касса, курсы, ордера ОКА")
+
+    data["balances"] = balances_from_xls(osv, rules)
+    blocks = clearing_blocks(items, rules)
+    data["incoming"], data["outgoing"] = blocks["incoming"], blocks["outgoing"]
+    data["unclear"] = [{"name": u["name"], "amount": u["amount"]} for u in blocks["unclear"]]
+    data["requests"] = top_requests(blocks["incoming"], rules["requests_top"], rules.get("requests_exclude", []))  # клиент снимет завтра
+    cash_in, cash_out = cash_lines(cash_in_xls, rules), cash_lines(cash_out_xls, rules)
     rko_names = [person["name"] for person in settings["rko"]]
     data["cash_in"], data["cash_out"] = cash_block(cash_in, rko_names, rules), cash_block(cash_out, rko_names, rules)
-    step("кассовые журналы")
-
     rko = rko_counts(items, cash_in + cash_out, rko_names, rules)
-    users = {user.name: user.user_id for user in client.list_memorial_order_users(rules["branch_id"])}
-    oka: dict[str, int] = {}
-    for person in settings["oka"]:
-        if person["name"] not in users:
-            raise ValueError(f"Сотрудника ОКА «{person['name']}» нет в списке АБС (проверьте настройки)")
-        report = client.execute_report(
-            memorial_action, memorial_fields(users[person["name"]], day_text), work_dir, fallback_name="mo_" + person["name"]
-        )
-        oka[person["name"]] = memorial_order_count(str(report.path))
-    step("мемориальные ордера ОКА")
+    oka = {p["name"]: memorial_order_count(path) for p, path in zip(settings["oka"], memorials)}
     data["employees"] = {
         "rko": [{"label": person["label"], "count": rko[person["name"]]} for person in settings["rko"]],
         "oka": [{"label": person["label"], "count": oka[person["name"]]} for person in settings["oka"]],
     }
-
-    # курсы и доходы: отчёт по шаблону вал.xlsx (см. income_cells)
-    data["cells"] = income_cells(client, Path(paths["rates_template"]), day, work_dir)
+    data["cells"] = cells
     data["cells"][REQUESTS_DATE_CELL] = next_workday(day)  # «Заявки на …» — вместо формулы =TODAY()+1
-    step("курсы и доходы (шаблон)")
 
     sheet, notes, backup = safe_write(book, day.date(), data, work_dir, backup_dir, writer=rules.get("writer", "python"))
     notes = early_notes + notes

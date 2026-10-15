@@ -4,10 +4,13 @@ import base64
 import gzip
 import html
 import json
+import queue
 import re
 import ssl
+import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
@@ -465,6 +468,9 @@ class TolubayClient:
         self._opener = build_opener(*handlers)
         self._sleep = sleeper
         self._authenticated = False
+        self._credentials: tuple[str, str] | None = None  # только в памяти — для дополнительных сессий (parallel)
+        self._spares: list[TolubayClient] = []
+        self._spares_lock = threading.Lock()
         allowed_post_paths = (
             LOOKUP_ALLOWED_POST_PATHS
             if self.config.lookup_only
@@ -629,6 +635,52 @@ class TolubayClient:
         if urlparse(final_url).path == SIGN_IN:
             raise AuthenticationError("Login was rejected")
         self._authenticated = True
+        self._credentials = (username, password)
+
+    SESSIONS = 4  # опердневник 15.10.2026 (70 страниц): одна сессия 12 с, четыре — 3 с
+
+    def parallel(self, tasks: list[Callable[[TolubayClient], Any]], sessions: int = SESSIONS) -> list[Any]:
+        """Независимые задачи ТОЛЬКО ЧТЕНИЯ — одновременно на нескольких сессиях АБС под той же учёткой.
+
+        АБС выполняет запросы одной сессии строго по очереди, а разных — параллельно. Задаче передаётся клиент-сессия
+        (первая — эта же); результаты — в порядке задач; ошибка любой задачи — ошибка всего вызова. Запасные сессии
+        живут вместе с клиентом; истекла — входим заново и повторяем задачу (это только чтение)."""
+        if len(tasks) <= 1 or sessions <= 1 or self._credentials is None:
+            return [task(self) for task in tasks]
+        free: queue.SimpleQueue[TolubayClient] = queue.SimpleQueue()
+        for client in [self, *self._spare_sessions(min(sessions, len(tasks)) - 1)]:
+            free.put(client)
+
+        def run(task: Callable[[TolubayClient], Any]) -> Any:
+            client = free.get()
+            try:
+                try:
+                    return task(client)
+                except AuthenticationError:
+                    if client is self or self._credentials is None:
+                        raise
+                    client.login(*self._credentials)
+                    return task(client)
+            finally:
+                free.put(client)
+
+        with ThreadPoolExecutor(min(sessions, len(tasks))) as pool:
+            return list(pool.map(run, tasks))
+
+    def _spare_sessions(self, count: int) -> list[TolubayClient]:
+        with self._spares_lock:
+            missing = count - len(self._spares)
+            if missing > 0 and self._credentials is not None:
+                credentials = self._credentials
+
+                def spare(_: int) -> TolubayClient:
+                    client = TolubayClient(self.config, sleeper=self._sleep)
+                    client.login(*credentials)
+                    return client
+
+                with ThreadPoolExecutor(missing) as pool:
+                    self._spares += list(pool.map(spare, range(missing)))
+            return self._spares[:count]
 
     def _require_authenticated(self) -> None:
         if not self._authenticated:
@@ -910,25 +962,36 @@ class TolubayClient:
         raise ProtocolError(f"Опердневник за {day}: больше {max_pages} страниц по поиску, остановлено")
 
     def day_transactions(self, day: str, max_pages: int = 300) -> list[dict[str, Any]]:
-        """Все проводки опердневника за день (по всем филиалам и пользователям), страница за страницей."""
-        result: list[dict[str, Any]] = []
-        for page in range(1, max_pages + 1):
-            fields = {
-                "PagingInfo.Page": str(page), "Branch.All": "True", "Branch.Value": "", "Office.All": "True", "Office.Value": "",
-                "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
-                "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
-                "AllAccounts": "True", "trnsactionParam.DebetAccountNo": "", "trnsactionParam.CreditAccountNo": "",
-                "trnsactionParam.Sumn": "", "trnsactionParam.Position": "", "trnsactionParam.DocumentNo": "",
-                "trnsactionParam.Comment": "",
-            }
-            payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
-            if payload.get("State") != 0:
-                raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
-            items = [t for t in payload.get("Transactions") or [] if isinstance(t, dict)]
-            if not items:
-                return result
-            result += items
-        raise ProtocolError(f"Опердневник за {day}: больше {max_pages} страниц, остановлено")
+        """Все проводки опердневника за день (по всем филиалам и пользователям). Страниц (по 20 строк) бывает 70+ —
+        число берём с первой (PagingInfo.NextPageCount), остальные читаем одновременно (parallel), затем дочитываем
+        по одной, пока не придёт пустая (если АБС посчитала страницы неточно или проводки добавились)."""
+        def page(number: int) -> Callable[[TolubayClient], list[dict[str, Any]]]:
+            def load(client: TolubayClient) -> list[dict[str, Any]]:
+                fields = {
+                    "PagingInfo.Page": str(number), "Branch.All": "True", "Branch.Value": "", "Office.All": "True",
+                    "Office.Value": "", "User.All": "True", "User.Value": "", "User.Text": "", "TransactionDate.Date": day,
+                    "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True",
+                    "ProgramModule.Value": "Accountant", "AllAccounts": "True", "trnsactionParam.DebetAccountNo": "",
+                    "trnsactionParam.CreditAccountNo": "", "trnsactionParam.Sumn": "", "trnsactionParam.Position": "",
+                    "trnsactionParam.DocumentNo": "", "trnsactionParam.Comment": "",
+                }
+                payload = client._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
+                if payload.get("State") != 0:
+                    raise ProtocolError(f"АБС не загрузила опердневник: {payload.get('Message') or 'неизвестная ошибка'}")
+                if number == 1:
+                    total[0] = int((payload.get("PagingInfo") or {}).get("NextPageCount") or 1)
+                return [t for t in payload.get("Transactions") or [] if isinstance(t, dict)]
+            return load
+
+        total = [1]
+        pages = [page(1)(self)]
+        if pages[0] and total[0] > 1:
+            pages += self.parallel([page(n) for n in range(2, min(total[0], max_pages) + 1)])
+        while pages[-1]:
+            if len(pages) >= max_pages:
+                raise ProtocolError(f"Опердневник за {day}: больше {max_pages} страниц, остановлено")
+            pages.append(page(len(pages) + 1)(self))
+        return [t for items in pages for t in items]
 
     def transaction_document_pdf(
         self, transaction: dict[str, Any], output_dir: Path, kinds: tuple[str, ...] = ("Платежное поручение", "Мемориальный ордер"),
