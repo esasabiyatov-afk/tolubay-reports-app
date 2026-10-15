@@ -25,7 +25,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup  # noqa: E402
+from automation_hub import branch_topup, payments  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -46,7 +46,8 @@ APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path
 TEMPLATES_FILE = APP_DIR / "templates.json"
 PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
 STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
-TOPUP_CASHIERS_FILE = APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры: с кем прошёл полный цикл проводок
+PAYMENTS_BIK_FILE = APP_DIR / "payments-bik.json"  # перечень БИК вкладки «Проплаты» (правит заказчик)
+TOPUP_CASHIERS_FILE =APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры: с кем прошёл полный цикл проводок
 TOPUP_BRANCH_KEYS = {"ФТЗ": "FTZ", "БФ": "BF"}  # ключи филиалов на странице
 TOPUP_ORDERS_DIR = APP_DIR / "ready-reports" / "кассовые ордера"  # PDF ордеров пополнений — хранятся сутки
 NBKR_DEFAULT_DIR = Path.home() / "Downloads"  # отчёты для Нацбанка из АБС — на ПК подписи лежат в «Загрузках»
@@ -1460,6 +1461,20 @@ class ReportService:
             target.unlink(missing_ok=True)
         return result
 
+    def payments_list(self, day_text: str) -> dict[str, Any]:
+        biks = payments.load_biks(PAYMENTS_BIK_FILE)
+        rows = self.with_relogin(lambda: payments.list_payments(self.require_client(), day_text.strip(), biks))
+        return {"rows": rows, "biks": biks, **printers()}
+
+    def payments_print(self, day_text: str, ids: list[Any], printer: str, preview: bool) -> dict[str, Any]:
+        target = Path(tempfile.gettempdir()) / "tolubay-vypiski-preview.pdf" if preview else None
+        result = self.with_relogin(lambda: payments.print_payments(
+            self.require_client(), day_text.strip(), [int(i) for i in ids], printer, target))
+        if target is not None:
+            self.statements_preview = target.read_bytes()
+            target.unlink(missing_ok=True)
+        return result
+
     def run_passive_report(self, day_text: str, skip_vu: bool = False, overwrite: bool = False) -> dict[str, Any]:
         """Лист «Пассив» за день по сохранённым настройкам (по умолчанию пишет в тестовую папку passive-test)."""
         report = self.forms[MEMORIAL_ORDER_REPORT]
@@ -2000,8 +2015,12 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button></div>
-<div id="tab_payments" class="hidden"><section class="run"><h2>Проплаты</h2>
-<div class="note">Вкладка в разработке.</div></section></div>
+<div id="tab_payments" class="hidden"><section class="run"><h2>Проплаты: исходящий клиринг</h2>
+<div class="note">Журнал «Клиринг/гросс» АБС: филиал ЗАО АКБ Толубай, исполнитель — все, тип — Клиринг, вид — Исходящие. Платёжки с БИК из перечня ниже выделены и по умолчанию не отмечены — решаете сами. Печать — по порядку журнала.</div>
+<div class="row" style="margin-top:6px"><label>За день<input id="pm_date" style="width:110px"></label><label>Принтер<select id="pm_printer" style="min-width:200px"></select></label><button onclick="pmLoad()" style="padding:8px 18px;font-size:14px"><b>Показать платежи</b></button><span id="pm_info" class="note"></span></div></section>
+<section id="pm_box" class="hidden"><div class="row"><button onclick="pmRun(false)"><b>Печатать отмеченные</b></button><button onclick="pmRun(true)">Просмотр без печати</button><span id="pm_count" class="note"></span></div><div id="pm_table"></div></section>
+<section><details><summary>Перечень БИК (не берут или есть проблемы)</summary><div class="note">По строке: БИК и название. Сейчас — филиалы Оптима Банка из присланных реквизитов. Можно править и дописывать.</div>
+<textarea id="pm_biks" rows="10" style="width:100%"></textarea><div class="row"><button onclick="pmSaveBiks()"><b>Сохранить перечень</b></button><span id="pm_biks_info" class="note"></span></div></details></section></div>
 <div id="tab_tcheck" class="hidden"><section class="run"><h2>Сверка отчёта казначейства с АБС</h2>
 <div class="note">Корсчета 10102, 10103 по валютам (USD, EUR, RUB, KZT, юань) и «Итого обязательств» по валютам кроме сома — с «Общим отчетом по депозитам» АБС (ЗАО АКБ Толубай, все валюты, 5 продуктов «Расчетный счет для …»). Можно посреди рабочего дня. Ничего не меняет и никуда не пишет.</div>
 <div class="row" style="margin-top:6px"><span>Файл:</span><b id="tc_name">ищу в ALL…</b><button class="tp-small" onclick="tcPick()" title="Выбрать файл казначейства">…</button><label>Лист за день<select id="tc_day" style="min-width:120px"></select></label><button onclick="tcRun()" style="padding:8px 18px;font-size:14px"><b>Сверить</b></button><span id="tc_info" class="note"></span></div>
@@ -2243,7 +2262,14 @@ h+='<h2>Итого обязательств</h2><table class="tp"><tr><th></th><
 h+='<h2>Операционные доходы и расходы</h2><table class="tp"><tr><th></th><th>Казначейство</th><th>АБС (выписки)</th><th>Разница (АБС − казн.)</th></tr>'+x.pnl.map(c=>{let ok=Math.abs(c.diff)<0.01;return '<tr class="'+(ok?'':'dup')+'"><td>'+c.label+'</td><td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td></tr>'}).join('')+'</table>';
 x.liabilities.filter(c=>c.details.length).forEach(c=>{h+='<details><summary>Откуда разница по '+c.currency+' (клиенты, у кого суммы не совпали)</summary><p class="note">Счета филиалов (Запад, БФ) в сверку не входят — в АБС они на '+tcFmt(c.branches)+'</p><table class="tp"><tr><th>Клиент</th><th>Казначейство</th><th>АБС</th><th>Разница</th></tr>'+c.details.map(t=>'<tr><td>'+nfEsc(t.name)+'</td><td class="n">'+tcFmt(t.treasury)+'</td><td class="n">'+tcFmt(t.abs)+'</td><td class="n">'+tcFmt(t.diff)+'</td></tr>').join('')+'</table></details>'});
 r.innerHTML=h}catch(e){tcInfo(e.message,'error')}}
-function showTab(n){if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+let pmRows=[],pmInit=false;
+function pmInfo(t,c='note'){let e=document.getElementById('pm_info');e.className=c;e.textContent=t}
+function pmCount(){let n=document.querySelectorAll('.pm_ck:checked').length;document.getElementById('pm_count').textContent='отмечено: '+n+' из '+pmRows.length+', с БИК из перечня: '+pmRows.filter(r=>r.flag).length}
+function pmRender(){let box=document.getElementById('pm_box');box.classList.toggle('hidden',!pmRows.length);document.getElementById('pm_table').innerHTML='<table class="tp"><tr><th></th><th>Время</th><th>№</th><th>Отправитель</th><th>Получатель</th><th>БИК</th><th>Сумма</th><th>Статус</th></tr>'+pmRows.map((r,i)=>'<tr'+(r.flag?' class="dup"':'')+'><td><input type="checkbox" class="pm_ck" data-i="'+i+'"'+(r.flag?'':' checked')+' onchange="pmCount()"></td><td>'+esc(r.time)+'</td><td>'+esc(r.no)+'</td><td>'+esc(r.sender)+'<br><span class="note">'+esc(r.account)+'</span></td><td>'+esc(r.receiver)+'<br><span class="note">'+esc(r.receiver_account)+'</span></td><td>'+esc(r.bik)+(r.flag?'<br><b>⚠ '+esc(r.flag||'в перечне')+'</b>':'')+'</td><td class="n">'+tpFmt(r.amount)+'</td><td>'+esc(r.status)+'</td></tr>').join('')+'</table>';pmCount()}
+async function pmLoad(){try{pmInfo('Загружаю журнал из АБС…');let x=await api('/api/payments-list',{date:v('pm_date')});pmRows=x.rows;if(!pmInit){pmInit=true;let p=document.getElementById('pm_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;try{let s=localStorage.getItem('st_printer');if(s&&x.printers.includes(s))p.value=s}catch(e){}}document.getElementById('pm_biks').value=Object.entries(x.biks).map(([b,n])=>b+' '+n).join(String.fromCharCode(10));pmRender();let bad=pmRows.filter(r=>r.flag).length;pmInfo(pmRows.length?'Платежей: '+pmRows.length+(bad?'. С БИК из перечня: '+bad+' — выделены, не отмечены':'. БИК из перечня нет'):'За этот день исходящего клиринга нет',bad?'error':'ok')}catch(e){pmInfo(e.message,'error')}}
+async function pmSaveBiks(){let e=document.getElementById('pm_biks_info');try{let x=await api('/api/payments-biks-save',{text:v('pm_biks')});e.className='ok';e.textContent='Сохранено: '+Object.keys(x.biks).length+' БИК';if(pmRows.length)pmLoad()}catch(er){e.className='error';e.textContent=er.message}}
+async function pmRun(preview){let ids=[...document.querySelectorAll('.pm_ck:checked')].map(c=>pmRows[+c.dataset.i].id);if(!ids.length){pmInfo('Ничего не отмечено','error');return}let p=v('pm_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{pmInfo(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/payments-print',{date:v('pm_date'),ids,printer:p,preview});if(w)w.location='/statements-preview.pdf?'+Date.now();pmInfo((preview?'Собрано':'Отправлено на печать')+': платёжек '+x.payments+', листов '+x.pages+(x.notes.length?'. Не получилось: '+x.notes.join('; '):''),x.notes.length?'error':'ok')}catch(e){if(w)w.close();pmInfo(e.message,'error')}}
+function showTab(n){if(n==='payments'&&!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -2500,6 +2526,13 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                                                      str(data.get("printer", "")), bool(data.get("preview", False)),
                                                      [str(g) for g in data.get("transfer_groups", [])],
                                                      str(data.get("month", "")))
+                elif path == "/api/payments-list":  # «Проплаты»: исходящий клиринг за день + проверка БИК
+                    payload = service.payments_list(str(data.get("date", "")))
+                elif path == "/api/payments-biks-save":
+                    payload = {"biks": payments.save_biks(PAYMENTS_BIK_FILE, str(data.get("text", "")))}
+                elif path == "/api/payments-print":
+                    payload = service.payments_print(str(data.get("date", "")), list(data.get("ids") or []),
+                                                     str(data.get("printer", "")), bool(data.get("preview", False)))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:
