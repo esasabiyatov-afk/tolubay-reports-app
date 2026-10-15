@@ -959,20 +959,25 @@ class TolubayClient:
         return {"token": token.group(1), "rates": {int(k): float(v) for k, v in rates.items()},
                 "date": str(model["FinalTurnoverDate"]), "rights": model.get("Rights") or {}}
 
-    def create_transaction(self, body: dict[str, Any], token: str) -> dict[str, Any]:
-        """ЗАПИСЬ в АБС: одна проводка «Пополнение о/к|к/с ФТЗ|БФ», как кнопка «Провести проводку» формы.
-
-        Тело сначала проверяется по жёстким правилам branch_topup.validate_payload (только 4 операции,
-        зашитые счета и символы). Разрешение — на один POST этого адреса с этими полями, без повторов.
+    def create_transaction(self, body: dict[str, Any], token: str, purpose: str = "topup") -> dict[str, Any]:
+        """ЗАПИСЬ в АБС: одна проводка, как кнопка «Провести проводку» формы. Только два вида (согласованы заказчиком):
+        purpose="topup" — «Пополнение о/к|к/с ФТЗ|БФ» (branch_topup.validate_payload: 4 операции, зашитые счета/символы);
+        purpose="commission" — комиссия Дт рубли клиента ГО → Кт 1166060100016294 (commissions.validate_payload).
+        Разрешение — на один POST этого адреса с этими полями, без повторов.
         """
-        from .branch_topup import validate_payload  # здесь, чтобы правила записи были рядом с запросом
+        from . import branch_topup, commissions  # здесь, чтобы правила записи были рядом с запросом
 
+        rules = {"topup": (branch_topup.validate_payload, "Пополнение филиала"),
+                 "commission": (commissions.validate_payload, "Комиссия за перевод")}
+        if purpose not in rules:
+            raise PermissionError("Проводка не отправлена: неизвестный вид проводки")
+        validate, title = rules[purpose]
         self._require_authenticated()
-        validate_payload(body)
+        validate(body)
         encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         approval = ActionApproval(
             "POST", GENERAL_BOOK_CREATE, frozenset(body), datetime.now(timezone.utc) + timedelta(seconds=30),
-            "Пополнение филиала по кнопке «Провести» (подтверждено пользователем)",
+            f"{title} по кнопке «Провести» (подтверждено пользователем)",
         )
         response, _, _ = self._request("POST", GENERAL_BOOK_CREATE, data=encoded, approval=approval, field_names=tuple(body), headers={
             "Content-Type": "application/json; charset=utf-8",
