@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$Book,
     [Parameter(Mandatory = $true)][string]$Sheet,
     [string]$Pdf = '',      # сохранить лист в PDF
@@ -18,14 +18,26 @@ try {
     $ws = $null
     foreach ($s in @($workbook.Worksheets)) { if ($s.Name.Trim() -eq $Sheet.Trim()) { $ws = $s } }
     if ($null -eq $ws) { throw "no sheet $Sheet" }
+    # Excel 2013 (03) без окна не берёт область печати из файла и печатает весь лист со служебными расчётами
+    # мелко (16.10.2026) — ставим её заново из имени «Область печати» этого листа
+    foreach ($n in @($workbook.Names)) {
+        if ($n.Name -like '*!Print_Area') {
+            try { if ($n.RefersToRange.Worksheet.Name -eq $ws.Name) { $ws.PageSetup.PrintArea = $n.RefersToRange.Address() } } catch { }
+        }
+    }
     if ($Printer) {
-        # Excel знает принтер как «Имя on NeXX:» — порт берём из списка принтеров Windows пользователя
+        # Excel знает принтер как «Имя on NeXX:» (в русском 2013 — «Имя (NeXX:)») — порт из списка принтеров Windows
         $port = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Devices' -Name $Printer -ErrorAction SilentlyContinue).$Printer
         if (-not $port) { throw "Принтер «$Printer» не найден" }
-        $active = "$Printer on $(($port -split ',')[-1])"
+        $port = ($port -split ',')[-1]
+        foreach ($name in @("$Printer on $port", "$Printer ($port)", "$Printer на $port")) {
+            try { $excel.ActivePrinter = $name } catch { }
+            if ($excel.ActivePrinter.StartsWith($Printer)) { break }
+        }
+        if (-not $excel.ActivePrinter.StartsWith($Printer)) { throw "Excel не выбрал принтер «$Printer» ($($excel.ActivePrinter))" }
         $missing = [Type]::Missing
-        if ($OutFile) { $ws.PrintOut($missing, $missing, 1, $false, $active, $true, $true, $OutFile) }
-        else { $ws.PrintOut($missing, $missing, 1, $false, $active) }
+        if ($OutFile) { $ws.PrintOut($missing, $missing, 1, $false, $missing, $true, $true, $OutFile) }
+        else { $ws.PrintOut() }
     } else {
         $ws.ExportAsFixedFormat(0, $Pdf, 0, $false, $false) # xlTypePDF, стандартное качество, по области печати
     }
