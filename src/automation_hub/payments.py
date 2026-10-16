@@ -83,6 +83,12 @@ def outgoing_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda t: int(t.get("PaymentID") or 0))
 
 
+def is_bank(t: dict[str, Any]) -> bool:
+    """Отправитель — сам банк (любое написание «ЗАО АКБ ТОЛУБАЙ», с кавычками или без)."""
+    key = lambda s: " ".join(re.sub(r"[\"«»'“”]", " ", s).split()).casefold()  # noqa: E731
+    return key(str(t.get("SenderFullName") or "")) == key(OFFICE)
+
+
 def describe(t: dict[str, Any], biks: dict[str, str]) -> dict[str, Any]:
     bik = str(t.get("ReceiverBIK") or "").strip()
     return {
@@ -100,7 +106,8 @@ def list_payments(client: Any, day_text: str, biks: dict[str, str]) -> list[dict
 
 
 def print_payments(client: Any, day_text: str, ids: list[int], printer: str, preview: Path | None = None) -> dict[str, Any]:
-    """Печать выбранных платёжек от старых к новым: верхняя копия, по две на лист (как в «Выписках»)."""
+    """Печать выбранных платёжек от старых к новым: верхняя копия, по две на лист (как в «Выписках»);
+    платёжки самого банка — целиком."""
     _worker("check", timeout=120)
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     wanted = {int(i) for i in ids}
@@ -123,7 +130,8 @@ def print_payments(client: Any, day_text: str, ids: list[int], printer: str, pre
             if isinstance(result, Exception):
                 notes.append(f"перевод {t.get('PaymentID')}: {result}")
             else:
-                jobs.append({"pdf": str(result), "top_half": True})
+                # платёжки самого банка (отправитель ЗАО АКБ Толубай) — целиком, остальные — верхняя копия
+                jobs.append({"pdf": str(result), "top_half": not is_bank(t)})
         if not jobs:
             raise ValueError("Печатные формы не получены: " + "; ".join(notes))
         job_file = work / "job.json"
