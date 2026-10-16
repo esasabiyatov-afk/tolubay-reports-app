@@ -1330,11 +1330,7 @@ class ReportService:
     def connect(self, login: str, password: str, *, remember: bool = False) -> None:
         if not login.strip() or not password:
             raise ValueError("Введите логин и пароль")
-        config = TolubayConfig(verify_tls=not self.insecure)
-        abs_url = os.environ.get("ABS_URL", "").strip()
-        if abs_url:
-            config = TolubayConfig(base_url=abs_url.rstrip("/"), verify_tls=not self.insecure)
-        client = TolubayClient(config)
+        client = self.new_client()
         try:
             client.login(login.strip(), password)
         except AuthenticationError as exc:
@@ -1351,6 +1347,27 @@ class ReportService:
         if remember:  # дальше вход автоматический, пока пароль подходит
             save_env(APP_DIR / ".env", {"ABS_LOGIN": login.strip(), "ABS_PASSWORD": password})
             os.environ["ABS_LOGIN"], os.environ["ABS_PASSWORD"] = login.strip(), password
+
+    def new_client(self) -> TolubayClient:
+        config = TolubayConfig(verify_tls=not self.insecure)
+        abs_url = os.environ.get("ABS_URL", "").strip()
+        if abs_url:
+            config = TolubayConfig(base_url=abs_url.rstrip("/"), verify_tls=not self.insecure)
+        return TolubayClient(config)
+
+    def opday_check(self, base: str) -> dict[str, Any]:
+        """«После перехода дня» на «Главном» (16.10.2026): опердень — НОВЫМ входом (сессия помнит опердень своего входа).
+        Только чтение. Опердень не тот, что base, — этот вход становится общим: отчёты пойдут уже после перехода."""
+        login, password = os.environ.get("ABS_LOGIN", ""), os.environ.get("ABS_PASSWORD", "")
+        if not login.strip() or not password:
+            raise NeedLogin("Войдите в АБС")
+        client = self.new_client()
+        client.login(login.strip(), password)
+        day = datetime.fromisoformat(client.transaction_form()["date"][:19]).strftime("%d.%m.%Y")
+        if base and day != base:
+            with self.lock:
+                self.client = client
+        return {"day": day, "today": date.today().strftime("%d.%m.%Y")}
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -2187,6 +2204,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <div id="tab_main" class="hidden"><section class="run"><div id="mn_topup_slot"></div>
 <div class="row mn-opts"><label><input type="checkbox" id="mn_passive" checked>Пассив</label><label title="Лист Пассива сразу на принтер, книгу не открывать"><input type="checkbox" id="mn_passive_print" checked>на печать</label><label><input type="checkbox" id="mn_st" checked>Выписки</label><select id="mn_st_tpl" title="Шаблон выписок"></select><label><input type="checkbox" id="mn_st_print" checked>на печать</label><label><input type="checkbox" id="mn_nbkr" checked>РБО</label><span id="mn_nbkr_plan" class="note"></span><label title="Выписка по счёту 1166090100000684 «Доходы(убытки) по валюте» за закрытый день → R:\ALL"><input type="checkbox" id="mn_acc" checked>Выписка доходов в ALL</label></div>
 <div class="row"><button onclick="mainRun()" style="padding:8px 26px;font-size:15px;background:#187342;color:#fff;border:0;border-radius:4px"><b>Создать отчёты</b></button><span id="mn_info" class="note"></span></div>
+<div class="row mn-opts"><label title="Раз в минуту смотрит опердень АБС; сменился — «Создать отчёты» с отмеченным выше, без вопросов и без пополнения. Один раз: потом галочка снимается"><input type="checkbox" id="mn_auto" onchange="mnAutoToggle()">После перехода дня — создать отчёты само (один раз)</label><span id="mn_auto_info" class="note"></span></div>
 <table class="tp" id="mn_log"></table></section></div>
 <div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div id="nb_pc" class="note"></div>
 <div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
@@ -2258,7 +2276,7 @@ if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('mai
 if(document.body.classList.contains('nbf-only')){setTimeout(()=>showTab('nbforms'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Формы Нацбанка'}
 let __act=Date.now(),__ver=null,__newVer=false;for(const e of ['keydown','mousedown','input','wheel'])addEventListener(e,()=>{__act=Date.now()},true);
 const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).then(r=>r.json()).then(x=>{if(__ver===null)__ver=x.version;else if(x.version!==__ver)__newVer=true}).catch(()=>{});ping();setInterval(ping,20000);
-setInterval(()=>{if(__newVer&&Date.now()-__act>60000&&!document.querySelector('.modal:not(.hidden)'))location.reload()},5000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
+setInterval(()=>{if(__newVer&&!window.__mnBusy&&Date.now()-__act>60000&&!document.querySelector('.modal:not(.hidden)'))location.reload()},5000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected){absUser(s.login);setTimeout(preload,300)}else showLogin(s.message)}catch(e){}})()
 // Вкладки подгружаются заранее, по очереди, пока человек смотрит на страницу: открыл вкладку — всё уже на месте
 async function preload(){if(window.__preload||document.body.classList.contains('nbf-only'))return;window.__preload=1;for(const f of [stInit,psInit,pmState,()=>{if(!window.__tcInit){window.__tcInit=1;return tcState()}}])try{await f()}catch(e){}}
@@ -2297,23 +2315,46 @@ async function mainInit(){if(isWeekend()&&!window.__mnWeekend){window.__mnWeeken
 async function mainNbPlan(){let e=document.getElementById('mn_nbkr_plan');e.textContent='смотрю, что не отправлено…';try{await nbPlan();let d=v('nb_daily'),w=document.getElementById('nb_week_on').checked;e.textContent=(d||w)?(d?'дни: '+d:'')+(d&&w?'; ':'')+(w?'неделя '+v('nb_w1')+'–'+v('nb_w2'):''):'всё отправлено';return !!(d||w)}catch(err){e.textContent='— '+err.message;return false}}
 function mainLog(name,state,text){let tb=document.getElementById('mn_log'),id='mn_row_'+name,r=document.getElementById(id);if(!r){r=tb.insertRow();r.id=id;r.insertCell();r.insertCell();r.insertCell()}r.className=state==='error'?'dup':state==='ok'?'':'rep';r.cells[0].textContent=name;r.cells[1].textContent=state==='ok'?'✔ готово':state==='error'?'✖ ошибка':'…';r.cells[2].textContent=text||''}
 function mainOut(id){let e=document.getElementById(id);return {ok:!e.classList.contains('error'),text:e.textContent}}
-async function mainRun(){let doP=document.getElementById('mn_passive').checked,doS=document.getElementById('mn_st').checked,doN=document.getElementById('mn_nbkr').checked,tpl=v('mn_st_tpl'),pr=document.getElementById('mn_st_print').checked,info=document.getElementById('mn_info');
-let doT=tpBody().branches.some(b=>Object.keys(b.amounts).length),doA=document.getElementById('mn_acc').checked,acc=null;info.className='note';
+async function mainRun(auto){if(auto)mnAutoApply(auto.opts);let doP=document.getElementById('mn_passive').checked,doS=document.getElementById('mn_st').checked,doN=document.getElementById('mn_nbkr').checked,tpl=v('mn_st_tpl'),pr=document.getElementById('mn_st_print').checked,info=document.getElementById('mn_info');
+let doT=!auto&&tpBody().branches.some(b=>Object.keys(b.amounts).length),doA=document.getElementById('mn_acc').checked,acc=null;info.className='note';
 if(!doT&&!doP&&!doS&&!doN&&!doA)return;if(doA){try{acc=await api('/api/accstmt-state',{})}catch(e){acc={error:e.message}}}if(doS&&!tpl){info.className='error';info.textContent='Выберите шаблон выписок';return}
 document.getElementById('mn_log').innerHTML='';let tp=null,tpErr='';
 if(doT){info.textContent='Проверяю проводки…';await tpPreview();tp=window.__tpPrev;if(!tp){tpErr=document.getElementById('tp_info').textContent||'проводки не прошли проверку'}}
 info.textContent='Смотрю, что не отправлено в Нацбанк…';let nbHas=doN?await mainNbPlan():false;info.textContent='';
 let K={ok:'о/к',ks:'к/с'}[v('tp_kind')];
-if(!confirm('Создать:\n\n'+(doT?(tp?'• Пополнение '+K+': '+tp.n+' пров. датой '+tp.day+(tp.reps?' (из них ПОВТОРНЫХ: '+tp.reps+')':'')+' — провести и напечатать ордера\n':'• Пополнение — НЕ будет проведено: '+tpErr+'\n'):'')+(doP?'• Пассив за '+workday()+'\n':'')+(doS?'• Выписки за '+workday()+' «'+tpl+'»'+(pr?' — на печать':'')+'\n':'')+(doN?'• РБО: '+(nbHas?document.getElementById('mn_nbkr_plan').textContent+' — сформировать, подписать и ОТПРАВИТЬ':'всё отправлено')+'\n':'')+(doA?'• Выписка доходов (60901) за '+(acc.day||'?')+' → '+(acc.folder||'ALL')+(acc.exists?' (файл уже есть — заменится)':'')+'\n':'')+(tp?'\nПроводки появятся в АБС сразу; удалить их будет нельзя.':'')))return;
+if(!auto&&!confirm('Создать:\n\n'+(doT?(tp?'• Пополнение '+K+': '+tp.n+' пров. датой '+tp.day+(tp.reps?' (из них ПОВТОРНЫХ: '+tp.reps+')':'')+' — провести и напечатать ордера\n':'• Пополнение — НЕ будет проведено: '+tpErr+'\n'):'')+(doP?'• Пассив за '+workday()+'\n':'')+(doS?'• Выписки за '+workday()+' «'+tpl+'»'+(pr?' — на печать':'')+'\n':'')+(doN?'• РБО: '+(nbHas?document.getElementById('mn_nbkr_plan').textContent+' — сформировать, подписать и ОТПРАВИТЬ':'всё отправлено')+'\n':'')+(doA?'• Выписка доходов (60901) за '+(acc.day||'?')+' → '+(acc.folder||'ALL')+(acc.exists?' (файл уже есть — заменится)':'')+'\n':'')+(tp?'\nПроводки появятся в АБС сразу; удалить их будет нельзя.':'')))return;
 try{localStorage.setItem('mn_st_tpl',tpl)}catch(e){}
 if(doT){if(!tp)mainLog('Пополнение','error',tpErr);else{mainLog('Пополнение','run','введите логин и пароль АБС…');let p=document.getElementById('tp_printer');window.__tpRun={pr:tp,printer:p?p.value:'',doPrint:!!(document.getElementById('tp_print')||{}).checked};let saved='';try{saved=localStorage.getItem('tp_login')||''}catch(e){}document.getElementById('tp_lg').value=saved;document.getElementById('tp_pw').value='';document.getElementById('tp_login_msg').textContent=tp.n+' пров. датой '+tp.day;document.getElementById('tp_login_box').classList.remove('hidden');document.getElementById(saved?'tp_pw':'tp_lg').focus();
 await new Promise(r=>window.__tpWait=r);let o=mainOut('tp_info');mainLog('Пополнение',o.ok?'ok':'error',o.text)}}
-if(doP){mainLog('Пассив','run','формирую…');try{document.getElementById('passive_date').value=workday();await psInit();await runPassive(false,false,document.getElementById('mn_passive_print').checked?v('passive_printer'):'');let o=mainOut('passive_result');mainLog('Пассив',o.ok&&!/Отменено/.test(o.text)?'ok':'error',o.text)}catch(e){mainLog('Пассив','error',e.message)}}
-if(doS){mainLog('Выписки','run','собираю'+(pr?' и печатаю':'')+'…');try{if(!stClients.length)await stLoadClients();document.getElementById('st_tpl').value=tpl;stPickTemplate();document.getElementById('st_date').value=workday();stDateChanged();await stRun(!pr);let o=mainOut('st_result');mainLog('Выписки',o.ok?'ok':'error',o.text)}catch(e){mainLog('Выписки','error',e.message)}}
+if(doP){mainLog('Пассив','run','формирую…');try{document.getElementById('passive_date').value=auto?auto.day:workday();await psInit();await runPassive(false,false,document.getElementById('mn_passive_print').checked?v('passive_printer'):'');let o=mainOut('passive_result');mainLog('Пассив',o.ok&&!/Отменено/.test(o.text)?'ok':'error',o.text)}catch(e){mainLog('Пассив','error',e.message)}}
+if(doS){mainLog('Выписки','run','собираю'+(pr?' и печатаю':'')+'…');try{if(!stClients.length)await stLoadClients();document.getElementById('st_tpl').value=tpl;stPickTemplate();document.getElementById('st_date').value=auto?auto.day:workday();stDateChanged();await stRun(!pr);let o=mainOut('st_result');mainLog('Выписки',o.ok?'ok':'error',o.text)}catch(e){mainLog('Выписки','error',e.message)}}
 if(doN){if(!nbHas)mainLog('РБО','ok','всё уже отправлено');else{mainLog('РБО','run','формирую, подписываю, отправляю…');try{await nbAuto(true);let o=mainOut('nb_auto_info');mainLog('РБО',o.ok?'ok':'error',o.text)}catch(e){mainLog('РБО','error',e.message)}}}
 if(doA){if(acc.error)mainLog('Выписка доходов','error',acc.error);else{mainLog('Выписка доходов','run','скачиваю за '+acc.day+'…');try{let r=await api('/api/accstmt-run',{date:acc.day});mainLog('Выписка доходов','ok',r.name+' — проводок: '+r.moves+(r.replaced?' (заменён)':''))}catch(e){mainLog('Выписка доходов','error',e.message)}}}
 info.className='ok';info.textContent='Готово'}
-async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
+// «После перехода дня» (16.10.2026): раз в минуту — опердень АБС новым входом; другой две проверки подряд — «Создать отчёты»
+// без вопросов и без пополнения, ОДИН раз: отметка стирается ДО запуска (повторного запуска/петли нет). Настройка — в localStorage
+function mnAutoGet(){try{return JSON.parse(localStorage.getItem('mn_auto')||'null')}catch(e){return null}}
+function mnAutoSet(x){try{if(x)localStorage.setItem('mn_auto',JSON.stringify(x));else localStorage.removeItem('mn_auto')}catch(e){}document.getElementById('mn_auto').checked=!!x}
+function mnAutoInfo(t,c='note'){let e=document.getElementById('mn_auto_info');e.className=c;e.textContent=t;try{localStorage.setItem('mn_auto_msg',JSON.stringify([t,c]))}catch(err){}}
+const hm=()=>new Date().toTimeString().slice(0,5);
+const MN_OPTS=['mn_passive','mn_passive_print','mn_st','mn_st_print','mn_nbkr','mn_acc'];
+function mnAutoOpts(){let o={tpl:v('mn_st_tpl')};for(const k of MN_OPTS)o[k]=document.getElementById(k).checked;return o}
+function mnAutoApply(o){for(const k of MN_OPTS)document.getElementById(k).checked=!!o[k];let s=document.getElementById('mn_st_tpl');if(o.tpl&&![...s.options].some(x=>x.value===o.tpl))s.add(new Option(o.tpl,o.tpl));s.value=o.tpl}
+function mnAutoList(o){return (o.mn_passive?'• Пассив'+(o.mn_passive_print?' — на печать':'')+'\n':'')+(o.mn_st?'• Выписки «'+o.tpl+'»'+(o.mn_st_print?' — на печать':'')+'\n':'')+(o.mn_nbkr?'• РБО — сформировать, подписать и ОТПРАВИТЬ\n':'')+(o.mn_acc?'• Выписка доходов в ALL\n':'')}
+async function mnAutoToggle(){let b=document.getElementById('mn_auto');if(!b.checked){mnAutoSet(null);mnAutoInfo('Выключено');return}
+let o=mnAutoOpts();if(!o.mn_passive&&!o.mn_st&&!o.mn_nbkr&&!o.mn_acc){b.checked=false;mnAutoInfo('Сначала отметьте выше, что делать','error');return}if(o.mn_st&&!o.tpl){b.checked=false;mnAutoInfo('Выберите шаблон выписок','error');return}
+mnAutoInfo('Смотрю опердень АБС…');let x;try{x=await api('/api/opday-check',{})}catch(e){b.checked=false;mnAutoInfo(e.message,'error');return}
+let was=stDate(x.day)>stDate(x.today);
+if(!confirm('После перехода дня в АБС (сейчас опердень '+x.day+') — само, без вопросов, ОДИН раз, за '+x.day+':\n\n'+mnAutoList(o)+'\nПополнение филиалов само не проводится. Страницу не закрывайте; компьютер можно заблокировать, но не в сон.'+(was?'\n\nВНИМАНИЕ: переход уже был (опердень '+x.day+' позже сегодняшнего '+x.today+') — сработает только после СЛЕДУЮЩЕГО перехода. Отчёты за сегодня — кнопкой «Создать отчёты».':''))){b.checked=false;mnAutoInfo('');return}
+mnAutoSet({base:x.day,opts:o,seen:0});mnAutoInfo('Жду перехода дня: опердень '+x.day+', проверено в '+hm())}
+async function mnAutoTick(){let a=mnAutoGet();if(!a||window.__mnBusy)return;let x;
+try{x=await api('/api/opday-check',{base:a.base})}catch(e){mnAutoInfo('Жду перехода дня (опердень '+a.base+'). В '+hm()+' АБС не ответила — проверю через минуту');return}
+if(!mnAutoGet())return;if(x.day===a.base){if(a.seen){a.seen=0;mnAutoSet(a)}mnAutoInfo('Жду перехода дня: опердень '+a.base+', проверено в '+hm());return}
+if(!a.seen){a.seen=1;mnAutoSet(a);mnAutoInfo('Опердень сменился: '+a.base+' → '+x.day+'. Через минуту проверю ещё раз и запущу');return}
+mnAutoSet(null);window.__mnBusy=1;mnAutoInfo('Переход дня '+a.base+' → '+x.day+' — в '+hm()+' создаю отчёты (результат ниже)…','ok');
+try{showTab('main');await mainInit();await mainRun({day:a.base,opts:a.opts});mnAutoInfo('Сработало после перехода '+a.base+' → '+x.day+' в '+hm()+' (результат ниже). Галочка снята — на следующий день включите снова','ok')}
+catch(e){mnAutoInfo('После перехода '+a.base+' → '+x.day+' в '+hm()+': '+e.message,'error')}finally{window.__mnBusy=0}}
+(()=>{let a=mnAutoGet(),m=null;try{m=JSON.parse(localStorage.getItem('mn_auto_msg')||'null')}catch(e){}document.getElementById('mn_auto').checked=!!a;if(m)mnAutoInfo(m[0],m[1])})();setInterval(mnAutoTick,60000);async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
 let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost'){if(++lost>=20)throw Error('Задание пропало из папки — проверьте «Статусы на портале»');continue}lost=0;
 let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(quiet){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
@@ -2670,6 +2711,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
                     form = service.with_relogin(lambda: service.require_client().transaction_form())
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}
+                elif path == "/api/opday-check":  # «После перехода дня»: опердень новым входом (раз в минуту)
+                    payload = service.opday_check(str(data.get("base", "")))
                 elif path == "/api/topup-saved":
                     payload = {"saved": service.topup_saved()}
                 elif path == "/api/topup-cashiers":
