@@ -83,10 +83,22 @@ def outgoing_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda t: int(t.get("PaymentID") or 0))
 
 
+def _key(name: str) -> str:
+    return " ".join(re.sub(r"[\"«»'“”]", " ", name).split()).casefold()
+
+
 def is_bank(t: dict[str, Any]) -> bool:
     """Отправитель — сам банк (любое написание «ЗАО АКБ ТОЛУБАЙ», с кавычками или без)."""
-    key = lambda s: " ".join(re.sub(r"[\"«»'“”]", " ", s).split()).casefold()  # noqa: E731
-    return key(str(t.get("SenderFullName") or "")) == key(OFFICE)
+    return _key(str(t.get("SenderFullName") or "")) == _key(OFFICE)
+
+
+# Отправители, которые приносят платёжки сами, — их не печатаем (в таблице и книге остаются). 16.10.2026:
+# «Представительство ФГУП МИА Россия сегодня в КР г. Бишкек».
+NO_PRINT = ("миа россия",)
+
+
+def brings_own(t: dict[str, Any]) -> bool:
+    return any(part in _key(str(t.get("SenderFullName") or "")) for part in NO_PRINT)
 
 
 def describe(t: dict[str, Any], biks: dict[str, str]) -> dict[str, Any]:
@@ -97,6 +109,7 @@ def describe(t: dict[str, Any], biks: dict[str, str]) -> dict[str, Any]:
         "receiver": str(t.get("ReceiverFullName") or "").strip(), "receiver_account": str(t.get("ReceiverAccountNo") or "").strip(),
         "bik": bik, "amount": t.get("TransferSumm"), "status": str(t.get("OperationStatus") or "").strip(),
         "comment": str(t.get("PaymentComment") or "").strip(), "flag": (biks[bik] or "в перечне") if bik in biks else None,
+        "no_print": brings_own(t),
     }
 
 
@@ -112,8 +125,10 @@ def print_payments(client: Any, day_text: str, ids: list[int], printer: str, pre
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     wanted = {int(i) for i in ids}
     rows = [t for t in outgoing_clearing(client.list_clearing_gross(day)) if int(t["PaymentID"]) in wanted]
+    own = [t for t in rows if brings_own(t)]
+    rows = [t for t in rows if not brings_own(t)]
     if not rows:
-        raise ValueError("Не выбрано ни одной платёжки")
+        raise ValueError("Нечего печатать: " + ("эти платёжки отправитель приносит сам" if own else "не выбрано ни одной"))
     work = Path(tempfile.mkdtemp(prefix="tolubay-proplaty-"))
     try:
         def pdf(t: dict[str, Any]) -> Any:
@@ -142,6 +157,6 @@ def print_payments(client: Any, day_text: str, ids: list[int], printer: str, pre
             shutil.copyfile(combined, preview)
         else:
             print_pdf(combined, printer, work)
-        return {"pages": pages, "payments": len(jobs), "notes": notes}
+        return {"pages": pages, "payments": len(jobs), "notes": notes, "own": len(own)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
