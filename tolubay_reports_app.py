@@ -308,6 +308,95 @@ def auto_update(presence: "Presence") -> None:
         os._exit(0)
 
 
+class MnAuto:
+    """«После перехода дня» на «Главном» (16.10.2026). Состояние — в файле этого ПК (не в папке приложения на R:, она общая):
+    {"base", "opts", "seen", "msg"} — ждём; {"fire": {...}, "msg"} — переход был, страница заберёт задание ОДИН раз.
+    Пока что-то есть — приложение не закрывается вместе со страницей; проверка — само приложение, раз в минуту, с 17:00."""
+
+    FROM_HOUR = 17  # по часам этого ПК; после полуночи (день позже base) — проверяем в любое время
+
+    def __init__(self) -> None:
+        self.path = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "Tolubay" / "mn-auto.json"
+        self.lock = threading.Lock()
+        self.opened = 0.0  # когда последний раз открывали страницу сами
+        self.enabled = False  # main(): только основное приложение
+
+    def get(self) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) and (value.get("base") or value.get("fire")) else None
+        except (OSError, ValueError):
+            return None
+
+    def put(self, state: dict[str, Any] | None) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    def msg(self, text: str, cls: str = "note") -> None:
+        with self.lock:
+            state = self.get()
+            if state:
+                state["msg"] = [text, cls]
+                self.put(state)
+
+    def claim(self) -> dict[str, Any] | None:
+        """Страница забирает сработавшее задание — один раз: после этого файла нет."""
+        with self.lock:
+            state = self.get()
+            if not state or not state.get("fire"):
+                return None
+            self.put(None)
+            return state["fire"]
+
+    def tick(self, service: "ReportService", presence: "Presence", url: str) -> None:
+        state = self.get()
+        hm = f"{datetime.now():%H:%M}"
+        if state and state.get("fire"):  # страница не открыта — открыть (повтор через 10 мин, если так и не пришла)
+            if time.monotonic() - presence.last_ping > 70 and time.monotonic() - self.opened > 600:
+                self.opened = time.monotonic()
+                webbrowser.open(url)
+            return
+        if not state:
+            return
+        base = str(state["base"])
+        now = datetime.now()
+        if now.hour < self.FROM_HOUR and now.date() <= datetime.strptime(base, "%d.%m.%Y").date():
+            self.msg(f"Жду перехода дня: опердень {base}. Проверять начну в {self.FROM_HOUR}:00")
+            return
+        try:
+            day = service.opday_check(base)["day"]
+        except Exception:  # noqa: BLE001 — АБС вечером бывает недоступна
+            self.msg(f"Жду перехода дня (опердень {base}). В {hm} АБС не ответила — проверю через минуту")
+            return
+        with self.lock:
+            state = self.get()
+            if not state or state.get("fire") or state.get("base") != base:
+                return  # пока проверяли — выключили или включили заново
+            if day == base:
+                state.update(seen=0, msg=[f"Жду перехода дня: опердень {base}, проверено в {hm}", "note"])
+            elif not state.get("seen"):
+                state.update(seen=1, msg=[f"Опердень сменился: {base} → {day}. Через минуту проверю ещё раз и запущу", "note"])
+            else:
+                state = {"fire": {"day": base, "new": day, "opts": state.get("opts") or {}},
+                         "msg": [f"Переход дня {base} → {day} в {hm} — открываю страницу, создаю отчёты…", "ok"]}
+            self.put(state)
+        if state.get("fire"):
+            self.tick(service, presence, url)
+
+    def worker(self, service: "ReportService", presence: "Presence", url: str) -> None:
+        while True:
+            time.sleep(60)
+            try:
+                self.tick(service, presence, url)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{datetime.now():%H:%M:%S}] после перехода: {type(exc).__name__}: {exc}", flush=True)
+
+
+MN_AUTO = MnAuto()
+
+
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
     recovered = False
@@ -2275,7 +2364,7 @@ async function doLogin(e){e.preventDefault();let m=document.getElementById('logi
 if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('main'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
 if(document.body.classList.contains('nbf-only')){setTimeout(()=>showTab('nbforms'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Формы Нацбанка'}
 let __act=Date.now(),__ver=null,__newVer=false;for(const e of ['keydown','mousedown','input','wheel'])addEventListener(e,()=>{__act=Date.now()},true);
-const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).then(r=>r.json()).then(x=>{if(__ver===null)__ver=x.version;else if(x.version!==__ver)__newVer=true}).catch(()=>{});ping();setInterval(ping,20000);
+const ping=()=>fetch('/api/ping',{method:'POST',body:'{}'}).then(r=>r.json()).then(x=>{if(__ver===null)__ver=x.version;else if(x.version!==__ver)__newVer=true;mnAutoShow(x.mn_auto)}).catch(()=>{});ping();setInterval(ping,20000);
 setInterval(()=>{if(__newVer&&!window.__mnBusy&&Date.now()-__act>60000&&!document.querySelector('.modal:not(.hidden)'))location.reload()},5000);addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye','{}'));
 (async()=>{try{let s=await api('/api/status');window.__login=s.login;if(s.connected){absUser(s.login);setTimeout(preload,300)}else showLogin(s.message)}catch(e){}})()
 // Вкладки подгружаются заранее, по очереди, пока человек смотрит на страницу: открыл вкладку — всё уже на месте
@@ -2333,28 +2422,26 @@ if(doA){if(acc.error)mainLog('Выписка доходов','error',acc.error);
 info.className='ok';info.textContent='Готово'}
 // «После перехода дня» (16.10.2026): раз в минуту — опердень АБС новым входом; другой две проверки подряд — «Создать отчёты»
 // без вопросов и без пополнения, ОДИН раз: отметка стирается ДО запуска (повторного запуска/петли нет). Настройка — в localStorage
-function mnAutoGet(){try{return JSON.parse(localStorage.getItem('mn_auto')||'null')}catch(e){return null}}
-function mnAutoSet(x){try{if(x)localStorage.setItem('mn_auto',JSON.stringify(x));else localStorage.removeItem('mn_auto')}catch(e){}document.getElementById('mn_auto').checked=!!x}
 function mnAutoInfo(t,c='note'){let e=document.getElementById('mn_auto_info');e.className=c;e.textContent=t;try{localStorage.setItem('mn_auto_msg',JSON.stringify([t,c]))}catch(err){}}
 const hm=()=>new Date().toTimeString().slice(0,5);
 const MN_OPTS=['mn_passive','mn_passive_print','mn_st','mn_st_print','mn_nbkr','mn_acc'];
 function mnAutoOpts(){let o={tpl:v('mn_st_tpl')};for(const k of MN_OPTS)o[k]=document.getElementById(k).checked;return o}
 function mnAutoApply(o){for(const k of MN_OPTS)document.getElementById(k).checked=!!o[k];let s=document.getElementById('mn_st_tpl');if(o.tpl&&![...s.options].some(x=>x.value===o.tpl))s.add(new Option(o.tpl,o.tpl));s.value=o.tpl}
 function mnAutoList(o){return (o.mn_passive?'• Пассив'+(o.mn_passive_print?' — на печать':'')+'\n':'')+(o.mn_st?'• Выписки «'+o.tpl+'»'+(o.mn_st_print?' — на печать':'')+'\n':'')+(o.mn_nbkr?'• РБО — сформировать, подписать и ОТПРАВИТЬ\n':'')+(o.mn_acc?'• Выписка доходов в ALL\n':'')}
-async function mnAutoToggle(){let b=document.getElementById('mn_auto');if(!b.checked){mnAutoSet(null);mnAutoInfo('Выключено');return}
+async function mnAutoToggle(){window.__mnTog=1;try{await mnAutoToggle2()}finally{window.__mnTog=0}}
+async function mnAutoToggle2(){let b=document.getElementById('mn_auto');if(!b.checked){try{await api('/api/mn-auto',{action:'off'});mnAutoInfo('Выключено')}catch(e){b.checked=true;mnAutoInfo(e.message,'error')}return}
 let o=mnAutoOpts();if(!o.mn_passive&&!o.mn_st&&!o.mn_nbkr&&!o.mn_acc){b.checked=false;mnAutoInfo('Сначала отметьте выше, что делать','error');return}if(o.mn_st&&!o.tpl){b.checked=false;mnAutoInfo('Выберите шаблон выписок','error');return}
 mnAutoInfo('Смотрю опердень АБС…');let x;try{x=await api('/api/opday-check',{})}catch(e){b.checked=false;mnAutoInfo(e.message,'error');return}
 let was=stDate(x.day)>stDate(x.today);
-if(!confirm('После перехода дня в АБС (сейчас опердень '+x.day+') — само, без вопросов, ОДИН раз, за '+x.day+':\n\n'+mnAutoList(o)+'\nПополнение филиалов само не проводится. Страницу не закрывайте; компьютер можно заблокировать, но не в сон.'+(was?'\n\nВНИМАНИЕ: переход уже был (опердень '+x.day+' позже сегодняшнего '+x.today+') — сработает только после СЛЕДУЮЩЕГО перехода. Отчёты за сегодня — кнопкой «Создать отчёты».':''))){b.checked=false;mnAutoInfo('');return}
-mnAutoSet({base:x.day,opts:o,seen:0});mnAutoInfo('Жду перехода дня: опердень '+x.day+', проверено в '+hm())}
-async function mnAutoTick(){let a=mnAutoGet();if(!a||window.__mnBusy)return;let x;
-try{x=await api('/api/opday-check',{base:a.base})}catch(e){mnAutoInfo('Жду перехода дня (опердень '+a.base+'). В '+hm()+' АБС не ответила — проверю через минуту');return}
-if(!mnAutoGet())return;if(x.day===a.base){if(a.seen){a.seen=0;mnAutoSet(a)}mnAutoInfo('Жду перехода дня: опердень '+a.base+', проверено в '+hm());return}
-if(!a.seen){a.seen=1;mnAutoSet(a);mnAutoInfo('Опердень сменился: '+a.base+' → '+x.day+'. Через минуту проверю ещё раз и запущу');return}
-mnAutoSet(null);window.__mnBusy=1;mnAutoInfo('Переход дня '+a.base+' → '+x.day+' — в '+hm()+' создаю отчёты (результат ниже)…','ok');
-try{showTab('main');await mainInit();await mainRun({day:a.base,opts:a.opts});mnAutoInfo('Сработало после перехода '+a.base+' → '+x.day+' в '+hm()+' (результат ниже). Галочка снята — на следующий день включите снова','ok')}
-catch(e){mnAutoInfo('После перехода '+a.base+' → '+x.day+' в '+hm()+': '+e.message,'error')}finally{window.__mnBusy=0}}
-(()=>{let a=mnAutoGet(),m=null;try{m=JSON.parse(localStorage.getItem('mn_auto_msg')||'null')}catch(e){}document.getElementById('mn_auto').checked=!!a;if(m)mnAutoInfo(m[0],m[1])})();setInterval(mnAutoTick,60000);async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
+if(!confirm('После перехода дня в АБС (сейчас опердень '+x.day+') — само, без вопросов, ОДИН раз, за '+x.day+':\n\n'+mnAutoList(o)+'\nПроверять начнёт в 17:00 (по часам этого компьютера). Пополнение филиалов само не проводится. Пока галочка включена, приложение не закроется: страницу можно закрыть — после перехода оно откроет её само. Компьютер можно заблокировать, но не в сон.'+(was?'\n\nВНИМАНИЕ: переход уже был (опердень '+x.day+' позже сегодняшнего '+x.today+') — сработает только после СЛЕДУЮЩЕГО перехода. Отчёты за сегодня — кнопкой «Создать отчёты».':''))){b.checked=false;mnAutoInfo('');return}
+let t='Жду перехода дня: опердень '+x.day+(new Date().getHours()<17?'. Проверять начну в 17:00':', проверю через минуту');try{await api('/api/mn-auto',{action:'on',base:x.day,opts:o,msg:t});mnAutoInfo(t)}catch(e){b.checked=false;mnAutoInfo(e.message,'error')}}
+function mnAutoShow(m){if(!m||window.__mnBusy||window.__mnTog)return;document.getElementById('mn_auto').checked=m.on;if(m.on&&m.msg)mnAutoInfo(m.msg[0],m.msg[1]);if(m.fire)mnAutoFire()}
+async function mnAutoFire(){if(window.__mnBusy)return;window.__mnBusy=1;let f=null;try{await new Promise(r=>setTimeout(r,5000));f=(await api('/api/mn-auto',{action:'claim'})).fire}catch(e){}if(!f){window.__mnBusy=0;return}
+document.getElementById('mn_auto').checked=false;mnAutoInfo('Переход дня '+f.day+' → '+f.new+' — в '+hm()+' создаю отчёты (результат ниже)…','ok');
+try{showTab('main');await mainInit();await mainRun({day:f.day,opts:f.opts});mnAutoInfo('Сработало после перехода '+f.day+' → '+f.new+' в '+hm()+' (результат ниже). Галочка снята — на следующий день включите снова','ok')}
+catch(e){mnAutoInfo('После перехода '+f.day+' → '+f.new+' в '+hm()+': '+e.message,'error')}finally{window.__mnBusy=0}}
+(()=>{let m=null;try{m=JSON.parse(localStorage.getItem('mn_auto_msg')||'null')}catch(e){}if(m)mnAutoInfo(m[0],m[1]);
+let a=null;try{a=JSON.parse(localStorage.getItem('mn_auto')||'null');localStorage.removeItem('mn_auto')}catch(e){}if(a&&a.base)api('/api/mn-auto',{action:'on',base:a.base,opts:a.opts,msg:'Жду перехода дня: опердень '+a.base}).catch(()=>{})})();async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
 let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost'){if(++lost>=20)throw Error('Задание пропало из папки — проверьте «Статусы на портале»');continue}lost=0;
 let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(quiet){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
@@ -2532,16 +2619,19 @@ class Presence:
         self.busy = 0  # запросы в работе (формирование отчёта, выбор папки) — не прерываем
         self.keep_alive = False  # ПК подписи: принимает задания Нацбанка — не закрываемся со страницей
         self.version = app_version()  # с какой версией запущены (сравнивает auto_update, видит страница)
+        self.last_ping = 0.0  # когда страница последний раз отозвалась (MnAuto: открыта ли она)
 
     def seen(self, bye: bool = False) -> None:
         with self.lock:
             self.deadline = time.monotonic() + (self.AFTER_BYE if bye else self.SILENCE)
+            self.last_ping = 0.0 if bye else time.monotonic()
 
     def watch(self, server: ThreadingHTTPServer) -> None:
         while True:
             time.sleep(2)
             with self.lock:
-                if self.deadline and not self.busy and not self.keep_alive and time.monotonic() > self.deadline:
+                if self.deadline and not self.busy and not self.keep_alive and time.monotonic() > self.deadline \
+                        and not MN_AUTO.get():  # включена «После перехода дня» — ждём перехода и без страницы
                     break
         print(f"--- страница закрыта, выход {datetime.now():%d.%m.%Y %H:%M:%S}")
         server.shutdown()
@@ -2595,7 +2685,9 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
             path = urlparse(self.path).path
             if path in ("/api/ping", "/api/bye"):
                 presence.seen(bye=path == "/api/bye")
-                self._json(HTTPStatus.OK, {"ok": True, "version": presence.version})
+                state = MN_AUTO.get()
+                self._json(HTTPStatus.OK, {"ok": True, "version": presence.version, "mn_auto": {
+                    "on": bool(state), "fire": bool(state and state.get("fire")), "msg": (state or {}).get("msg")}})
                 return
             with presence.lock:
                 presence.busy += 1
@@ -2713,6 +2805,15 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}
                 elif path == "/api/opday-check":  # «После перехода дня»: опердень новым входом (раз в минуту)
                     payload = service.opday_check(str(data.get("base", "")))
+                elif path == "/api/mn-auto":  # «После перехода дня»: включить/выключить; страница забирает сработавшее
+                    action = str(data.get("action", ""))
+                    if action == "on":
+                        datetime.strptime(str(data.get("base", "")), "%d.%m.%Y")  # опердень — ДД.ММ.ГГГГ
+                        MN_AUTO.put({"base": str(data.get("base", "")), "opts": data.get("opts") or {}, "seen": 0,
+                                     "msg": [str(data.get("msg", "")), "note"]})
+                    elif action == "off":
+                        MN_AUTO.put(None)
+                    payload = {"fire": MN_AUTO.claim() if action == "claim" else None, "state": MN_AUTO.get()}
                 elif path == "/api/topup-saved":
                     payload = {"saved": service.topup_saved()}
                 elif path == "/api/topup-cashiers":
@@ -2834,6 +2935,9 @@ def main() -> None:
                                               "only" if args.nb_forms_only else args.nb_forms)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
     threading.Thread(target=nbkr_worker, args=(presence,), daemon=True).start()  # на ПК подписи — задания Нацбанка
+    if not args.nb_forms_only:  # «После перехода дня» — только у основного приложения (у «Форм Нацбанка» свой порт)
+        MN_AUTO.enabled = True
+        threading.Thread(target=MN_AUTO.worker, args=(service, presence, url), daemon=True).start()
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
     if not args.no_browser:
         webbrowser.open(url)
