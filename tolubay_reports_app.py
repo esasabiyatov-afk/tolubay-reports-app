@@ -284,7 +284,8 @@ def nbkr_ensure_autostart() -> None:
 
 def app_version() -> float:
     """Версия программы = самое позднее время изменения её файлов (выкладка на сервер их обновляет)."""
-    files = [Path(__file__), *(SCRIPT_DIR / "src" / "automation_hub").glob("*.py")]
+    hub = SCRIPT_DIR / "src" / "automation_hub"  # .ps1 тоже: правка одного скрипта печати — тоже новая версия (16.10.2026)
+    files = [Path(__file__), *hub.glob("*.py"), *hub.glob("*.ps1")]
     return max((f.stat().st_mtime for f in files if f.is_file()), default=0.0)
 
 
