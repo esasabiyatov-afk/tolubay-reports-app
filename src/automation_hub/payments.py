@@ -113,9 +113,30 @@ def describe(t: dict[str, Any], biks: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def list_payments(client: Any, day_text: str, biks: dict[str, str]) -> list[dict[str, Any]]:
+def branch_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Исходящий клиринг филиалов (не ГО) — только посмотреть: БИК по перечню и не подтверждённые (статус «Создан»).
+
+    Статусы Создан/Подтверждён/Отправлен (как для итогов филиалов в книге), от старых к новым."""
+    rows = [t for t in items
+            if str(t.get("OfficeName") or "").strip() != OFFICE
+            and str(t.get("PaymentType") or "").strip() == PAYMENT_TYPE
+            and str(t.get("DirectionType") or "").strip().casefold().startswith(DIRECTION.casefold())
+            and str(t.get("OperationStatus") or "").strip().casefold().startswith(STATUSES + ("отправлен",))]
+    return sorted(rows, key=lambda t: int(t.get("PaymentID") or 0))
+
+
+def list_payments(client: Any, day_text: str, biks: dict[str, str]) -> dict[str, list[dict[str, Any]]]:
+    """Платёжки ГО (для печати) и филиалов (только проверка БИК и подтверждения) — из одного журнала."""
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
-    return [describe(t, biks) for t in outgoing_clearing(client.list_clearing_gross(day))]
+    items = client.list_clearing_gross(day)
+    branches = []
+    for t in branch_clearing(items):
+        row = describe(t, biks)
+        office = str(t.get("OfficeName") or "")
+        row["office"] = "Бишкекский" if "бишкек" in office.casefold() else "Толубай-Запад" if "запад" in office.casefold() else office
+        row["unconfirmed"] = row["status"].casefold().startswith("создан")
+        branches.append(row)
+    return {"rows": [describe(t, biks) for t in outgoing_clearing(items)], "branches": branches}
 
 
 def print_payments(client: Any, day_text: str, ids: list[int], printer: str, preview: Path | None = None) -> dict[str, Any]:
