@@ -89,24 +89,26 @@ PDF_TIMEOUT = 90  # секунд; неактивированный Excel мож�
 
 
 def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
-    """Печать листа без открытия книги (просьба заказчика 15.10.2026): копия книги → Excel без окна сохраняет лист
-    в PDF (область печати A1:P111, 1×1 стр. — из листа) → на принтер, как «Выписки». Книга на R: не занимается."""
+    """Печать листа без открытия книги (просьба заказчика 15.10.2026): копия книги → Excel без окна сам печатает лист
+    на принтер с параметрами страницы листа — как «Файл → Печать» в Excel (16.10.2026: через PDF-картинку поля и
+    масштаб выходили другими). Книга на R: не занимается."""
     import shutil
     import subprocess
 
     from .passive_safe import _excel_pids
-    from .statements import print_pdf
+    from .statements import printers
 
+    printer = printer or printers()["default"]
     work = work_dir / f"print-{time.time_ns()}"
     work.mkdir(parents=True)
     try:
-        copy, pdf = work / "book.xlsx", work / f"Пассив {sheet}.pdf"
+        copy = work / "book.xlsx"
         shutil.copy2(book, copy)
         before = _excel_pids()
         try:
             done = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PDF_SCRIPT),
-                 "-Book", str(copy), "-Sheet", sheet, "-Pdf", str(pdf)],
+                 "-Book", str(copy), "-Sheet", sheet, "-Printer", printer],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=PDF_TIMEOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
             )
@@ -115,9 +117,8 @@ def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
                 subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
             raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с (возможно, окно активации Office)") from exc
-        if done.returncode or "OK" not in done.stdout or not pdf.is_file():
-            raise ValueError(f"Excel не подготовил лист к печати: {(done.stderr or done.stdout).strip()[:300]}")
-        print_pdf(pdf, printer, work)
+        if done.returncode or "OK" not in done.stdout:
+            raise ValueError(f"Excel не напечатал лист: {(done.stderr or done.stdout).strip()[:300]}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
