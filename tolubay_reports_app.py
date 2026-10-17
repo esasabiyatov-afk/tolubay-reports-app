@@ -73,7 +73,7 @@ def nbkr_plan(service: "ReportService") -> dict[str, Any]:
     worker = None
     try:
         hb = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
-        worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0)))}
+        worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0))), "nokey": bool(hb.get("nokey"))}
     except (OSError, ValueError):
         pass
     return {"opday": opday.strftime("%d.%m.%Y"), "sign_pc": nbkr_is_sign_pc(), "worker": worker, **plan}
@@ -255,7 +255,7 @@ def nbkr_job(job_id: str) -> dict[str, Any]:
     worker = None
     try:
         hb = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
-        worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0)))}
+        worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0))), "nokey": bool(hb.get("nokey"))}
     except (OSError, ValueError):
         pass
     result = NBKR_QUEUE_DIR / f"{job_id}.result.json"
@@ -404,7 +404,18 @@ def nbkr_worker(presence: "Presence") -> None:
         time.sleep(NBKR_HEARTBEAT)
         try:
             if not nbkr_is_sign_pc():
-                presence.keep_alive = False
+                # ПК подписи (последним отмечался он), а флешки сейчас нет (17.10.2026): отмечаемся «на связи, без
+                # ключа», а не молчим — иначе на других ПК это выглядит как выключенный ПК
+                me = os.environ.get("COMPUTERNAME", "")
+                try:
+                    old = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    old = {}
+                presence.keep_alive = bool(me) and old.get("computer") == me
+                if presence.keep_alive:
+                    hb = NBKR_QUEUE_DIR / "worker.tmp"
+                    hb.write_text(json.dumps({"computer": me, "time": time.time(), "nokey": True}), encoding="utf-8")
+                    os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
                 continue
             presence.keep_alive = True  # ПК подписи: приложение не закрывается вместе со страницей
             NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
@@ -2442,8 +2453,8 @@ try{showTab('main');await mainInit();await mainRun({day:f.day,opts:f.opts});mnAu
 catch(e){mnAutoInfo('После перехода '+f.day+' → '+f.new+' в '+hm()+': '+e.message,'error')}finally{window.__mnBusy=0}}
 (()=>{let m=null;try{m=JSON.parse(localStorage.getItem('mn_auto_msg')||'null')}catch(e){}if(m)mnAutoInfo(m[0],m[1]);
 let a=null;try{a=JSON.parse(localStorage.getItem('mn_auto')||'null');localStorage.removeItem('mn_auto')}catch(e){}if(a&&a.base)api('/api/mn-auto',{action:'on',base:a.base,opts:a.opts,msg:'Жду перехода дня: опердень '+a.base}).catch(()=>{})})();async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
-let w=s.worker,on=w&&w.age<60,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost'){if(++lost>=20)throw Error('Задание пропало из папки — проверьте «Статусы на портале»');continue}lost=0;
-let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+': он не на связи (выключен, спит или приложение не запущено). Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
+let w=s.worker,on=w&&w.age<60&&!w.nokey,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost'){if(++lost>=20)throw Error('Задание пропало из папки — проверьте «Статусы на портале»');continue}lost=0;
+let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+(w&&w.age<60&&w.nokey?': он на связи, но не видит флешку с ключом — вставьте флешку.':': он не на связи (выключен, спит или приложение не запущено).')+' Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(quiet){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
 if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю — отправляются только отчёты за них';return}
 if(!quiet&&!confirm('Сформировать в АБС, подписать и отправить на портал Нацбанка?\n\nЕжедневные: '+(daily.join(', ')||'нет')+'\nЕженедельные: '+(week?week.join(' – '):'нет')+'\n\nПодписываются и отправляются только отчёты за эти даты. Уже отправленные — не повторно'+(document.getElementById('nb_force').checked?'\n\nВНИМАНИЕ: «Сформировать заново» — уже отправленные будут сформированы и отправлены ПОВТОРНО':'')))return;
@@ -2466,7 +2477,7 @@ async function nbUploads(){let e=document.getElementById('nb_up_info');e.classNa
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
-async function nbPlan(){try{let x=await api('/api/nbkr-plan');let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
+async function nbPlan(){try{let x=await api('/api/nbkr-plan');let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60&&!w.nokey)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60&&w.nokey?'ПК подписи '+w.computer+' на связи, но не видит флешку с ключом — вставьте флешку в '+w.computer+' (через 3 мин подхватит сам). Отчёты сформируются, подпись и отправка — когда флешка появится.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
 async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbLoad(){try{let x=await api('/api/nbkr-files');
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">Сформированных отчётов нет — нажмите «Сформировать».</p>';
