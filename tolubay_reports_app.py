@@ -205,6 +205,8 @@ def nbkr_auto(service: "ReportService", daily: list[Any], week: list[Any] | None
 
 NBKR_QUEUE_DIR = APP_DIR / "nbkr-queue"  # <id>.job.json → (ПК подписи берёт) <id>.work.json → <id>.result.json; worker.json — «на связи»
 NBKR_HEARTBEAT = 10  # с: как часто ПК подписи смотрит папку и отмечается
+NBKR_STALL = 15 * 60  # с: фон ПК подписи не отмечался столько (не во время задания) — завис, перезапуск (17.10.2026)
+NBKR_ALIVE = {"sign": False, "job": False, "t": time.monotonic()}
 _sign_pc = {"checked": 0.0, "value": False}
 
 
@@ -295,11 +297,13 @@ def auto_update(presence: "Presence") -> None:
     while True:
         time.sleep(20)
         try:
-            if app_version() == presence.version or presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked():
+            # фон ПК подписи завис вне задания (17.10.2026: OU-RBO молчал с вечера, ожил только от перезапуска) — тоже перезапуск
+            stalled = NBKR_ALIVE["sign"] and not NBKR_ALIVE["job"] and time.monotonic() - NBKR_ALIVE["t"] > NBKR_STALL
+            if presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked() or (not stalled and app_version() == presence.version):
                 continue
         except OSError:
             continue  # сервер недоступен — попробуем позже
-        print(f"--- новая версия, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
+        print(f"--- {'фон ПК подписи завис' if stalled else 'новая версия'}, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
         utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
         argv = [a for a in sys.argv if a not in ("--no-browser", "--restarted")]
         args = " ".join(f'"{a}"' for a in [sys.executable, *utf8, *argv] if a)
@@ -402,8 +406,10 @@ def nbkr_worker(presence: "Presence") -> None:
     recovered = False
     while True:
         time.sleep(NBKR_HEARTBEAT)
+        NBKR_ALIVE["t"] = time.monotonic()
         try:
-            if not nbkr_is_sign_pc():
+            NBKR_ALIVE["sign"] = nbkr_is_sign_pc()
+            if not NBKR_ALIVE["sign"]:
                 # ПК подписи (последним отмечался он), а флешки сейчас нет (17.10.2026): отмечаемся «на связи, без
                 # ключа», а не молчим — иначе на других ПК это выглядит как выключенный ПК
                 me = os.environ.get("COMPUTERNAME", "")
@@ -442,6 +448,7 @@ def nbkr_worker(presence: "Presence") -> None:
                 except OSError:
                     continue
                 info = json.loads(work.read_text(encoding="utf-8"))
+                NBKR_ALIVE["job"] = True
                 try:  # uploads — «Статусы на портале» (только чтение); иначе — подпись и отправка
                     kind = info.get("kind")
                     if kind == "uploads":
@@ -456,6 +463,8 @@ def nbkr_worker(presence: "Presence") -> None:
                                                  bool(info.get("force")))
                 except Exception as exc:  # noqa: BLE001 — ошибку отдаём на страницу заказавшего
                     res = {"error": str(exc), "signed": [], "sent": []}
+                finally:
+                    NBKR_ALIVE.update(job=False, t=time.monotonic())
                 res.update(id=info.get("id"), done=datetime.now().isoformat(timespec="seconds"),
                            computer=os.environ.get("COMPUTERNAME", ""))
                 tmp = work.with_name(work.name.replace(".work.json", ".tmp"))
