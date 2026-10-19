@@ -209,14 +209,25 @@ NBKR_STALL = 15 * 60  # с: фон ПК подписи не отмечался �
 NBKR_ALIVE = {"sign": False, "job": False, "t": time.monotonic()}
 COMPUTER = os.environ.get("COMPUTERNAME", "")
 STARTED = time.time()  # когда запущен этот процесс — в worker.json (видно с любого ПК, давно ли ПК подписи перезапускался)
-_sign_pc = {"checked": 0.0, "value": False}
+_sign_pc = {"checked": 0.0, "value": False, "ever": False}
 
 
 def nbkr_is_sign_pc() -> bool:
     """ПК подписи — тот, где в хранилище «Личное» Windows есть сертификат флешки BNK116001Rep1 с ключом
-    (сначала быстро по реестру, иначе — как ищет подпись, через Windows). Проверка раз в 3 мин."""
-    if time.monotonic() - _sign_pc["checked"] < 180 and _sign_pc["checked"]:
+    (сначала быстро по реестру, иначе — как ищет подпись, через Windows). Проверка раз в 3 мин; на ПК подписи без
+    флешки — раз в 30 с, а пропажу флешки перепроверяем сразу (19.10.2026: OU-RBO 6 мин «без флешки», задание ждало)."""
+    wait = 30 if _sign_pc["ever"] and not _sign_pc["value"] else 180
+    if time.monotonic() - _sign_pc["checked"] < wait and _sign_pc["checked"]:
         return _sign_pc["value"]
+    found = _sign_pc_check()
+    if not found and _sign_pc["value"]:  # только что была — проверка могла сорваться (драйвер занят), ещё раз
+        time.sleep(5)
+        found = _sign_pc_check()
+    _sign_pc.update(checked=time.monotonic(), value=found, ever=_sign_pc["ever"] or found)
+    return found
+
+
+def _sign_pc_check() -> bool:
     found = False
     try:
         import winreg
@@ -236,7 +247,6 @@ def nbkr_is_sign_pc() -> bool:
 
         with tempfile.TemporaryDirectory() as work:
             found = has_signing_cert(Path(work))
-    _sign_pc.update(checked=time.monotonic(), value=found)
     return found
 
 
@@ -446,21 +456,35 @@ MN_AUTO = MnAuto()
 
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
-    recovered, autostart, was = False, None, None
+    recovered, autostart, was, lock = False, None, None, threading.Lock()
 
     def beat(**extra: Any) -> None:
         """worker.json «на связи». Другие ПК в этот миг его читают — замена бывает «Отказано в доступе» (17.10.2026), повторяем."""
-        hb = NBKR_QUEUE_DIR / "worker.tmp"
-        hb.write_text(json.dumps({"computer": COMPUTER, "time": time.time(), "started": STARTED,
-                                  "autostart": autostart, **extra}), encoding="utf-8")
-        for i in range(5):
-            try:
-                os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
-                return
-            except PermissionError:
-                if i == 4:
-                    raise
-                time.sleep(0.5)
+        with lock:
+            hb = NBKR_QUEUE_DIR / "worker.tmp"
+            hb.write_text(json.dumps({"computer": COMPUTER, "time": time.time(), "started": STARTED,
+                                      "autostart": autostart, **extra}), encoding="utf-8")
+            for i in range(5):
+                try:
+                    os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
+                    return
+                except PermissionError:
+                    if i == 4:
+                        raise
+                    time.sleep(0.5)
+
+    def beat_in_job() -> None:
+        """Пока идёт задание (подпись, портал — минуты), основной цикл стоит — отмечаемся отсюда, иначе другие ПК
+        видят «не на связи» (19.10.2026)."""
+        while True:
+            time.sleep(NBKR_HEARTBEAT)
+            if NBKR_ALIVE["job"]:
+                try:
+                    beat(busy=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    threading.Thread(target=beat_in_job, daemon=True).start()
 
     while True:
         time.sleep(NBKR_HEARTBEAT)
@@ -482,6 +506,7 @@ def nbkr_worker(presence: "Presence") -> None:
                 # сорваться, и приложение не должно из-за этого закрыться вместе со страницей (19.10.2026)
                 presence.keep_alive = presence.keep_alive or (bool(COMPUTER) and old.get("computer") == COMPUTER)
                 if presence.keep_alive:
+                    _sign_pc["ever"] = True  # флешку вставят — увидим через 30 с, а не через 3 мин
                     beat(nokey=True)
                 continue
             presence.keep_alive = True  # ПК подписи: приложение не закрывается вместе со страницей
