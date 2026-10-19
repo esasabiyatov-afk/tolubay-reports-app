@@ -207,6 +207,8 @@ NBKR_QUEUE_DIR = APP_DIR / "nbkr-queue"  # <id>.job.json → (ПК подпис�
 NBKR_HEARTBEAT = 10  # с: как часто ПК подписи смотрит папку и отмечается
 NBKR_STALL = 15 * 60  # с: фон ПК подписи не отмечался столько (не во время задания) — завис, перезапуск (17.10.2026)
 NBKR_ALIVE = {"sign": False, "job": False, "t": time.monotonic()}
+COMPUTER = os.environ.get("COMPUTERNAME", "")
+STARTED = time.time()  # когда запущен этот процесс — в worker.json (видно с любого ПК, давно ли ПК подписи перезапускался)
 _sign_pc = {"checked": 0.0, "value": False}
 
 
@@ -270,18 +272,59 @@ def nbkr_job(job_id: str) -> dict[str, Any]:
     return {"state": "lost", "worker": worker}
 
 
-def nbkr_ensure_autostart() -> None:
-    """ПК подписи: ярлык START.bat в автозагрузке Windows (по просьбе заказчика 10.10.2026) — один раз, если нет."""
+def unc_path(path: Path) -> Path:
+    """R:\\... → \\\\сервер\\папка\\...: при входе в Windows сетевой диск R: подключается не сразу, а путь по имени сервера — сразу."""
+    drive = path.drive
+    if len(drive) == 2 and drive[1] == ":":
+        try:
+            import ctypes
+
+            buf, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+            if ctypes.windll.mpr.WNetGetConnectionW(drive, buf, ctypes.byref(size)) == 0 and buf.value:
+                return Path(buf.value + str(path)[2:])
+        except (OSError, AttributeError):
+            pass
+    return path
+
+
+NBKR_AUTOSTART_MARK = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "Tolubay" / "autostart-2"
+
+
+def nbkr_ensure_autostart() -> bool:
+    """ПК подписи: ярлык в автозагрузке Windows (по просьбе заказчика 10.10.2026). С 19.10.2026 ярлык не START.bat
+    (тот при входе не находил R: — сеть ещё не поднялась — и молча не запускался, OU-RBO заводили руками), а
+    autostart.bat в папке этого ПК: до 10 мин ждёт сервер по пути \\\\сервер\\..., потом запускает приложение без
+    страницы. (Скрытый PowerShell с закодированной командой антивирус не пускает — «Отказано в доступе».)
+    Старый ярлык заменяется один раз (отметка autostart-2 в папке этого ПК). Возвращает: ярлык на месте."""
     startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    link, start = startup / "Tolubay.lnk", APP_DIR.parent / "START.bat"
-    if link.exists() or not start.is_file() or not startup.is_dir():
-        return
-    script = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:TB_LINK);$s.TargetPath=$env:TB_START;"
-              "$s.WorkingDirectory=Split-Path $env:TB_START;$s.WindowStyle=7;$s.Save()")
-    subprocess.run(["powershell", "-NoProfile", "-Command", script], timeout=60, capture_output=True,
-                   env={**os.environ, "TB_LINK": str(link), "TB_START": str(start)},
+    link, app = startup / "Tolubay.lnk", unc_path(APP_DIR)
+    pythonw = app.parent / "runtime" / "pythonw.exe"
+    if not startup.is_dir() or not pythonw.is_file():
+        return link.exists()
+    if link.exists() and NBKR_AUTOSTART_MARK.is_file():
+        return True
+    import ctypes
+
+    bat = NBKR_AUTOSTART_MARK.with_name("autostart.bat")
+    bat.parent.mkdir(parents=True, exist_ok=True)
+    flags = " --passive-only" if "--passive-only" in sys.argv else ""
+    oem = ctypes.windll.kernel32.GetOEMCP()
+    bat.write_text("\n".join([  # cmd читает .bat в OEM-кодировке (cp866) — иначе русские буквы пути испортятся
+        "@echo off", f"chcp {oem} >nul", f'set "APP={app}"', "set /a N=0", ":wait",
+        'if exist "%APP%\\tolubay_reports_app.py" goto run', "set /a N+=1", "if %N% geq 60 goto run",
+        "ping -n 11 127.0.0.1 >nul", "goto wait", ":run",
+        f'start "" "%APP%\\..\\runtime\\pythonw.exe" -X utf8 "%APP%\\tolubay_reports_app.py" --insecure{flags} --no-browser',
+        ""]), encoding=f"cp{oem}")
+    make = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:TB_LINK);$s.TargetPath=$env:TB_BAT;"
+            "$s.WorkingDirectory=Split-Path $env:TB_BAT;$s.WindowStyle=7;$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", make], timeout=60, capture_output=True,
+                   env={**os.environ, "TB_LINK": str(link), "TB_BAT": str(bat)},
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    print(f"[Нацбанк] автозагрузка: {'ярлык создан' if link.exists() else 'ярлык НЕ создан'} {link}", flush=True)
+    if link.exists():
+        NBKR_AUTOSTART_MARK.parent.mkdir(parents=True, exist_ok=True)
+        NBKR_AUTOSTART_MARK.write_text(f"{datetime.now():%d.%m.%Y %H:%M:%S} {app}", encoding="utf-8")
+    print(f"[Нацбанк] {COMPUTER}: автозагрузка — {'ярлык записан' if link.exists() else 'ярлык НЕ записан'} {link}", flush=True)
+    return link.exists()
 
 
 def app_version() -> float:
@@ -303,7 +346,7 @@ def auto_update(presence: "Presence") -> None:
                 continue
         except OSError:
             continue  # сервер недоступен — попробуем позже
-        print(f"--- {'фон ПК подписи завис' if stalled else 'новая версия'}, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
+        print(f"--- {'фон ПК подписи завис' if stalled else 'новая версия'}, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S} {COMPUTER}", flush=True)
         utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
         argv = [a for a in sys.argv if a not in ("--no-browser", "--restarted")]
         args = " ".join(f'"{a}"' for a in [sys.executable, *utf8, *argv] if a)
@@ -403,39 +446,55 @@ MN_AUTO = MnAuto()
 
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
-    recovered = False
+    recovered, autostart, was = False, None, None
+
+    def beat(**extra: Any) -> None:
+        """worker.json «на связи». Другие ПК в этот миг его читают — замена бывает «Отказано в доступе» (17.10.2026), повторяем."""
+        hb = NBKR_QUEUE_DIR / "worker.tmp"
+        hb.write_text(json.dumps({"computer": COMPUTER, "time": time.time(), "started": STARTED,
+                                  "autostart": autostart, **extra}), encoding="utf-8")
+        for i in range(5):
+            try:
+                os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
+                return
+            except PermissionError:
+                if i == 4:
+                    raise
+                time.sleep(0.5)
+
     while True:
         time.sleep(NBKR_HEARTBEAT)
         NBKR_ALIVE["t"] = time.monotonic()
         try:
             NBKR_ALIVE["sign"] = nbkr_is_sign_pc()
+            if was is not None and NBKR_ALIVE["sign"] != was:  # в app.log видно, когда флешку вынули/вставили
+                print(f"[Нацбанк] {COMPUTER}: {'флешка с ключом есть' if NBKR_ALIVE['sign'] else 'флешки с ключом нет'} "
+                      f"{datetime.now():%d.%m.%Y %H:%M:%S}", flush=True)
+            was = NBKR_ALIVE["sign"]
             if not NBKR_ALIVE["sign"]:
                 # ПК подписи (последним отмечался он), а флешки сейчас нет (17.10.2026): отмечаемся «на связи, без
                 # ключа», а не молчим — иначе на других ПК это выглядит как выключенный ПК
-                me = os.environ.get("COMPUTERNAME", "")
                 try:
                     old = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     old = {}
-                presence.keep_alive = bool(me) and old.get("computer") == me
+                # раз был ПК подписи — так и остаётся до выхода: проверка флешки или чтение worker.json может
+                # сорваться, и приложение не должно из-за этого закрыться вместе со страницей (19.10.2026)
+                presence.keep_alive = presence.keep_alive or (bool(COMPUTER) and old.get("computer") == COMPUTER)
                 if presence.keep_alive:
-                    hb = NBKR_QUEUE_DIR / "worker.tmp"
-                    hb.write_text(json.dumps({"computer": me, "time": time.time(), "nokey": True}), encoding="utf-8")
-                    os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
+                    beat(nokey=True)
                 continue
             presence.keep_alive = True  # ПК подписи: приложение не закрывается вместе со страницей
             NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
             if not recovered:  # задания, прерванные выключением/перезапуском, — снова в очередь
                 try:
-                    nbkr_ensure_autostart()
+                    autostart = nbkr_ensure_autostart()
                 except Exception as exc:  # noqa: BLE001
                     print(f"[Нацбанк] автозагрузка: {exc}", flush=True)
                 for w in NBKR_QUEUE_DIR.glob("*.work.json"):
                     os.replace(w, w.with_name(w.name.replace(".work.json", ".job.json")))
                 recovered = True
-            hb = NBKR_QUEUE_DIR / "worker.tmp"
-            hb.write_text(json.dumps({"computer": os.environ.get("COMPUTERNAME", ""), "time": time.time()}), encoding="utf-8")
-            os.replace(hb, NBKR_QUEUE_DIR / "worker.json")
+            beat()
             for old in NBKR_QUEUE_DIR.glob("*.result.json"):  # результаты храним 2 дня
                 if time.time() - old.stat().st_mtime > 2 * 86400:
                     old.unlink(missing_ok=True)
@@ -2653,7 +2712,7 @@ class Presence:
                 if self.deadline and not self.busy and not self.keep_alive and time.monotonic() > self.deadline \
                         and not MN_AUTO.get():  # включена «После перехода дня» — ждём перехода и без страницы
                     break
-        print(f"--- страница закрыта, выход {datetime.now():%d.%m.%Y %H:%M:%S}")
+        print(f"--- страница закрыта, выход {datetime.now():%d.%m.%Y %H:%M:%S} {COMPUTER}")
         server.shutdown()
 
 
@@ -2935,7 +2994,7 @@ def main() -> None:
         log = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115 — открыт на всё время работы
         sys.stdout = sys.stderr = log
         faulthandler.enable(file=log)  # если процесс упадёт в нативной библиотеке — след останется в app.log
-        print(f"--- запуск {datetime.now():%d.%m.%Y %H:%M:%S}")
+        print(f"--- запуск {datetime.now():%d.%m.%Y %H:%M:%S} {COMPUTER}")
     try:
         ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт
         server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
