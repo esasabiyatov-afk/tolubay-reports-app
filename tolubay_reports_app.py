@@ -357,7 +357,7 @@ def auto_update(presence: "Presence") -> None:
         try:
             # фон ПК подписи завис вне задания (17.10.2026: OU-RBO молчал с вечера, ожил только от перезапуска) — тоже перезапуск
             stalled = NBKR_ALIVE["sign"] and not NBKR_ALIVE["job"] and time.monotonic() - NBKR_ALIVE["t"] > NBKR_STALL
-            if presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked() or (not stalled and app_version() == presence.version):
+            if presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked() or TOPUP_LATER or (not stalled and app_version() == presence.version):
                 continue
         except OSError:
             continue  # сервер недоступен — попробуем позже
@@ -432,6 +432,7 @@ class MnAuto:
         except Exception:  # noqa: BLE001 — АБС вечером бывает недоступна
             self.msg(f"Жду перехода дня (опердень {base}). В {hm} АБС не ответила — проверю через минуту")
             return
+        pending = None
         with self.lock:
             state = self.get()
             if not state or state.get("fire") or state.get("base") != base:
@@ -441,9 +442,20 @@ class MnAuto:
             elif not state.get("seen"):
                 state.update(seen=1, msg=[f"Опердень сменился: {base} → {day}. Через минуту проверю ещё раз и запущу", "note"])
             else:
-                state = {"fire": {"day": base, "new": day, "opts": state.get("opts") or {}},
-                         "msg": [f"Переход дня {base} → {day} в {hm} — открываю страницу, создаю отчёты…", "ok"]}
+                fire = {"day": base, "new": day, "opts": state.get("opts") or {}}
+                opened = [f"Переход дня {base} → {day} в {hm} — открываю страницу, создаю отчёты…", "ok"]
+                if state.get("topup"):
+                    pending = fire
+                    state["msg"] = [f"Переход дня {base} → {day} в {hm} — провожу пополнение…", "ok"]
+                else:
+                    state = {"fire": fire, "msg": opened}
             self.put(state)
+        if pending:  # пополнение (19.10.2026) — само приложение, до страницы: пароль только в его памяти
+            pending["topup"] = service.topup_later_run(base) or {
+                "error": "Пополнение НЕ проведено: приложение перезапускалось, а пароль нигде не хранится — проведите вручную"}
+            state = {"fire": pending, "msg": opened}
+            with self.lock:
+                self.put(state)
         if state.get("fire"):
             self.tick(service, presence, url)
 
@@ -457,6 +469,9 @@ class MnAuto:
 
 
 MN_AUTO = MnAuto()
+# Пополнение «после перехода дня» (19.10.2026, просьба заказчика): суммы, подпись проверки, логин и пароль проводящего —
+# ТОЛЬКО в памяти этого процесса до проведения (на диск не пишем); пока есть — приложение не перезапускается само.
+TOPUP_LATER: dict[str, Any] = {}
 
 
 def nbkr_worker(presence: "Presence") -> None:
@@ -1835,16 +1850,25 @@ class ReportService:
                 for r in rows]
 
     def topup_post(self, kind: str, items: list[dict[str, Any]], signature: list[str], print_orders: bool,
-                   printer: str, login: str, password: str, repeat: bool = False) -> dict[str, Any]:
+                   printer: str, login: str, password: str, repeat: bool = False, later_base: str = "") -> dict[str, Any]:
         """ЗАПИСЬ в АБС по кнопке «Провести» — под личной учёткой (вход каждый раз, ничего не запоминаем).
         По одной проводке, после каждой — сверка с опердневником и ордер. На первой ошибке останавливается.
-        Повторов нет: при сомнении — «проверьте опердневник»."""
+        Повторов нет: при сомнении — «проверьте опердневник».
+        later_base — «после перехода дня»: опердень уже не later_base, подпись — без дня и числа повторов,
+        таких проводок в новом опердне быть не должно."""
         if not self.topup_lock.acquire(blocking=False):
             raise ValueError("Проводки уже проводятся — дождитесь окончания")
         try:
             client = self._personal_client(login, password)
             day, form, rows = self._topup_build(client, kind, items)
-            if self._topup_signature(day, rows) != list(signature):
+            if later_base:
+                if day == later_base:
+                    raise ValueError(f"Опердень АБС всё ещё {day} — ничего не проведено")
+                if self._topup_later_signature(day, rows) != list(signature):
+                    raise ValueError("Суммы, кассир или счета не совпали с подтверждёнными — ничего не проведено")
+                if any(r["duplicates"] for r in rows):
+                    raise ValueError(f"В опердне {day} такие проводки уже есть — ничего не проведено, проверьте опердневник")
+            elif self._topup_signature(day, rows) != list(signature):
                 raise ValueError("После проверки что-то поменялось (суммы, кассир или опердень) — нажмите «Проверить» ещё раз")
             if any(r["duplicates"] for r in rows) and not repeat:  # повтор — только с галочкой «повторное пополнение»
                 raise ValueError("Такие проводки уже есть в опердне — если это повторное пополнение, отметьте галочку и проводите")
@@ -1903,6 +1927,47 @@ class ReportService:
             return {"day": day, "results": done, "order": order, "saved": self.topup_saved()}
         finally:
             self.topup_lock.release()
+
+    def _topup_later_signature(self, day: str, rows: list[dict[str, Any]]) -> list[str]:
+        """Подпись без дня и числа таких проводок: после перехода опердень другой."""
+        return [s.split("|", 1)[1].rsplit("|", 1)[0] for s in self._topup_signature(day, rows)]
+
+    def topup_later_set(self, kind: str, items: list[dict[str, Any]], signature: list[str], print_orders: bool,
+                        printer: str, login: str, password: str, base: str) -> dict[str, Any]:
+        """«После перехода дня» с пополнением (19.10.2026): вход проверяем СЕЙЧАС (личная учётка), запоминаем в памяти
+        процесса; проведёт MnAuto после перехода (topup_later_run). Сейчас в АБС ничего не пишется."""
+        TOPUP_LATER.clear()
+        client = self._personal_client(login, password)
+        day, _form, rows = self._topup_build(client, kind, items)
+        if day != base:
+            raise ValueError(f"Опердень АБС уже {day} — проведите пополнение сейчас, кнопкой «Провести»")
+        if self._topup_signature(day, rows) != list(signature):
+            raise ValueError("После проверки что-то поменялось — снимите галочку и включите снова")
+        TOPUP_LATER.update(kind=kind, items=items, signature=self._topup_later_signature(day, rows), print=print_orders,
+                           printer=printer, login=login, password=password, base=base)
+        return {"n": len(rows)}
+
+    def topup_later_run(self, base: str) -> dict[str, Any] | None:
+        """Проводит запомненное пополнение ОДИН раз (пароль стирается сразу). None — запомненного нет."""
+        if not TOPUP_LATER:
+            return None
+        job = dict(TOPUP_LATER)
+        TOPUP_LATER.clear()
+        result: dict[str, Any] = {"kind": job["kind"], "printer": job["printer"]}
+        try:
+            if job["base"] != base:
+                raise ValueError("Пополнение было для другого опердня — ничего не проведено")
+            result.update(self.topup_post(job["kind"], job["items"], job["signature"], job["print"], job["printer"],
+                                          job["login"], job["password"], later_base=base))
+        except AuthenticationError:
+            result["error"] = "Сессия АБС оборвалась во время проведения — проверьте опердневник, что успело провестись"
+        except Exception as exc:  # noqa: BLE001 — отчёты после перехода всё равно делаем
+            result["error"] = f"Пополнение: {exc}"
+        finally:
+            job.clear()
+        print(f"[{datetime.now():%H:%M:%S}] после перехода: пополнение — "
+              f"{result.get('error') or sum(1 for r in result.get('results', []) if r.get('ok'))} {COMPUTER}", flush=True)
+        return result
 
     def topup_print(self, day: str, positions: list[Any], kind: str, printer: str) -> dict[str, Any]:
         """Повторная печать ордеров уже проведённых проводок (по номеру проводки)."""
@@ -2515,8 +2580,8 @@ function mainLog(name,state,text){let tb=document.getElementById('mn_log'),id='m
 function mainOut(id){let e=document.getElementById(id);return {ok:!e.classList.contains('error'),text:e.textContent}}
 async function mainRun(auto){if(auto)mnAutoApply(auto.opts);let doP=document.getElementById('mn_passive').checked,doS=document.getElementById('mn_st').checked,doN=document.getElementById('mn_nbkr').checked,tpl=v('mn_st_tpl'),pr=document.getElementById('mn_st_print').checked,info=document.getElementById('mn_info');
 let doT=!auto&&tpBody().branches.some(b=>Object.keys(b.amounts).length),doA=document.getElementById('mn_acc').checked,acc=null;info.className='note';
-if(!doT&&!doP&&!doS&&!doN&&!doA)return;if(doA){try{acc=await api('/api/accstmt-state',{})}catch(e){acc={error:e.message}}}if(doS&&!tpl){info.className='error';info.textContent='Выберите шаблон выписок';return}
-document.getElementById('mn_log').innerHTML='';let tp=null,tpErr='';
+if(!doT&&!doP&&!doS&&!doN&&!doA&&!(auto&&auto.topup))return;if(doA){try{acc=await api('/api/accstmt-state',{})}catch(e){acc={error:e.message}}}if(doS&&!tpl){info.className='error';info.textContent='Выберите шаблон выписок';return}
+document.getElementById('mn_log').innerHTML='';let tp=null,tpErr='';if(auto&&auto.topup)mnTopupShow(auto.topup);
 if(doT){info.textContent='Проверяю проводки…';await tpPreview();tp=window.__tpPrev;if(!tp){tpErr=document.getElementById('tp_info').textContent||'проводки не прошли проверку'}}
 info.textContent='Смотрю, что не отправлено в Нацбанк…';let nbHas=doN?await mainNbPlan():false;info.textContent='';
 let K={ok:'о/к',ks:'к/с'}[v('tp_kind')];
@@ -2534,20 +2599,24 @@ info.className='ok';info.textContent='Готово'}
 function mnAutoInfo(t,c='note'){let e=document.getElementById('mn_auto_info');e.className=c;e.textContent=t;try{localStorage.setItem('mn_auto_msg',JSON.stringify([t,c]))}catch(err){}}
 const hm=()=>new Date().toTimeString().slice(0,5);
 const MN_OPTS=['mn_passive','mn_passive_print','mn_st','mn_st_print','mn_nbkr','mn_acc'];
+function mnTopupShow(t){if(t.kind)document.getElementById('tp_kind').value=t.kind;if(t.error||!t.results){let m=t.error||'нет ответа';mainLog('Пополнение','error',m);tpInfo(m,'error');return}tpShowResults(t,t.printer||'');let ok=t.results.filter(r=>r.ok).length,bad=t.results.find(r=>r.error);mainLog('Пополнение',bad?'error':'ok','проведено датой '+t.day+': '+ok+' пров.'+(bad?' Остановлено: '+bad.error:''))}
 function mnAutoOpts(){let o={tpl:v('mn_st_tpl')};for(const k of MN_OPTS)o[k]=document.getElementById(k).checked;return o}
 function mnAutoApply(o){for(const k of MN_OPTS)document.getElementById(k).checked=!!o[k];let s=document.getElementById('mn_st_tpl');if(o.tpl&&![...s.options].some(x=>x.value===o.tpl))s.add(new Option(o.tpl,o.tpl));s.value=o.tpl}
 function mnAutoList(o){return (o.mn_passive?'• Пассив'+(o.mn_passive_print?' — на печать':'')+'\n':'')+(o.mn_st?'• Выписки «'+o.tpl+'»'+(o.mn_st_print?' — на печать':'')+'\n':'')+(o.mn_nbkr?'• РБО — сформировать, подписать и ОТПРАВИТЬ\n':'')+(o.mn_acc?'• Выписка доходов в ALL\n':'')}
 async function mnAutoToggle(){window.__mnTog=1;try{await mnAutoToggle2()}finally{window.__mnTog=0}}
 async function mnAutoToggle2(){let b=document.getElementById('mn_auto');if(!b.checked){try{await api('/api/mn-auto',{action:'off'});mnAutoInfo('Выключено')}catch(e){b.checked=true;mnAutoInfo(e.message,'error')}return}
-let o=mnAutoOpts();if(!o.mn_passive&&!o.mn_st&&!o.mn_nbkr&&!o.mn_acc){b.checked=false;mnAutoInfo('Сначала отметьте выше, что делать','error');return}if(o.mn_st&&!o.tpl){b.checked=false;mnAutoInfo('Выберите шаблон выписок','error');return}
+let o=mnAutoOpts(),hasT=tpBody().branches.some(r=>Object.keys(r.amounts).length);if(!o.mn_passive&&!o.mn_st&&!o.mn_nbkr&&!o.mn_acc&&!hasT){b.checked=false;mnAutoInfo('Сначала отметьте выше, что делать','error');return}if(o.mn_st&&!o.tpl){b.checked=false;mnAutoInfo('Выберите шаблон выписок','error');return}
 mnAutoInfo('Смотрю опердень АБС…');let x;try{x=await api('/api/opday-check',{})}catch(e){b.checked=false;mnAutoInfo(e.message,'error');return}
-let was=stDate(x.day)>stDate(x.today);
-if(!confirm('После перехода дня в АБС (сейчас опердень '+x.day+') — само, без вопросов, ОДИН раз, за '+x.day+':\n\n'+mnAutoList(o)+'\nПроверять начнёт в 17:00 (по часам этого компьютера). Пополнение филиалов само не проводится. Пока галочка включена, приложение не закроется: страницу можно закрыть — после перехода оно откроет её само. Компьютер можно заблокировать, но не в сон.'+(was?'\n\nВНИМАНИЕ: переход уже был (опердень '+x.day+' позже сегодняшнего '+x.today+') — сработает только после СЛЕДУЮЩЕГО перехода. Отчёты за сегодня — кнопкой «Создать отчёты».':''))){b.checked=false;mnAutoInfo('');return}
-let t='Жду перехода дня: опердень '+x.day+(new Date().getHours()<17?'. Проверять начну в 17:00':', проверю через минуту');try{await api('/api/mn-auto',{action:'on',base:x.day,opts:o,msg:t});mnAutoInfo(t)}catch(e){b.checked=false;mnAutoInfo(e.message,'error')}}
+let was=stDate(x.day)>stDate(x.today),pr=null,K={ok:'о/к',ks:'к/с'}[v('tp_kind')];
+if(hasT){if(was){b.checked=false;mnAutoInfo('Переход дня уже был (опердень '+x.day+') — пополнение проведите сейчас кнопкой «Создать отчёты» или на вкладке пополнения','error');return}mnAutoInfo('Проверяю пополнение в АБС…');await tpPreview();pr=window.__tpPrev;if(!pr){b.checked=false;mnAutoInfo('Пополнение не прошло проверку: '+document.getElementById('tp_info').textContent,'error');return}}
+if(!confirm('После перехода дня в АБС (сейчас опердень '+x.day+') — само, без вопросов, ОДИН раз'+(pr?'':', за '+x.day)+':\n\n'+(pr?'• Пополнение '+K+': '+pr.n+' пров. — провести под вашим логином датой НОВОГО опердня'+(document.getElementById('tp_print').checked?' и напечатать ордера':'')+'\n':'')+(mnAutoList(o)?(pr?'• отчёты за '+x.day+':\n':'')+mnAutoList(o):'')+'\nПроверять начнёт в 17:00 (по часам этого компьютера). '+(pr?'Сейчас спрошу ваш логин и пароль АБС: пароль хранится только в памяти приложения до проведения, на диск не пишется. Если приложение закроется или компьютер перезагрузится — пополнение НЕ проведётся (сообщу). Проводки появятся в АБС после перехода; удалить их будет нельзя.':'Пополнение филиалов само не проводится (впишите суммы ДО включения галочки — тогда проведёт).')+' Пока галочка включена, приложение не закроется: страницу можно закрыть — после перехода оно откроет её само. Компьютер можно заблокировать, но не в сон.'+(was?'\n\nВНИМАНИЕ: переход уже был (опердень '+x.day+' позже сегодняшнего '+x.today+') — сработает только после СЛЕДУЮЩЕГО перехода. Отчёты за сегодня — кнопкой «Создать отчёты».':''))){b.checked=false;mnAutoInfo('');return}
+if(pr){let p=document.getElementById('tp_printer'),saved='';window.__tpLater=null;window.__tpRun={pr,printer:p?p.value:'',doPrint:document.getElementById('tp_print').checked,later:x.day};try{saved=localStorage.getItem('tp_login')||''}catch(e){}document.getElementById('tp_lg').value=saved;document.getElementById('tp_pw').value='';document.getElementById('tp_login_msg').textContent='Пополнение '+pr.n+' пров. — проведу после перехода дня';document.getElementById('tp_login_box').classList.remove('hidden');document.getElementById(saved?'tp_pw':'tp_lg').focus();
+await new Promise(r=>window.__tpWait=r);let L=window.__tpLater;window.__tpLater=null;if(!L||L.error){b.checked=false;mnAutoInfo(L?L.error:'Отменено — галочка не включена','error');return}}
+let t='Жду перехода дня: опердень '+x.day+(new Date().getHours()<17?'. Проверять начну в 17:00':', проверю через минуту')+(pr?'. Пополнение '+K+' ('+pr.n+' пров.) проведу после перехода':'');try{await api('/api/mn-auto',{action:'on',base:x.day,opts:o,topup:pr?pr.n:0,msg:t});mnAutoInfo(t)}catch(e){b.checked=false;mnAutoInfo(e.message,'error');api('/api/mn-auto',{action:'off'}).catch(()=>{})}}
 function mnAutoShow(m){if(!m||window.__mnBusy||window.__mnTog)return;document.getElementById('mn_auto').checked=m.on;if(m.on&&m.msg)mnAutoInfo(m.msg[0],m.msg[1]);if(m.fire)mnAutoFire()}
 async function mnAutoFire(){if(window.__mnBusy)return;window.__mnBusy=1;let f=null;try{await new Promise(r=>setTimeout(r,5000));f=(await api('/api/mn-auto',{action:'claim'})).fire}catch(e){}if(!f){window.__mnBusy=0;return}
 document.getElementById('mn_auto').checked=false;mnAutoInfo('Переход дня '+f.day+' → '+f.new+' — в '+hm()+' создаю отчёты (результат ниже)…','ok');
-try{showTab('main');await mainInit();await mainRun({day:f.day,opts:f.opts});mnAutoInfo('Сработало после перехода '+f.day+' → '+f.new+' в '+hm()+' (результат ниже). Галочка снята — на следующий день включите снова','ok')}
+try{showTab('main');await mainInit();await mainRun({day:f.day,opts:f.opts,topup:f.topup});mnAutoInfo('Сработало после перехода '+f.day+' → '+f.new+' в '+hm()+' (результат ниже). Галочка снята — на следующий день включите снова','ok')}
 catch(e){mnAutoInfo('После перехода '+f.day+' → '+f.new+' в '+hm()+': '+e.message,'error')}finally{window.__mnBusy=0}}
 (()=>{let m=null;try{m=JSON.parse(localStorage.getItem('mn_auto_msg')||'null')}catch(e){}if(m)mnAutoInfo(m[0],m[1]);
 let a=null;try{a=JSON.parse(localStorage.getItem('mn_auto')||'null');localStorage.removeItem('mn_auto')}catch(e){}if(a&&a.base)api('/api/mn-auto',{action:'on',base:a.base,opts:a.opts,msg:'Жду перехода дня: опердень '+a.base}).catch(()=>{})})();async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
@@ -2624,7 +2693,8 @@ async function tpPreview(){let box=document.getElementById('tp_result');box.inne
 function tpPostPanel(x){let reps=x.rows.filter(r=>r.duplicates).length;window.__tpPrev={body:tpBody(),signature:x.signature,day:x.day,n:x.rows.length,reps};let saved=null;try{saved=localStorage.getItem('tp_printer')}catch(e){}let p=document.createElement('div');p.id='tp_post';p.className='row';p.style.margin='8px 0';p.innerHTML=(reps?'<label class="warn"><input type="checkbox" id="tp_repeat" style="width:auto"> Да, это повторное пополнение ('+reps+' пров.)</label>':'')+'<label><input type="checkbox" id="tp_print" style="width:auto" checked> Печатать ордера</label><label>Принтер<select id="tp_printer"></select></label><button id="tp_go" style="padding:6px 18px;font-size:13px;background:#187342;color:#fff;border:0;border-radius:4px"><b>Провести '+x.rows.length+' пров. датой '+x.day+'</b></button>';document.getElementById('tp_result').prepend(p);let s=document.getElementById('tp_printer');(x.printers.printers||[]).forEach(n=>s.add(new Option(n,n)));s.value=saved&&x.printers.printers.includes(saved)?saved:x.printers.default;document.getElementById('tp_go').onclick=tpPost}
 async function tpPost(){let pr=window.__tpPrev;if(!pr)return;if(JSON.stringify(tpBody())!==JSON.stringify(pr.body)){tpClear();tpInfo('Поля поменялись после проверки — нажмите «Проверить» ещё раз','error');return}if(pr.reps&&!document.getElementById('tp_repeat').checked){tpInfo('Такие проводки уже есть в опердне (жёлтые строки). Если это повторное пополнение — отметьте галочку «Да, это повторное пополнение».','error');return}let printer=v('tp_printer'),doPrint=document.getElementById('tp_print').checked;try{localStorage.setItem('tp_printer',printer)}catch(e){}if(!confirm('Провести в АБС '+pr.n+' проводок датой '+pr.day+'?'+(pr.reps?'\nИз них ПОВТОРНЫХ (такие уже есть в опердне): '+pr.reps:'')+'\n\nПроводки появятся в балансе сразу; удалить их будет нельзя.'))return;window.__tpRun={pr,printer,doPrint};let saved='';try{saved=localStorage.getItem('tp_login')||''}catch(e){}document.getElementById('tp_lg').value=saved;document.getElementById('tp_pw').value='';document.getElementById('tp_login_msg').textContent=pr.n+' пров. датой '+pr.day;document.getElementById('tp_login_box').classList.remove('hidden');document.getElementById(saved?'tp_pw':'tp_lg').focus()}
 function tpLoginCancel(){let p=document.getElementById('tp_pw');p.value='';window.__tpRun=null;document.getElementById('tp_login_box').classList.add('hidden');tpInfo('Отменено, ничего не проведено','error');if(window.__tpWait){let f=window.__tpWait;window.__tpWait=null;f()}}
-async function tpPostWithLogin(ev){ev.preventDefault();let run=window.__tpRun,pw=document.getElementById('tp_pw'),login=v('tp_lg'),password=pw.value;pw.value='';document.getElementById('tp_login_box').classList.add('hidden');window.__tpRun=null;if(!run)return;try{localStorage.setItem('tp_login',login)}catch(e){}let {pr,printer,doPrint}=run,go=document.getElementById('tp_go');go.disabled=true;go.textContent='Провожу…';tpInfo('Вход под '+login+' и проведение по одной, не закрывайте страницу…');try{let x=await api('/api/topup-post',{...pr.body,signature:pr.signature,print:doPrint,printer,login,password,repeat:!!pr.reps});window.__tpPrev=null;tpShowResults(x,printer)}catch(e){tpInfo(e.message,'error');go.disabled=false;go.textContent='Провести ещё раз (вход)'}finally{password='';if(window.__tpWait){let f=window.__tpWait;window.__tpWait=null;f()}}}
+async function tpPostWithLogin(ev){ev.preventDefault();let run=window.__tpRun,pw=document.getElementById('tp_pw'),login=v('tp_lg'),password=pw.value;pw.value='';document.getElementById('tp_login_box').classList.add('hidden');window.__tpRun=null;if(!run)return;try{localStorage.setItem('tp_login',login)}catch(e){}
+if(run.later){mnAutoInfo('Проверяю вход под '+login+'…');try{window.__tpLater=await api('/api/topup-later',{...run.pr.body,signature:run.pr.signature,print:run.doPrint,printer:run.printer,login,password,base:run.later})}catch(e){window.__tpLater={error:e.message}}finally{password='';if(window.__tpWait){let f=window.__tpWait;window.__tpWait=null;f()}}return}let {pr,printer,doPrint}=run,go=document.getElementById('tp_go');go.disabled=true;go.textContent='Провожу…';tpInfo('Вход под '+login+' и проведение по одной, не закрывайте страницу…');try{let x=await api('/api/topup-post',{...pr.body,signature:pr.signature,print:doPrint,printer,login,password,repeat:!!pr.reps});window.__tpPrev=null;tpShowResults(x,printer)}catch(e){tpInfo(e.message,'error');go.disabled=false;go.textContent='Провести ещё раз (вход)'}finally{password='';if(window.__tpWait){let f=window.__tpWait;window.__tpWait=null;f()}}}
 function tpShowResults(x,printer){if(x.saved)window.__tpSavedAll=x.saved;let ok=x.results.filter(r=>r.ok),bad=x.results.find(r=>r.error),h='<h2>Результат ('+x.day+')</h2><table class="tp"><tr><th>Филиал</th><th>Валюта</th><th>Сумма</th><th>№ проводки</th><th>№ док.</th><th>Исполнитель</th><th>Итог</th><th>'+esc(x.order)+'</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.branch)+'</td><td>'+r.currency+'</td><td class="n">'+tpFmt(r.amount)+'</td><td>'+(r.position||'')+'</td><td>'+esc(r.document||'')+'</td><td>'+esc(r.user||'')+'</td><td>'+(r.ok?'<span class="ok">проведена, сверена</span>':'<span class="error">'+esc(r.error)+'</span>')+'</td><td>'+(r.printed?'напечатан':r.print_error?'<span class="error">'+esc(r.print_error)+'</span>':r.pdf?'сохранён':'')+'</td></tr>').join('')+'</table>';let rest=window.__tpLast=x.results.length;if(ok.length)h+='<button onclick="tpReprint()">Напечатать ордера ещё раз</button>';document.getElementById('tp_result').innerHTML=h;window.__tpDone={day:x.day,positions:ok.map(r=>r.position),kind:v('tp_kind'),printer};tpInfo(bad?'Проведено: '+ok.length+'. Остановлено на ошибке — остальные не проводились.':'Проведено и сверено: '+ok.length+'.',bad?'error':'ok')}
 async function tpReprint(){let d=window.__tpDone;if(!d)return;try{tpInfo('Печатаю…');let x=await api('/api/topup-print',d);tpInfo('Напечатано ордеров: '+x.printed,'ok')}catch(e){tpInfo(e.message,'error')}}
 function nfEsc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
@@ -2920,9 +2990,15 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     action = str(data.get("action", ""))
                     if action == "on":
                         datetime.strptime(str(data.get("base", "")), "%d.%m.%Y")  # опердень — ДД.ММ.ГГГГ
+                        topup = int(data.get("topup") or 0)
+                        if topup and not TOPUP_LATER:
+                            raise ValueError("Вход для пополнения не сохранился — включите галочку снова")
+                        if not topup:
+                            TOPUP_LATER.clear()
                         MN_AUTO.put({"base": str(data.get("base", "")), "opts": data.get("opts") or {}, "seen": 0,
-                                     "msg": [str(data.get("msg", "")), "note"]})
+                                     "topup": topup, "msg": [str(data.get("msg", "")), "note"]})
                     elif action == "off":
+                        TOPUP_LATER.clear()
                         MN_AUTO.put(None)
                     payload = {"fire": MN_AUTO.claim() if action == "claim" else None, "state": MN_AUTO.get()}
                 elif path == "/api/topup-saved":
@@ -2935,6 +3011,12 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.with_relogin(lambda: service.topup_preview(
                         str(data.get("kind", "")), list(data.get("branches") or [])))
                     payload["printers"] = printers()
+                elif path == "/api/topup-later":  # «После перехода дня»: проверить вход сейчас, провести после перехода
+                    payload = service.topup_later_set(str(data.get("kind", "")), list(data.get("branches") or []),
+                                                      [str(s) for s in data.get("signature") or []],
+                                                      bool(data.get("print", False)), str(data.get("printer", "")),
+                                                      str(data.get("login", "")), str(data.get("password", "")),
+                                                      str(data.get("base", "")))
                 elif path == "/api/topup-post":  # личный вход каждый раз; без перевхода посреди проведения
                     try:
                         payload = service.topup_post(str(data.get("kind", "")), list(data.get("branches") or []),
