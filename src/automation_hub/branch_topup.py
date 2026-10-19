@@ -57,20 +57,23 @@ def parse_amount(text: Any) -> Decimal | None:
 
 
 def plan(branch: str, kind: str, amounts: dict[Any, Any]) -> list[dict[str, Any]]:
-    """Проводки ГО по введённым суммам: [{currency, debit, credit, amount, comment, cash_symbol}]."""
+    """Проводки ГО по введённым суммам: [{currency, debit, credit, amount, comment, cash_symbol}].
+    Сумма валюты — строка или список строк (несколько отдельных проводок по одной валюте)."""
     if branch not in BRANCHES:
         raise ValueError(f"Неизвестный филиал «{branch}»")
     if kind not in KINDS:
         raise ValueError(f"Неизвестная операция «{kind}»")
     rows = []
     for currency in CURRENCIES:
-        amount = parse_amount(amounts.get(str(currency), amounts.get(currency)))
-        if amount is None:
-            continue
-        other = BRANCHES[branch]["accounts"][currency]
-        debit, credit = (HEAD_CASH, other) if KINDS[kind]["cash_side"] == "debit" else (other, HEAD_CASH)
-        rows.append({"currency": currency, "debit": debit, "credit": credit, "amount": amount,
-                     "comment": comment(branch, kind), "cash_symbol": KINDS[kind]["cash_symbol"]})
+        value = amounts.get(str(currency), amounts.get(currency))
+        for text in value if isinstance(value, list) else [value]:
+            amount = parse_amount(text)
+            if amount is None:
+                continue
+            other = BRANCHES[branch]["accounts"][currency]
+            debit, credit = (HEAD_CASH, other) if KINDS[kind]["cash_side"] == "debit" else (other, HEAD_CASH)
+            rows.append({"currency": currency, "debit": debit, "credit": credit, "amount": amount,
+                         "comment": comment(branch, kind), "cash_symbol": KINDS[kind]["cash_symbol"]})
     unknown = {str(k) for k in amounts} - {str(c) for c in CURRENCIES}
     if unknown:
         raise ValueError(f"Неизвестная валюта: {', '.join(sorted(unknown))}")
