@@ -70,13 +70,18 @@ def nbkr_plan(service: "ReportService") -> dict[str, Any]:
     form = service.with_relogin(lambda: service.require_client().transaction_form())
     opday = datetime.fromisoformat(form["date"][:19]).date()
     plan = nbkr_reports.plan(opday, nbkr_archive(), date.today())
+    return {"opday": opday.strftime("%d.%m.%Y"), **nbkr_pc_state(), **plan}
+
+
+def nbkr_pc_state() -> dict[str, Any]:
+    """На связи ли ПК подписи (worker.json) — для надписи на «Нацбанке» и кнопки «Проверить статус» (АБС не нужна)."""
     worker = None
     try:
         hb = json.loads((NBKR_QUEUE_DIR / "worker.json").read_text(encoding="utf-8"))
         worker = {"computer": hb.get("computer", ""), "age": int(time.time() - float(hb.get("time", 0))), "nokey": bool(hb.get("nokey"))}
     except (OSError, ValueError):
         pass
-    return {"opday": opday.strftime("%d.%m.%Y"), "sign_pc": nbkr_is_sign_pc(), "worker": worker, **plan}
+    return {"sign_pc": nbkr_is_sign_pc(), "worker": worker}
 
 
 def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | None,
@@ -2399,7 +2404,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <div class="row"><button onclick="mainRun()" style="padding:8px 26px;font-size:15px;background:#187342;color:#fff;border:0;border-radius:4px"><b>Создать отчёты</b></button><span id="mn_info" class="note"></span></div>
 <div class="row mn-opts"><label title="Раз в минуту смотрит опердень АБС; сменился — «Создать отчёты» с отмеченным выше, без вопросов и без пополнения. Один раз: потом галочка снимается"><input type="checkbox" id="mn_auto" onchange="mnAutoToggle()">После перехода дня — создать отчёты само (один раз)</label><span id="mn_auto_info" class="note"></span></div>
 <table class="tp" id="mn_log"></table></section></div>
-<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div id="nb_pc" class="note"></div>
+<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div><span id="nb_pc" class="note"></span> <button type="button" class="tp-small" onclick="nbPc()">Проверить статус</button></div>
 <div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="nb_week_on" style="width:auto">Еженедельные (4.9 и 15) за неделю</label><label>с<input id="nb_w1" style="width:100px"></label><label>по<input id="nb_w2" style="width:100px"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px" title="Только если Нацбанк попросил переотправить исправленный отчёт"><input type="checkbox" id="nb_force" style="width:auto">Сформировать заново, даже если уже отправлен (переотправка)</label></div>
@@ -2570,7 +2575,7 @@ async function nbUploads(){let e=document.getElementById('nb_up_info');e.classNa
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
-async function nbPlan(){try{let x=await api('/api/nbkr-plan');let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60&&!w.nokey)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60&&w.nokey?'ПК подписи '+w.computer+' на связи, но не видит флешку с ключом — вставьте флешку в '+w.computer+' (через 3 мин подхватит сам). Отчёты сформируются, подпись и отправка — когда флешка появится.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
+function nbPcShow(x){let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60&&!w.nokey)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60&&w.nokey?'ПК подписи '+w.computer+' на связи, но не видит флешку с ключом — вставьте флешку в '+w.computer+' (через 30 с подхватит сам). Отчёты сформируются, подпись и отправка — когда флешка появится.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';pc.textContent+=' (проверено в '+new Date().toLocaleTimeString('ru-RU')+')'}async function nbPc(){let pc=document.getElementById('nb_pc');pc.className='note';pc.textContent='Проверяю…';try{nbPcShow(await api('/api/nbkr-pc'))}catch(e){pc.className='error';pc.textContent=e.message}}async function nbPlan(){try{let x=await api('/api/nbkr-plan');nbPcShow(x);document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
 async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbLoad(){try{let x=await api('/api/nbkr-files');
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">Сформированных отчётов нет — нажмите «Сформировать».</p>';
@@ -2870,6 +2875,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = nbkr_auto(service, list(data.get("daily") or []), data.get("week") or None, bool(data.get("force")))
                 elif path == "/api/nbkr-job":  # состояние задания, отданного ПК подписи
                     payload = nbkr_job(str(data.get("id", "")))
+                elif path == "/api/nbkr-pc":  # кнопка «Проверить статус» ПК подписи
+                    payload = nbkr_pc_state()
                 elif path == "/api/nbkr-plan":  # что пора формировать (опер. день АБС + архив)
                     payload = nbkr_plan(service)
                 elif path == "/api/nbkr-generate":  # формирование отчётов РБО в АБС (только отчёты)
