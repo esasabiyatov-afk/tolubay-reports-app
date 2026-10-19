@@ -239,6 +239,6 @@ def branch_postings(transactions: list[dict[str, Any]], branch: str, kind: str) 
         if currency not in CURRENCIES:
             continue
         found.append({"currency": currency, "amount": str(_money(t.get("Summ"))), "attorney_id": t.get("AttorneyID"),
-                      "time": str(t.get("OperationDate", ""))[11:16], "position": t.get("Position"),
+                      "time": str(t.get("OperationDate", ""))[11:16], "at": str(t.get("OperationDate", "")), "position": t.get("Position"),
                       "user": t.get("UserFullName"), "comment": str(t.get("Comment") or "").strip()})
     return found
