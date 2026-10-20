@@ -1906,11 +1906,24 @@ class ReportService:
                 old = {t.get("Position") for t in before}
                 new = [t for t in client.find_transactions(day, debit=debit, credit=credit)
                        if t.get("Position") not in old and branch_topup.posted_matches(t, body)]
+                moved = ""
+                if not new:  # 19.10.2026: во время перехода дня форма ещё показывала старый опердень, а проводка ушла в новый
+                    top = max((int(t.get("Position") or 0) for t in before), default=0)
+                    for shift in range(1, 5):
+                        other = (datetime.strptime(day, "%d.%m.%Y") + timedelta(days=shift)).strftime("%d.%m.%Y")
+                        found = [t for t in client.find_transactions(other, debit=debit, credit=credit)
+                                 if int(t.get("Position") or 0) > top and branch_topup.posted_matches(t, body)]
+                        if found:
+                            new, moved = found, other
+                            break
                 if len(new) != 1:
                     item["error"] = "АБС ответила «проведено», но проводка не найдена в опердневнике — проверьте вручную; остановлено"
                     break
                 posted = new[0]
-                item.update(position=posted.get("Position"), document=str(posted.get("DocumentNo") or "").strip(), ok=True,
+                if moved:
+                    item["error"] = (f"Проведена, но в опердень {moved}: в АБС прошёл переход дня. Остальные не проводились — "
+                                     "проверьте опердневник и решите, проводить ли их в новом дне")
+                item.update(position=posted.get("Position"), document=str(posted.get("DocumentNo") or "").strip(), ok=not moved,
                             user=str(posted.get("UserFullName") or "").strip())  # исполнитель — кто вошёл в окне «Провести»
                 try:
                     pdf = client.transaction_document_pdf(posted, out_dir, kinds=(order,))
@@ -1921,6 +1934,8 @@ class ReportService:
                         item["printed"] = True
                 except Exception as exc:  # проводка уже есть — печать можно повторить
                     item["print_error"] = str(exc)
+                if moved:
+                    break
             # «Ранее выбранные» — только кассиры, через которых проводка прошла полный цикл (проведена и сверена)
             for row, item in zip(rows, done):
                 if item.get("ok"):
