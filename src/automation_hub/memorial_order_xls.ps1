@@ -97,7 +97,8 @@ try {
         # Without DisplayPageBreaks a hidden Excel reports 1 page for any sheet.
         # Print area ends at "Controller": blank formatted rows below were printed as an empty extra page.
         $sheet.DisplayPageBreaks = $true
-        $pages = { [int]$sheet.PageSetup.Pages.Count }
+        # Pages.Count after a zoom change can be stale; reading the page breaks makes Excel recount.
+        $pages = { [void]$sheet.HPageBreaks.Count; [void]$sheet.VPageBreaks.Count; [int]$sheet.PageSetup.Pages.Count }
         $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item($executor.Row - 1, $lastUsedColumn)).Address()
         $least = & $pages
         $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item($controller.Row, $lastUsedColumn)).Address()
@@ -107,8 +108,38 @@ try {
             if ((& $pages) -le $least) { $fits = $true; break }
         }
         if (-not $fits) {
+            # The sheet slightly smaller, but not below 90% (customer 21.10.2026); otherwise the signatures
+            # go to the next page together with the last 3 rows (a manual break works only with a numeric zoom).
+            $area = $sheet.PageSetup.PrintArea
+            $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item(1, $lastUsedColumn)).Address()
+            $wide = 100
+            $sheet.PageSetup.Zoom = 100
+            if ((& $pages) -gt 1) {
+                $lo = 10
+                while ($wide - $lo -gt 1) {
+                    $zoom = [int][math]::Floor(($lo + $wide) / 2)
+                    $sheet.PageSetup.Zoom = $zoom
+                    if ((& $pages) -le 1) { $lo = $zoom } else { $wide = $zoom }
+                }
+                $wide = $lo
+            }
+            $sheet.PageSetup.PrintArea = $area
             & $place 36 30
-            $sheet.PageSetup.FitToPagesTall = $least
+            $lo = [int][math]::Max(10, [math]::Ceiling($wide * 0.9))
+            $sheet.PageSetup.Zoom = $lo
+            if ((& $pages) -le $least) {
+                $hi = $wide
+                while ($hi - $lo -gt 1) {
+                    $zoom = [int][math]::Floor(($lo + $hi) / 2)
+                    $sheet.PageSetup.Zoom = $zoom
+                    if ((& $pages) -le $least) { $lo = $zoom } else { $hi = $zoom }
+                }
+                $sheet.PageSetup.Zoom = $lo
+            } else {
+                $sheet.PageSetup.Zoom = $wide
+                & $place 48 60
+                if ($executor.Row -gt 4) { $sheet.HPageBreaks.Add($sheet.Cells.Item($executor.Row - 3, 1)) | Out-Null }
+            }
         }
         $sheet.DisplayPageBreaks = $false
     }

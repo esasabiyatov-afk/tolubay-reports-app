@@ -31,6 +31,8 @@ function LastCol($ws) {
 
 function Pages($ws) {
     Put $ws 'DisplayPageBreaks' $true  # без этого Excel без окна на любой лист отвечает «1 страница»
+    # Pages.Count после смены масштаба бывает старым; обращение к разрывам заставляет Excel пересчитать листы
+    [void](G (G $ws 'HPageBreaks') 'Count'); [void](G (G $ws 'VPageBreaks') 'Count')
     try { return [int](G (G (G $ws 'PageSetup') 'Pages') 'Count') } catch { return [int](G (G $ws 'HPageBreaks') 'Count') + 1 }
 }
 
@@ -51,7 +53,7 @@ function LastRow($ws) {  # последняя непустая строка: п�
 
 # «Исполнитель:» на 3 строки ниже последней строки, через строку «Контролер:», строка между ними 65 px.
 # Если из-за подписей добавляется лист — сначала сокращаем отступ (3 → 1 строка), потом высоту строки между ними;
-# не хватило и этого — 1 строка, 30 px, и весь лист чуть мельче (по числу листов без подписей).
+# не хватило и этого — 1 строка, 30 px, и весь лист чуть мельче (не мельче 90%), иначе — разрыв листа.
 function Sign($ws, [int]$row, [int]$col) {
     # область печати — до последней строки с текстом: пустые оформленные строки ниже Excel печатает лишним листом
     $cols = LastCol $ws
@@ -74,9 +76,44 @@ function Sign($ws, [int]$row, [int]$col) {
         & $place $c[0] $c[1]
         if ((Pages $ws) -le $least) { return "$($c[0]) $($c[1])" }
     }
+    # лист мельче — не больше чем до 90% (заказчик 21.10.2026); не хватило — подписи на следующий лист
+    # вместе с 3 последними строками (ручной разрыв; при «вписать в ширину» Excel их не видит — масштаб числом)
+    $wide = WideZoom $ws $ps $cols
     & $place 1 30
-    Put $ps 'FitToPagesTall' $least
-    return 'fit'
+    $lo = [int][math]::Max(10, [math]::Ceiling($wide * 0.9))
+    Put $ps 'Zoom' $lo
+    if ((Pages $ws) -le $least) {
+        $hi = $wide
+        while ($hi - $lo -gt 1) {
+            $z = [int][math]::Floor(($lo + $hi) / 2)
+            Put $ps 'Zoom' $z
+            if ((Pages $ws) -le $least) { $lo = $z } else { $hi = $z }
+        }
+        Put $ps 'Zoom' $lo
+        return "zoom $lo/$wide"
+    }
+    Put $ps 'Zoom' $wide
+    & $place 3 65
+    if ($row -gt 3) { [void](M (G $ws 'HPageBreaks') 'Add' @((Cell $ws ($row - 2) 1))) }
+    return 'break'
+}
+
+# «1 страница в ширину» числом: наибольший масштаб, при котором первая строка — на одном листе
+function WideZoom($ws, $ps, [int]$cols) {
+    $area = G $ps 'PrintArea'
+    Put $ps 'PrintArea' (G (Rng $ws 1 1 1 $cols) 'Address')
+    $lo = 10; $hi = 100
+    Put $ps 'Zoom' $hi
+    if ((Pages $ws) -gt 1) {
+        while ($hi - $lo -gt 1) {
+            $z = [int][math]::Floor(($lo + $hi) / 2)
+            Put $ps 'Zoom' $z
+            if ((Pages $ws) -le 1) { $lo = $z } else { $hi = $z }
+        }
+        $hi = $lo
+    }
+    Put $ps 'PrintArea' $area
+    return $hi
 }
 
 # Непустые ячейки диапазона (SpecialCells — без перебора пустых)
@@ -279,9 +316,9 @@ try {
                 'account' { $info = Account $ws }
                 'reval' { $info = Reval $ws }
                 default {  # ордер: «в высоту» оставляем, как подобрал memorial_order_xls.ps1 (подписи без лишнего листа)
-                    $tall = G (G $ws 'PageSetup') 'FitToPagesTall'
+                    $zoom = G (G $ws 'PageSetup') 'Zoom'
                     Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
-                    Put (G $ws 'PageSetup') 'FitToPagesTall' $tall
+                    if ($zoom -isnot [bool]) { Put (G $ws 'PageSetup') 'Zoom' $zoom }  # ужатый ордер — масштаб числом
                     $info = @{}
                 }
             }

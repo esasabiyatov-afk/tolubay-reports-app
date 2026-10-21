@@ -161,7 +161,7 @@ _OPEN_DOCS: list[Any] = []  # исходные PDF, открытые для ск
 Piece = tuple[list[tuple[Any, Any]], bool]  # (части: [(страница, область)] — ставятся одна под другой, половинка ли)
 
 
-def _pieces(pdf: Path, *, top_half: bool = False) -> list[Piece]:
+def _pieces(pdf: Path, *, top_half: bool = False, min_scale: float = MIN_SCALE) -> list[Piece]:
     """Куски для печати. top_half — только верхняя копия платёжки.
 
     Одностраничный документ до ~133% половины листа — половинка. Многостраничный: страницы без полей и подвала
@@ -181,12 +181,12 @@ def _pieces(pdf: Path, *, top_half: bool = False) -> list[Piece]:
     for page in doc:
         top = 0.0 if page.number == 0 else max(0.0, _content_top(page) - 4)
         parts.append((page, fitz.Rect(0, top, page.rect.width, min(page.rect.height, _content_bottom(page) + 4))))
-    if len(parts) == 1 and parts[0][1].height * fit * MIN_SCALE <= height / 2 - HALF_GAP:
+    if len(parts) == 1 and parts[0][1].height * fit * min_scale <= height / 2 - HALF_GAP:
         return [(parts, True)]
     pieces: list[Piece] = []
     group: list[tuple[Any, Any]] = []
     for part in parts:  # жадно: страницы подряд на один лист, пока влезают при ужатии не мельче MIN_SCALE
-        if group and (sum(c.height for _, c in group) + part[1].height) * fit * MIN_SCALE > height:
+        if group and (sum(c.height for _, c in group) + part[1].height) * fit * min_scale > height:
             pieces.append((group, False))
             group = []
         group.append(part)
@@ -335,7 +335,7 @@ def _worker_main(argv: list[str]) -> None:
                 _OPEN_DOCS.append(doc)
                 pieces += [([(page, page.rect)], False) for page in doc]
                 continue
-            pieces += _pieces(Path(item["pdf"]), top_half=item["top_half"])
+            pieces += _pieces(Path(item["pdf"]), top_half=item["top_half"], min_scale=item.get("min_scale", MIN_SCALE))
         compose(pieces, out)
         out.save(rest[1])
         result = len(out)

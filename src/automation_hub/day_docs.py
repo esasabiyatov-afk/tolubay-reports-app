@@ -277,8 +277,8 @@ def _day_jobs(client: Any, *, day: date, parts: set[str], users: list[dict[str, 
             if not info or not info.get("ok"):
                 notes.append(f"{PARTS[part]} ({Path(item['src']).name}): Excel — {(info or {}).get('error', 'нет ответа')}")
                 continue
-            # отчёты — каждый лист как есть; выписки счетов — короткие по две на лист
-            jobs.append({"pdf": item["pdf"], "top_half": False, "whole": item["kind"] != "account"})
+            # отчёты — каждый лист как есть; выписки счетов — короткие по две на лист, ужатие не мельче 85% (заказчик)
+            jobs.append({"pdf": item["pdf"], "top_half": False, "whole": item["kind"] != "account", "min_scale": 0.85})
 
     for part in ("memorial", "reval"):
         put(part)
