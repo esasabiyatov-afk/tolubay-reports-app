@@ -1904,8 +1904,12 @@ class ReportService:
                     item["error"] = f"АБС не провела: {answer.get('Message') or answer.get('error') or 'без пояснения'}"
                     break
                 old = {t.get("Position") for t in before}
-                new = [t for t in client.find_transactions(day, debit=debit, credit=credit)
-                       if t.get("Position") not in old and branch_topup.posted_matches(t, body)]
+                for wait in (0, 1, 2, 3, 4, 5):  # 19.10 и 20.10.2026: АБС показала проводку в опердневнике не сразу
+                    time.sleep(wait)
+                    new = [t for t in client.find_transactions(day, debit=debit, credit=credit)
+                           if t.get("Position") not in old and branch_topup.posted_matches(t, body)]
+                    if new:
+                        break
                 moved = ""
                 if not new:  # 19.10.2026: во время перехода дня форма ещё показывала старый опердень, а проводка ушла в новый
                     top = max((int(t.get("Position") or 0) for t in before), default=0)
@@ -1944,6 +1948,9 @@ class ReportService:
                                             f"{row['attorney']} (код {row['attorney_id']})")
                     except (OSError, ValueError) as exc:  # проводки уже в АБС — из-за списка не падаем
                         print(f"[Пополнение] кассир не запомнился: {exc}", flush=True)
+            for item in done:  # что провелось — в app.log, чтобы потом разобраться
+                print(f"[{datetime.now():%H:%M:%S}] [Пополнение {day}] {COMPUTER} {item['branch']} {item['currency']} {item['amount']}: "
+                      f"{'проведена ' + str(item.get('position')) if item.get('ok') else item.get('error') or item.get('position')}", flush=True)
             return {"day": day, "results": done, "order": order, "saved": self.topup_saved()}
         finally:
             self.topup_lock.release()
