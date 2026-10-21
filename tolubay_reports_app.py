@@ -45,6 +45,7 @@ MEMORIAL_ORDER_REPORT = "Сводный мемориальный ордер"
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 TEMPLATES_FILE = APP_DIR / "templates.json"
 PASSIVE_SETTINGS_FILE = APP_DIR / "passive-settings.json"
+DAY_DOCS_SETTINGS = APP_DIR / "day-docs-settings.json"  # «Документы дня»: выбранные сотрудники мемориального ордера
 STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и шаблоны клиентов вкладки «Выписки»
 PAYMENTS_BIK_FILE = APP_DIR / "payments-bik.json"  # перечень БИК вкладки «Проплаты» (правит заказчик)
 PAYMENTS_BOOKS_DIR = os.environ.get(  # книги отчёта «Проплаты» по месяцам; {year} — год
@@ -1727,6 +1728,51 @@ class ReportService:
             target.unlink(missing_ok=True)
         return result
 
+    def daydocs_state(self, day_text: str = "") -> dict[str, Any]:
+        """«Документы дня»: день (по умолчанию — последний закрытый рабочий), сотрудники ордера, принтеры."""
+        day = datetime.strptime(day_text.strip(), "%d.%m.%Y").date() if day_text.strip() else nbf_report_day(self)
+        try:
+            saved = json.loads(DAY_DOCS_SETTINGS.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        try:  # пока сотрудники не выбраны — исполнители РКО (юр. лица) из настроек Пассива
+            rko = [u["name"] for u in load_settings(PASSIVE_SETTINGS_FILE).get("rko", [])]
+        except Exception:  # noqa: BLE001
+            rko = []
+        return {"day": day.strftime("%d.%m.%Y"), "users": saved.get("users"), "default_names": rko, **printers()}
+
+    def daydocs_run(self, day_text: str, parts: list[str], users: list[dict[str, Any]], printer: str,
+                    preview: bool) -> dict[str, Any]:
+        from automation_hub import day_docs
+
+        day = datetime.strptime(day_text.strip(), "%d.%m.%Y").date()
+        opday = _acc_opday(self)
+        if day > opday:
+            raise ValueError(f"День {day:%d.%m.%Y} в АБС ещё не наступил (опердень {opday:%d.%m.%Y})")
+        wanted = {p for p in parts if p in day_docs.PARTS}
+        if not wanted:
+            raise ValueError("Отметьте, что печатать")
+        users = [{"id": str(u.get("id", "")).strip(), "name": str(u.get("name", "")).strip()} for u in users
+                 if str(u.get("id", "")).strip().isdigit()]
+        tmp = DAY_DOCS_SETTINGS.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"users": users}, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, DAY_DOCS_SETTINGS)
+        report = self.forms[MEMORIAL_ORDER_REPORT]
+        target = Path(tempfile.gettempdir()) / "tolubay-docday-preview.pdf" if preview else None
+        started = time.monotonic()
+        result = self.with_relogin(lambda: day_docs.run_day_docs(
+            self.require_client(), day=day, parts=wanted, users=users,
+            memorial_fields=lambda user_id, d: memorial_order_fields(report, branch_id="5", office_id="19",
+                                                                      user_id=user_id, report_date=d),
+            memorial_action=report["forms"][0]["action"], printer=printer, preview=target))
+        if target is not None and result.get("pages"):
+            self.statements_preview = target.read_bytes()
+            target.unlink(missing_ok=True)
+        result["seconds"] = round(time.monotonic() - started)
+        print(f"[Документы дня] {result['day']}: листов {result.get('pages', 0)} за {result['seconds']} с; "
+              + "; ".join(f"{p['part']} — {p['status']}" for p in result["parts"]), flush=True)
+        return result
+
     def payments_book(self, day_text: str, ids: list[Any], overwrite: bool) -> dict[str, Any]:
         """Отчёт «Проплаты» в книгу месяца: отмеченные платёжки клиентов ГО + итоги филиалов."""
         day = datetime.strptime(day_text.strip(), "%d.%m.%Y").date()
@@ -2454,7 +2500,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button></div>
+<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button></div>
 <div id="tab_payments" class="hidden"><section class="run"><h2>Проплаты: исходящий клиринг</h2>
 <div class="note">Журнал «Клиринг/гросс» АБС: филиал ЗАО АКБ Толубай, исполнитель — все, тип — Клиринг, вид — Исходящие. Платёжки с БИК из перечня ниже выделены и по умолчанию не отмечены — решаете сами. Печать — от старых к новым, по две на лист (верхняя копия), как платёжки в «Выписках».</div>
 <div class="row" style="margin-top:6px"><label>За день<input id="pm_date" style="width:110px"></label><label>Принтер<select id="pm_printer" style="min-width:200px"></select></label><button onclick="pmLoad()" style="padding:8px 18px;font-size:14px"><b>Показать платежи</b></button><span id="pm_info" class="note"></span></div></section>
@@ -2462,6 +2508,12 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <section id="pm_br_box" class="hidden"><h3 style="margin:0 0 4px">Филиалы — проверка (не печатаются)</h3><div id="pm_br_info" style="margin:4px 0"></div><div id="pm_branches" style="max-height:40vh;overflow:auto"></div></section>
 <section><details><summary>Перечень БИК (не берут или есть проблемы)</summary><div class="note">По строке: БИК и название. Сверяется только БИК, название — подсказка для себя (можно не писать). Сейчас — филиалы Оптима Банка из присланных реквизитов. Можно править и дописывать.</div>
 <textarea id="pm_biks" rows="10" style="width:100%"></textarea><div class="row"><button onclick="pmSaveBiks()"><b>Сохранить перечень</b></button><span id="pm_biks_info" class="note"></span></div></details></section></div>
+<div id="tab_daydocs" class="hidden"><section class="run"><h2>Документы дня РКО ю/л ОУ</h2>
+<div class="note">Одной пачкой по порядку: титульный лист, сводный мемориальный ордер (по сотрудникам ниже), ордер по переоценке позиционных счетов, документы проводок «конвертация» (кроме iBank), клиринг-гросс входящие (подтверждён) и исходящие (отправлен), SWIFT в рублях, выписки счетов 606 в сомах (только с движением; короткие — по две на лист). Отчёты оформляются в Excel сами (лишние столбцы, исполнитель и контролер, вписать по ширине).</div>
+<div class="row" style="margin-top:6px"><label>За день<input id="dd_date" style="width:110px"></label><label>Принтер<select id="dd_printer" style="min-width:200px"></select></label><button onclick="ddRun(false)" style="padding:8px 18px;font-size:14px"><b>Печатать</b></button><button onclick="ddRun(true)">Просмотр без печати</button><span id="dd_info" class="note"></span></div>
+<div class="row mn-opts" id="dd_parts"><label><input type="checkbox" value="title" checked>Титульный лист</label><label><input type="checkbox" value="memorial" checked>Мемориальный ордер</label><label><input type="checkbox" value="reval" checked>Ордер по переоценке</label><label><input type="checkbox" value="conv" checked>Конвертации</label><label><input type="checkbox" value="cg_in" checked>Клиринг-гросс входящие</label><label><input type="checkbox" value="cg_out" checked>Клиринг-гросс исходящие</label><label><input type="checkbox" value="swift" checked>SWIFT</label><label><input type="checkbox" value="accounts" checked>Выписки счетов 606</label></div>
+<div id="dd_result"></div></section>
+<section><details><summary>Сотрудники для мемориального ордера (<span id="dd_users_n">…</span>)</summary><input id="dd_filter" placeholder="Поиск сотрудника" oninput="ddRender()"><div id="dd_users" class="users" style="grid-auto-rows:max-content"></div><p class="note">Ордер — отдельно по каждому отмеченному (как на вкладке «Мемориальный ордер»). Выбор запоминается при печати/просмотре.</p></details></section></div>
 <div id="tab_tcheck" class="hidden"><section class="run"><h2>Сверка отчёта казначейства с АБС</h2>
 <div class="note">Корсчета 10102, 10103 по валютам (USD, EUR, RUB, KZT, юань) и «Итого обязательств» по валютам кроме сома — с «Общим отчетом по депозитам» АБС (ЗАО АКБ Толубай, все валюты, 5 продуктов «Расчетный счет для …»). Можно посреди рабочего дня. Ничего не меняет и никуда не пишет.</div>
 <div class="row" style="margin-top:6px"><span>Файл:</span><b id="tc_name">ищу в ALL…</b><button class="tp-small" onclick="tcPick()" title="Выбрать файл казначейства">…</button><label>Лист за день<select id="tc_day" style="min-width:120px"></select></label><button onclick="tcRun()" style="padding:8px 18px;font-size:14px"><b>Сверить</b></button><span id="tc_info" class="note"></span></div>
@@ -2749,6 +2801,14 @@ function csTable(y,done){return '<table class="tp"><tr><th>Счёт</th><th>Ва
 async function csList(){let i=document.getElementById('cs_info'),r=document.getElementById('cs_result');i.className='note';i.textContent='Смотрю счета 10102, 10103…';try{let y=await api('/api/corrstmt-list',{date:v('cs_date')});let n=y.accounts.filter(a=>a.moves).length;i.textContent='Счетов: '+y.accounts.length+', с движением за '+y.day+': '+n;r.innerHTML=csTable(y,false)}catch(e){i.className='error';i.textContent=e.message}}
 async function csRun(){await asState();let x=window.__asAsk;if(!x)return;if(!confirm('Скачать выписки по корсчетам 10102, 10103 с движением за '+x.corr_day+' и положить в '+x.folder+'?'))return;let i=document.getElementById('cs_info'),r=document.getElementById('cs_result');i.className='note';i.textContent='Скачиваю…';
 try{let y=await api('/api/corrstmt-run',{date:x.corr_day});let n=y.accounts.filter(a=>a.uploaded).length;i.className='ok';i.textContent=n?'Загружено в ALL: '+n:'Движений не было — ничего не загружено';r.innerHTML=csTable(y,true)}catch(e){i.className='error';i.textContent=e.message}}
+let ddUsers=[],ddSel=new Set();
+function ddInfo(t,c){let e=document.getElementById('dd_info');e.className=c||'note';e.textContent=t}
+function ddRender(){let box=document.getElementById('dd_users'),q=v('dd_filter').toLocaleLowerCase('ru-RU');box.innerHTML='';ddUsers.filter(u=>u.name.toLocaleLowerCase('ru-RU').includes(q)).sort((a,b)=>ddSel.has(b.id)-ddSel.has(a.id)).forEach(u=>{let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=ddSel.has(u.id);i.onchange=()=>{i.checked?ddSel.add(u.id):ddSel.delete(u.id);ddCount()};l.append(i,document.createTextNode(' '+u.name));box.append(l)});ddCount()}
+function ddCount(){document.getElementById('dd_users_n').textContent='отмечено: '+ddSel.size+' — '+ddUsers.filter(u=>ddSel.has(u.id)).map(u=>u.name).join(', ')}
+async function ddInit(){if(window.__ddInit)return;window.__ddInit=1;try{let x=await api('/api/daydocs-state',{});document.getElementById('dd_date').value=x.day;let p=document.getElementById('dd_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;try{let s=localStorage.getItem('dd_printer')||localStorage.getItem('st_printer');if(s&&x.printers.includes(s))p.value=s}catch(e){}
+let u=await api('/api/memorial-users',{branch_id:'5'});ddUsers=u.users;ddSel=new Set(x.users?x.users.map(s=>s.id):ddUsers.filter(s=>x.default_names.includes(s.name.trim())).map(s=>s.id));ddRender()}catch(e){window.__ddInit=0;ddInfo(e.message,'error')}}
+async function ddRun(preview){let d=v('dd_date'),p=v('dd_printer'),parts=[...document.querySelectorAll('#dd_parts input:checked')].map(i=>i.value);if(!parts.length){ddInfo('Отметьте, что печатать','error');return}if(!preview&&!confirm('Напечатать документы дня за '+d+' на «'+p+'»?'))return;try{localStorage.setItem('dd_printer',p)}catch(e){}let users=ddUsers.filter(u=>ddSel.has(u.id));let w=preview?window.open('about:blank'):null;let r=document.getElementById('dd_result');r.innerHTML='';ddInfo((preview?'Собираю':'Собираю и печатаю')+' за '+d+'… (1–3 минуты: отчёты АБС и Excel)');
+try{let x=await api('/api/daydocs-run',{date:d,parts,users,printer:p,preview});if(w){if(x.pages)w.location='/statements-preview.pdf?'+Date.now();else w.close()}ddInfo(x.pages?(preview?'Собрано':'Отправлено на печать')+': листов '+x.pages+' за '+x.seconds+' с':'Печатать нечего',x.notes.length?'error':'ok');r.innerHTML='<table class="tp">'+x.parts.map(s=>'<tr><td>'+esc(s.part)+'</td><td'+(/ошибка/.test(s.status)?' class="error"':'')+'>'+esc(s.status)+'</td></tr>').join('')+'</table>'+x.notes.map(n=>'<p class="warn">'+esc(n)+'</p>').join('')}catch(e){if(w)w.close();ddInfo(e.message,'error')}}
 function tcFmt(x){return tpFmt(x)}
 function tcInfo(t,c){let e=document.getElementById('tc_info');e.className=c||'note';e.textContent=t}
 function tcShow(x){window.__tcFile=x.file||'';document.getElementById('tc_name').textContent=x.name||('нет файла «…akp…» в '+x.folder+' — выберите кнопкой «…»');let s=document.getElementById('tc_day');s.innerHTML='';(x.days||[]).slice().reverse().forEach(d=>s.add(new Option(d,d)));if(x.day)s.value=x.day}
@@ -2780,7 +2840,7 @@ async function pmLoad(){try{pmInfo('Загружаю журнал из АБС…
 async function pmSaveBiks(){let e=document.getElementById('pm_biks_info');try{let x=await api('/api/payments-biks-save',{text:v('pm_biks')});e.className='ok';e.textContent='Сохранено: '+Object.keys(x.biks).length+' БИК';if(pmRows.length)pmLoad()}catch(er){e.className='error';e.textContent=er.message}}
 async function pmRun(preview){let ids=pmIds();if(!ids.length){pmInfo('Ничего не отмечено','error');return}let p=v('pm_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{pmInfo(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/payments-print',{date:v('pm_date'),ids,printer:p,preview});if(w)w.location='/statements-preview.pdf?'+Date.now();if(!preview){try{localStorage.setItem('pm_printed_'+v('pm_date'),JSON.stringify([...new Set([...pmPrinted(),...ids])]))}catch(e){}pmRender()}pmInfo((preview?'Собрано':'Отправлено на печать')+': платёжек '+x.payments+', листов '+x.pages+(x.own?', не печатались (приносят сами): '+x.own:'')+(x.notes.length?'. Не получилось: '+x.notes.join('; '):''),x.notes.length?'error':'ok')}catch(e){if(w)w.close();pmInfo(e.message,'error')}}
 async function pmBook(overwrite){let ids=pmIds();try{pmInfo('Записываю в книгу «Проплаты»…');let x=await api('/api/payments-book',{date:v('pm_date'),ids,overwrite});if(x.filled){if(confirm('Лист '+x.sheet+' в книге «Проплаты» уже заполнен. Заменить его данные?'))return pmBook(true);pmInfo('Не записано: лист уже заполнен');return}let b=Object.entries(x.branches).map(([n,s])=>n+' '+s.count+' шт.').join(', ');pmInfo('Записано в лист '+x.sheet+(x.created?' (лист создан)':'')+': клиентов '+x.clients+', платёжек '+x.payments+'; '+b+(x.open_error?'. Книга не открылась сама: '+x.open_error:'. Книга открыта в Excel.'),'ok')}catch(e){pmInfo(e.message,'error')}}
-function showTab(n){if(n==='passive')psInit();if(n==='payments'){if(!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','komis']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function showTab(n){if(n==='passive')psInit();if(n==='payments'){if(!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','komis','daydocs']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -3102,6 +3162,12 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/payments-book":  # «Проплаты»: запись отчёта в книгу месяца на R:
                     payload = service.payments_book(str(data.get("date", "")), list(data.get("ids") or []),
                                                     bool(data.get("overwrite", False)))
+                elif path == "/api/daydocs-state":  # «Документы дня»: день, сотрудники ордера, принтеры
+                    payload = service.daydocs_state(str(data.get("date", "")))
+                elif path == "/api/daydocs-run":  # пачка за день: просмотр или печать (АБС — только чтение)
+                    payload = service.daydocs_run(str(data.get("date", "")), [str(p) for p in data.get("parts") or []],
+                                                  list(data.get("users") or []), str(data.get("printer", "")),
+                                                  bool(data.get("preview", False)))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:

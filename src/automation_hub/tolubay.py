@@ -104,8 +104,15 @@ REPORT_EXECUTE_PATHS = frozenset(
         f"{ROOT}/GeneralBook/RBO_15_Report/Execute",
         # формы 1, 2 для Нацбанка: «Пробный баланс» (только формирование отчёта)
         f"{ROOT}/GeneralBook/TrialBalanceReport/Execute",
+        # «Документы дня»: ордер по переоценке позиционных счетов, общий отчёт по SWIFT-переводам (только отчёты)
+        f"{ROOT}/GeneralBook/RevaluationPositionAccountsReport/Execute",
+        f"{ROOT}/Swift/CommonSwiftTransfersReport/Execute",
     }
 )
+# «Документы дня»: окна отчётов (POST отдаёт форму окна, как меню АБС) и задание «Общий отчёт по клиринг-гросс переводам»
+DAY_DOCS_FORMS = frozenset({f"{ROOT}/GeneralBook/RevaluationPositionAccountsReport", f"{ROOT}/Swift/CommonSwiftTransfersReport"})
+CLEARING_GROSS_REPORT = f"{ROOT}/ClearingGross/CommonClearingGrossReport"
+CLEARING_GROSS_REPORT_PATHS = frozenset({f"{CLEARING_GROSS_REPORT}/CheckService", f"{CLEARING_GROSS_REPORT}/Run"})
 
 # «Отчёт К3» (К 3.2 для формы 2): окно отчёта и запуск задания — только формирование отчёта
 K3_REPORT = f"{ROOT}/GeneralBook/K3Report"
@@ -497,6 +504,8 @@ class TolubayClient:
                     *RBO_REPORT_FORMS,
                     *K3_REPORT_PATHS,
                     DEPOSITS_FULL_GENERATE,
+                    *DAY_DOCS_FORMS,
+                    *CLEARING_GROSS_REPORT_PATHS,
                 }
             )
         )
@@ -938,7 +947,7 @@ class TolubayClient:
         return path
 
     def find_transactions(self, day: str, *, document_no: str = "", debit: str = "", credit: str = "",
-                          position: str = "", max_pages: int = 100) -> list[dict[str, Any]]:
+                          position: str = "", comment: str = "", max_pages: int = 100) -> list[dict[str, Any]]:
         """Поиск проводок опердневника за день (все, не только неподтверждённые): по № документа и/или счетам.
         АБС отдаёт по 20 строк на страницу — читаем все страницы (15.10.2026 проводка по счёту клиента была на 3-й)."""
         self._require_authenticated()
@@ -950,7 +959,7 @@ class TolubayClient:
                 "Currency.All": "True", "Currency.Value": "417", "ProgramModule.All": "True", "ProgramModule.Value": "Accountant",
                 "AllAccounts": "True", "trnsactionParam.DebetAccountNo": debit, "trnsactionParam.CreditAccountNo": credit,
                 "trnsactionParam.Sumn": "", "trnsactionParam.Position": position, "trnsactionParam.DocumentNo": document_no,
-                "trnsactionParam.Comment": "",
+                "trnsactionParam.Comment": comment,
             }
             payload = self._general_book_post(GENERAL_BOOK_TRANSACTIONS_LIST, fields)
             if payload.get("State") != 0 or not isinstance(payload.get("Transactions"), list):
@@ -1712,6 +1721,48 @@ class TolubayClient:
         part.write_bytes(data)
         part.replace(target)
         return target
+
+    def revaluation_order_xls(self, day: date, output_dir: str | Path, branch: str = "5") -> Path:
+        """«Ордер по переоценке позиционных счетов» за день, филиал ЗАО АКБ Толубай — XLS (только отчёт)."""
+        return self.execute_report(f"{ROOT}/GeneralBook/RevaluationPositionAccountsReport/Execute", {
+            "FileFormat.Value": "0", "Branch.All": "False", "Branch.Value": branch,
+            "ReportDate.Date": f"{day:%d.%m.%Y}", "Value": "XLS"}, output_dir, fallback_name="Ордер по переоценке").path
+
+    def swift_report_xls(self, day: date, output_dir: str | Path, currency: int = 643) -> Path:
+        """«Общий отчет по SWIFT-переводам» за день, как окно заказчика: ГО, все пользователи/системы/статусы/направления,
+        одна валюта (RUB) — XLS (только отчёт)."""
+        d = f"{day:%d.%m.%Y}"
+        return self.execute_report(f"{ROOT}/Swift/CommonSwiftTransfersReport/Execute", {
+            "Branch.All": "False", "Branch.Value": "5", "Office.All": "False", "Office.Value": "19",
+            "User.All": "True", "User.Value": "", "Currency.All": "False", "Currency.Value": str(currency),
+            "System.All": "True", "System.Value": "1", "Status.All": "True", "Status.Value": "1",
+            "DirectionType.All": "True", "DirectionType.Value": "0", "Period.StartDate": d, "Period.EndDate": d,
+            "Value": "XLS"}, output_dir, fallback_name="Общий отчет по SWIFT переводам").path
+
+    def clearing_gross_report(self, day: date, direction: int, status: int, output_dir: str | Path,
+                              timeout_seconds: float = 300.0) -> Path:
+        """«Общий отчёт по клиринг-гросс переводам» (задание АБС): ГО, все пользователи/авторизаторы/типы, статус и
+        направление (1 — входящий, 2 — исходящий), за день → XLSX (только отчёт)."""
+        self._require_authenticated()
+        model = self._extract_js_json(self._get_text(CLEARING_GROSS_REPORT), "vmJobJs")
+        stamp = day.strftime("%Y-%m-%dT00:00:00")
+        data, context = model.get("Data") or {}, model.get("Context") or {}
+        for key, value in (("Branch", 5), ("Office", 19)):
+            data[key]["All"], data[key]["Value"] = False, value
+        for key in ("User", "ApproveUser"):
+            data[key]["All"] = True
+        data.update({"ClearingGrossPaymentType": None, "ClearingGrossPaymentOperationStatus": status,
+                     "ClearingGrossPaymentDirection": direction, "StartDate": stamp, "EndDate": stamp})
+        context.update({"BranchID": 5, "OfficeID": 19, "ReportUserID": None, "ApprovedUserID": None,
+                        "ClearingGrossPaymentType": None, "ClearingGrossPaymentOperationStatus": status,
+                        "ClearingGrossPaymentDirection": direction, "StartDate": stamp, "EndDate": stamp})
+        old = self._job_ids()  # ключ задания одинаков для любых параметров — ждём только новое
+        key = self._run_job(model, check_service_path=f"{CLEARING_GROSS_REPORT}/CheckService",
+                            run_path=f"{CLEARING_GROSS_REPORT}/Run")
+        job = self._wait_for_job(key, timeout_seconds, old)
+        _, _, path = self._download_result((job.get("JobResults") or [])[0], Path(output_dir).expanduser().resolve(),
+                                           "Общий_отчет_по_клиринг_гросс_переводам")
+        return path
 
     def transaction_view(self, position: int | str, positionn: int | str = 0) -> dict[str, Any]:
         """Окно «Просмотр» проводки опердневника (суммы в валюте и в сомах) — только показ."""

@@ -326,14 +326,22 @@ def _worker_main(argv: list[str]) -> None:
         result: Any = len(doc.tobytes())
     elif command == "rows":
         result = statement_rows(Path(rest[0]))
-    elif command == "compose":  # job.json: [{"pdf": путь, "top_half": bool}] по порядку → один PDF
+    elif command == "compose":  # job.json: [{"pdf": путь, "top_half": bool, "whole": bool}] по порядку → один PDF
         out = fitz.open()
         pieces: list[Piece] = []
         for item in json.loads(Path(rest[0]).read_text(encoding="utf-8")):
+            if item.get("whole"):  # каждая страница — свой лист как есть («Документы дня»: отчёты из Excel)
+                doc = fitz.open(item["pdf"])
+                _OPEN_DOCS.append(doc)
+                pieces += [([(page, page.rect)], False) for page in doc]
+                continue
             pieces += _pieces(Path(item["pdf"]), top_half=item["top_half"])
         compose(pieces, out)
         out.save(rest[1])
         result = len(out)
+    elif command == "title":  # титульный лист «Документов дня»: дата, файл
+        from automation_hub.day_docs import title_pdf
+        result = title_pdf(rest[0], rest[1])
     elif command == "render":  # страницы → PNG 300 dpi для печати
         result = []
         doc = fitz.open(rest[0])

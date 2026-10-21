@@ -25,3 +25,4 @@ nbkr-queue/
 .env.bak*
 payments-bik.json
 payments-backup/
+day-docs-settings.json
