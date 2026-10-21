@@ -287,3 +287,33 @@ def run_day_docs(client: Any, *, day: date, parts: set[str], users: list[dict[st
         return {**summary, "pages": pages}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def run_days(client: Any, *, days: list[date], parts: set[str], printer: str, preview: Path | None = None,
+             **kw: Any) -> dict[str, Any]:
+    """«С … по …»: пачка за каждый день отдельно, по порядку. Выходные пропускаются; день, где кроме титульного
+    листа ничего нет (праздник), — тоже. Просмотр — все дни одним PDF; печать — день за днём."""
+    work = Path(tempfile.mkdtemp(prefix="tolubay-docdays-"))
+    results: list[dict[str, Any]] = []
+    jobs: list[dict[str, Any]] = []
+    try:
+        for day in days:
+            if day.weekday() >= 5:
+                continue
+            pdf = work / f"{day:%Y%m%d}.pdf"  # сначала в файл: пустой день не печатаем
+            one = run_day_docs(client, day=day, parts=parts, printer=printer, preview=pdf, **kw)
+            if parts != {"title"} and one.get("pages", 0) <= int("title" in parts):
+                one = {**one, "pages": 0, "skipped": "операций нет — не печатается"}
+            elif one.get("pages"):
+                if preview is None:
+                    print_pdf(pdf, printer, work)
+                jobs.append({"pdf": str(pdf), "top_half": False, "whole": True})
+            results.append(one)
+        pages = sum(int(r.get("pages") or 0) for r in results)
+        if preview is not None and jobs:
+            job_file = work / "job.json"
+            job_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+            _worker("compose", str(job_file), str(preview))
+        return {"days": results, "pages": pages}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

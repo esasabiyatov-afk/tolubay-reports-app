@@ -1742,15 +1742,20 @@ class ReportService:
         return {"day": day.strftime("%d.%m.%Y"), "users": saved.get("users"), "default_names": rko, **printers()}
 
     def daydocs_run(self, day_text: str, parts: list[str], users: list[dict[str, Any]], printer: str,
-                    preview: bool) -> dict[str, Any]:
+                    preview: bool, last_text: str = "") -> dict[str, Any]:
         from automation_hub import day_docs
 
         if not preview:  # заказчик 21.10.2026: пока только просмотр — печать включим после его проверки
             raise ValueError("Печать пока отключена — только просмотр")
         day = datetime.strptime(day_text.strip(), "%d.%m.%Y").date()
+        last = datetime.strptime(last_text.strip(), "%d.%m.%Y").date() if last_text.strip() else None
+        if last is not None and last < day:
+            raise ValueError("«По» раньше, чем «С»")
+        if last is not None and (last - day).days > 31:
+            raise ValueError("Период больше месяца — разбейте на части")
         opday = _acc_opday(self)
-        if day > opday:
-            raise ValueError(f"День {day:%d.%m.%Y} в АБС ещё не наступил (опердень {opday:%d.%m.%Y})")
+        if (last or day) > opday:
+            raise ValueError(f"День {last or day:%d.%m.%Y} в АБС ещё не наступил (опердень {opday:%d.%m.%Y})")
         wanted = {p for p in parts if p in day_docs.PARTS}
         if not wanted:
             raise ValueError("Отметьте, что печатать")
@@ -1762,11 +1767,22 @@ class ReportService:
         report = self.forms[MEMORIAL_ORDER_REPORT]
         target = Path(tempfile.gettempdir()) / "tolubay-docday-preview.pdf" if preview else None
         started = time.monotonic()
-        result = self.with_relogin(lambda: day_docs.run_day_docs(
-            self.require_client(), day=day, parts=wanted, users=users,
-            memorial_fields=lambda user_id, d: memorial_order_fields(report, branch_id="5", office_id="19",
-                                                                      user_id=user_id, report_date=d),
-            memorial_action=report["forms"][0]["action"], printer=printer, preview=target))
+        common = dict(parts=wanted, users=users, printer=printer, preview=target, memorial_action=report["forms"][0]["action"],
+                      memorial_fields=lambda user_id, d: memorial_order_fields(report, branch_id="5", office_id="19",
+                                                                               user_id=user_id, report_date=d))
+        if last is None or last == day:
+            result = self.with_relogin(lambda: day_docs.run_day_docs(self.require_client(), day=day, **common))
+        else:  # «с … по …»: пачка за каждый рабочий день по порядку
+            days = [day + timedelta(days=i) for i in range((last - day).days + 1)]
+            many = self.with_relogin(lambda: day_docs.run_days(self.require_client(), days=days, **common))
+            rows: list[dict[str, str]] = []
+            notes: list[str] = []
+            for one in many["days"]:
+                rows.append({"part": f"— {one['day']} —", "status": one.get("skipped") or f"листов: {one.get('pages', 0)}"})
+                if not one.get("skipped"):
+                    rows += one["parts"]
+                notes += [f"{one['day']}: {n}" for n in one["notes"]]
+            result = {"day": f"{day:%d.%m.%Y} – {last:%d.%m.%Y}", "parts": rows, "notes": notes, "pages": many["pages"]}
         if target is not None and result.get("pages"):
             self.statements_preview = target.read_bytes()
             target.unlink(missing_ok=True)
@@ -2513,6 +2529,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <div id="tab_daydocs" class="hidden"><section class="run"><h2>Документы дня РКО ю/л ОУ</h2>
 <div class="note">Одной пачкой по порядку: титульный лист, сводный мемориальный ордер (по сотрудникам ниже), ордер по переоценке позиционных счетов, документы проводок «конвертация» (кроме iBank), клиринг-гросс входящие (подтверждён) и исходящие (отправлен), SWIFT в рублях, выписки счетов 606 в сомах (только с движением; короткие — по две на лист). Отчёты оформляются в Excel сами (лишние столбцы, исполнитель и контролер, вписать по ширине).</div>
 <div class="row" style="margin-top:6px"><label>За день<input id="dd_date" style="width:110px"></label><label style="display:none">Принтер<select id="dd_printer" style="min-width:200px"></select></label><button onclick="ddRun(true)" style="padding:8px 18px;font-size:14px"><b>Просмотр без печати</b></button><span id="dd_info" class="note"></span></div>
+<div class="row" style="margin-top:6px"><label>За период с<input id="dd_from" style="width:110px"></label><label>по<input id="dd_to" style="width:110px"></label><button onclick="ddRun(true,1)" style="padding:8px 18px;font-size:14px"><b>Просмотр за период</b></button><span class="note">каждый рабочий день — своя пачка (с титульным листом); выходные и дни без операций пропускаются</span></div>
 <div class="row mn-opts" id="dd_parts"><label><input type="checkbox" value="title" checked>Титульный лист</label><label><input type="checkbox" value="memorial" checked>Мемориальный ордер</label><label><input type="checkbox" value="reval" checked>Ордер по переоценке</label><label><input type="checkbox" value="conv" checked>Конвертации</label><label><input type="checkbox" value="cg_in" checked>Клиринг-гросс входящие</label><label><input type="checkbox" value="cg_out" checked>Клиринг-гросс исходящие</label><label><input type="checkbox" value="swift" checked>SWIFT</label><label><input type="checkbox" value="accounts" checked>Выписки счетов 606</label></div>
 <div id="dd_result"></div></section>
 <section><details><summary>Сотрудники для мемориального ордера (<span id="dd_users_n">…</span>)</summary><input id="dd_filter" placeholder="Поиск сотрудника" oninput="ddRender()"><div id="dd_users" class="users" style="grid-auto-rows:max-content"></div><p class="note">Ордер — отдельно по каждому отмеченному (как на вкладке «Мемориальный ордер»). Выбор запоминается при печати/просмотре.</p></details></section></div>
@@ -2807,10 +2824,10 @@ let ddUsers=[],ddSel=new Set();
 function ddInfo(t,c){let e=document.getElementById('dd_info');e.className=c||'note';e.textContent=t}
 function ddRender(){let box=document.getElementById('dd_users'),q=v('dd_filter').toLocaleLowerCase('ru-RU');box.innerHTML='';ddUsers.filter(u=>u.name.toLocaleLowerCase('ru-RU').includes(q)).sort((a,b)=>ddSel.has(b.id)-ddSel.has(a.id)).forEach(u=>{let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=ddSel.has(u.id);i.onchange=()=>{i.checked?ddSel.add(u.id):ddSel.delete(u.id);ddCount()};l.append(i,document.createTextNode(' '+u.name));box.append(l)});ddCount()}
 function ddCount(){document.getElementById('dd_users_n').textContent='отмечено: '+ddSel.size+' — '+ddUsers.filter(u=>ddSel.has(u.id)).map(u=>u.name).join(', ')}
-async function ddInit(){if(window.__ddInit)return;window.__ddInit=1;try{let x=await api('/api/daydocs-state',{});document.getElementById('dd_date').value=x.day;let p=document.getElementById('dd_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;try{let s=localStorage.getItem('dd_printer')||localStorage.getItem('st_printer');if(s&&x.printers.includes(s))p.value=s}catch(e){}
+async function ddInit(){if(window.__ddInit)return;window.__ddInit=1;try{let x=await api('/api/daydocs-state',{});document.getElementById('dd_date').value=x.day;document.getElementById('dd_from').value=x.day;document.getElementById('dd_to').value=x.day;let p=document.getElementById('dd_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;try{let s=localStorage.getItem('dd_printer')||localStorage.getItem('st_printer');if(s&&x.printers.includes(s))p.value=s}catch(e){}
 let u=await api('/api/memorial-users',{branch_id:'5'});ddUsers=u.users;ddSel=new Set(x.users?x.users.map(s=>s.id):ddUsers.filter(s=>x.default_names.includes(s.name.trim())).map(s=>s.id));ddRender()}catch(e){window.__ddInit=0;ddInfo(e.message,'error')}}
-async function ddRun(preview){let d=v('dd_date'),p=v('dd_printer'),parts=[...document.querySelectorAll('#dd_parts input:checked')].map(i=>i.value);if(!parts.length){ddInfo('Отметьте, что печатать','error');return}if(!preview&&!confirm('Напечатать документы дня за '+d+' на «'+p+'»?'))return;try{localStorage.setItem('dd_printer',p)}catch(e){}let users=ddUsers.filter(u=>ddSel.has(u.id));let w=preview?window.open('about:blank'):null;let r=document.getElementById('dd_result');r.innerHTML='';ddInfo((preview?'Собираю':'Собираю и печатаю')+' за '+d+'… (1–3 минуты: отчёты АБС и Excel)');
-try{let x=await api('/api/daydocs-run',{date:d,parts,users,printer:p,preview});if(w){if(x.pages)w.location='/statements-preview.pdf?'+Date.now();else w.close()}ddInfo(x.pages?(preview?'Собрано':'Отправлено на печать')+': листов '+x.pages+' за '+x.seconds+' с':'Печатать нечего',x.notes.length?'error':'ok');r.innerHTML='<table class="tp">'+x.parts.map(s=>'<tr><td>'+esc(s.part)+'</td><td'+(/ошибка/.test(s.status)?' class="error"':'')+'>'+esc(s.status)+'</td></tr>').join('')+'</table>'+x.notes.map(n=>'<p class="warn">'+esc(n)+'</p>').join('')}catch(e){if(w)w.close();ddInfo(e.message,'error')}}
+async function ddRun(preview,period){let d=v(period?'dd_from':'dd_date'),to=period?v('dd_to'):'',p=v('dd_printer'),parts=[...document.querySelectorAll('#dd_parts input:checked')].map(i=>i.value);if(!parts.length){ddInfo('Отметьте, что печатать','error');return}if(!preview&&!confirm('Напечатать документы дня за '+d+' на «'+p+'»?'))return;try{localStorage.setItem('dd_printer',p)}catch(e){}let users=ddUsers.filter(u=>ddSel.has(u.id));let w=preview?window.open('about:blank'):null;let r=document.getElementById('dd_result');r.innerHTML='';ddInfo((preview?'Собираю':'Собираю и печатаю')+' за '+d+(to&&to!=d?' – '+to:'')+'… (1–3 минуты на день: отчёты АБС и Excel)');
+try{let x=await api('/api/daydocs-run',{date:d,date_to:to,parts,users,printer:p,preview});if(w){if(x.pages)w.location='/statements-preview.pdf?'+Date.now();else w.close()}ddInfo(x.pages?(preview?'Собрано':'Отправлено на печать')+': листов '+x.pages+' за '+x.seconds+' с':'Печатать нечего',x.notes.length?'error':'ok');r.innerHTML='<table class="tp">'+x.parts.map(s=>'<tr><td>'+esc(s.part)+'</td><td'+(/ошибка/.test(s.status)?' class="error"':'')+'>'+esc(s.status)+'</td></tr>').join('')+'</table>'+x.notes.map(n=>'<p class="warn">'+esc(n)+'</p>').join('')}catch(e){if(w)w.close();ddInfo(e.message,'error')}}
 function tcFmt(x){return tpFmt(x)}
 function tcInfo(t,c){let e=document.getElementById('tc_info');e.className=c||'note';e.textContent=t}
 function tcShow(x){window.__tcFile=x.file||'';document.getElementById('tc_name').textContent=x.name||('нет файла «…akp…» в '+x.folder+' — выберите кнопкой «…»');let s=document.getElementById('tc_day');s.innerHTML='';(x.days||[]).slice().reverse().forEach(d=>s.add(new Option(d,d)));if(x.day)s.value=x.day}
@@ -3169,7 +3186,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/daydocs-run":  # пачка за день: просмотр или печать (АБС — только чтение)
                     payload = service.daydocs_run(str(data.get("date", "")), [str(p) for p in data.get("parts") or []],
                                                   list(data.get("users") or []), str(data.get("printer", "")),
-                                                  bool(data.get("preview", False)))
+                                                  bool(data.get("preview", False)), str(data.get("date_to", "")))
                 elif path == "/api/download":
                     payload = {"paths": service.download(str(data.get("output_dir", "")))}
                 else:

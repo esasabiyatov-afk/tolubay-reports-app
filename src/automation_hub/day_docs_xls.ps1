@@ -3,44 +3,63 @@
 # Job — JSON [{id, kind, src, pdf, day}], kind: cg (клиринг-гросс), swift, account (выписка счёта), reval (переоценка),
 # plain (как есть).
 # Все книги — в одном запуске Excel (на 03 запуск Excel — несколько секунд). Итог по книге — строка JSON.
+# К ячейкам Excel обращаемся через G/GA/Put/M (InvokeMember), а не $range.Text: на 03 (PowerShell 4, Excel 2013)
+# обычный вызов к ячейке — 0,05–0,1 с, и один SWIFT правился 6 минут; InvokeMember — в 50 раз быстрее.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8  # тексты ошибок Excel — по-русски, Python читает UTF-8
 $items = Get-Content -LiteralPath $Job -Raw -Encoding UTF8 | ConvertFrom-Json
 $excel = $null
+$CO = [System.__ComObject]
+$BF = [Reflection.BindingFlags]
+
+function Raw($o) { if ($o -is [Management.Automation.PSObject]) { return , $o.psobject.BaseObject } return , $o }
+function G($o, [string]$n) { return , $CO.InvokeMember($n, $BF::GetProperty, $null, (Raw $o), $null) }
+function ComArgs([object[]]$a) { for ($i = 0; $i -lt $a.Count; $i++) { $a[$i] = Raw $a[$i] }; return , $a }
+function GA($o, [string]$n, [object[]]$a) { return , $CO.InvokeMember($n, $BF::GetProperty, $null, (Raw $o), (ComArgs $a)) }
+function Put($o, [string]$n, $v) { [void]$CO.InvokeMember($n, $BF::SetProperty, $null, (Raw $o), @((Raw $v))) }
+function M($o, [string]$n, [object[]]$a = @()) { return , $CO.InvokeMember($n, $BF::InvokeMethod, $null, (Raw $o), (ComArgs $a)) }
+function Cell($ws, [int]$r, [int]$c) { return , (GA (G $ws 'Cells') 'Item' @($r, $c)) }
+function Rng($ws, [int]$r1, [int]$c1, [int]$r2, [int]$c2) { return , (GA $ws 'Range' @((Cell $ws $r1 $c1), (Cell $ws $r2 $c2))) }
+function Row($ws, [int]$r) { return , (GA (G $ws 'Rows') 'Item' @($r)) }
+function Col($ws, [int]$c) { return , (GA (G $ws 'Columns') 'Item' @($c)) }
+function Text($o) { return ([string](G $o 'Text')).Trim() }
+
+function LastCol($ws) {
+    $used = G $ws 'UsedRange'
+    return [int](G $used 'Column') + [int](G (G $used 'Columns') 'Count') - 1
+}
 
 function Pages($ws) {
-    try { return [int]$ws.PageSetup.Pages.Count } catch { return [int]$ws.HPageBreaks.Count + 1 }
+    try { return [int](G (G (G $ws 'PageSetup') 'Pages') 'Count') } catch { return [int](G (G $ws 'HPageBreaks') 'Count') + 1 }
 }
 
 function Setup($ws, [bool]$landscape) {
-    $ps = $ws.PageSetup
-    try { $ps.PaperSize = 9 } catch { }  # A4 (если драйвер принтера позволяет)
-    $ps.Orientation = $(if ($landscape) { 2 } else { 1 })
-    $ps.Zoom = $false
-    $ps.FitToPagesWide = 1
-    $ps.FitToPagesTall = $false
+    $ps = G $ws 'PageSetup'
+    try { Put $ps 'PaperSize' 9 } catch { }  # A4 (если драйвер принтера позволяет)
+    Put $ps 'Orientation' $(if ($landscape) { 2 } else { 1 })
+    Put $ps 'Zoom' $false
+    Put $ps 'FitToPagesWide' 1
+    Put $ps 'FitToPagesTall' $false
 }
 
-function LastRow($ws) {
-    $used = $ws.UsedRange
-    $last = $used.Row + $used.Rows.Count - 1
-    $cols = $used.Column + $used.Columns.Count - 1
-    while ($last -gt 1 -and $excel.WorksheetFunction.CountA($ws.Range($ws.Cells.Item($last, 1), $ws.Cells.Item($last, $cols))) -eq 0) { $last-- }
-    return $last
+function LastRow($ws) {  # последняя непустая строка: поиск «*» с конца листа (xlFormulas, по строкам, назад)
+    $hit = M (G $ws 'Cells') 'Find' @('*', [Type]::Missing, -4123, 2, 1, 2, $false, $false, $false)
+    if ($null -eq $hit) { return 1 }
+    return [int](G $hit 'Row')
 }
 
 # «Исполнитель:» на 3 строки ниже последней строки, через строку «Контролер:», строка между ними 65 px.
 # Если из-за подписей добавляется лист — сначала сокращаем отступ (3 → 1 строка), потом высоту строки между ними.
 function Sign($ws, [int]$row, [int]$col) {
-    $std = $ws.StandardHeight
+    $std = G $ws 'StandardHeight'
     $state = @{ rows = @() }
     $place = {
         param([int]$skip, [double]$px)
-        foreach ($r in $state.rows) { $ws.Cells.Item($r, $col).ClearContents() | Out-Null; $ws.Rows.Item($r).RowHeight = $std }
+        foreach ($r in $state.rows) { [void](M (Cell $ws $r $col) 'ClearContents'); Put (Row $ws $r) 'RowHeight' $std }
         $a = $row + $skip
-        $ws.Cells.Item($a, $col).Value2 = 'Исполнитель:'
-        $ws.Rows.Item($a + 1).RowHeight = $px * 0.75
-        $ws.Cells.Item($a + 2, $col).Value2 = 'Контролер:'
+        Put (Cell $ws $a $col) 'Value2' 'Исполнитель:'
+        Put (Row $ws ($a + 1)) 'RowHeight' ($px * 0.75)
+        Put (Cell $ws ($a + 2) $col) 'Value2' 'Контролер:'
         $state.rows = @($a, ($a + 1), ($a + 2))
     }
     & $place 1 15
@@ -52,127 +71,134 @@ function Sign($ws, [int]$row, [int]$col) {
     return 'min'
 }
 
-# Автоподбор ширины не видит объединённые ячейки: суммы в них становятся «#####» — расширяем их последний столбец
+# Непустые ячейки диапазона (SpecialCells — без перебора пустых)
+function Filled($range) {
+    $cells = G $range 'Cells'
+    if ([int](G $cells 'Count') -eq 1) { return , @(GA $cells 'Item' @(1, 1)) }  # у одной ячейки SpecialCells ищет по всему листу
+    try { $found = M $range 'SpecialCells' @(2) } catch { return , @() }  # xlCellTypeConstants; пусто — ошибка
+    return , @(foreach ($c in (G $found 'Cells')) { Raw $c })
+}
+
+# Автоподбор ширины не видит объединённые ячейки: суммы в них становятся «#####» — расширяем их последний столбец.
+# Только ячейки с числами (SpecialCells): перебор всего листа по ячейкам на 03 шёл 5,5 минуты
 function FixHashes($ws) {
-    $used = $ws.UsedRange
-    $values = $used.Value2
-    for ($r = 1; $r -le $used.Rows.Count; $r++) {
-        for ($c = 1; $c -le $used.Columns.Count; $c++) {
-            if (-not ($values[$r, $c] -is [double])) { continue }
-            $cell = $used.Cells.Item($r, $c)
-            $area = $cell.MergeArea
-            $col = $area.Columns.Item($area.Columns.Count).EntireColumn
-            for ($i = 0; $i -lt 40 -and ([string]$cell.Text).StartsWith('#'); $i++) { $col.ColumnWidth = [double]$col.ColumnWidth + 1 }
-        }
+    try { $nums = M (G $ws 'UsedRange') 'SpecialCells' @(2, 1) } catch { return }  # xlCellTypeConstants, xlNumbers; нет чисел — ошибка
+    foreach ($cell in (G $nums 'Cells')) {
+        if (-not (Text $cell).StartsWith('#')) { continue }
+        $area = G $cell 'MergeArea'
+        $cols = G $area 'Columns'
+        $col = G (GA $cols 'Item' @([int](G $cols 'Count'))) 'EntireColumn'
+        for ($i = 0; $i -lt 40 -and (Text $cell).StartsWith('#'); $i++) { Put $col 'ColumnWidth' ([double](G $col 'ColumnWidth') + 1) }
     }
 }
 
-function FindCell($ws, [string]$text) {
-    $used = $ws.UsedRange
-    return $used.Find($text, [Type]::Missing, -4163, 2, 1, 1, $false, $false, $false)  # xlValues, xlPart, по строкам
+function FindCell($ws, [string]$text) {  # xlValues, xlPart, по строкам
+    return , (M (G $ws 'UsedRange') 'Find' @($text, [Type]::Missing, -4163, 2, 1, 1, $false, $false, $false))
 }
 
-function FindWhole($ws, [string]$text) {
-    $used = $ws.UsedRange
-    return $used.Find($text, [Type]::Missing, -4163, 1, 1, 1, $false, $false, $false)  # xlWhole
+function FindWhole($ws, [string]$text) {  # xlWhole
+    return , (M (G $ws 'UsedRange') 'Find' @($text, [Type]::Missing, -4163, 1, 1, 1, $false, $false, $false))
 }
 
 function Cg($ws, [string]$day) {
     # 4.1.1 лишние столбцы — по заголовкам первой строки, справа налево
     $drop = @('Формат', 'Банк/Клиент', 'Бик отправителя', 'Бик получателя', 'Статус', 'Дата статуса', 'Счет ГК Дт',
               'Счет ГК Кт', 'Исполнитель', 'Авторизатор', '[Таблица]', 'Филиал')
-    $cols = $ws.UsedRange.Column + $ws.UsedRange.Columns.Count - 1
+    $cols = LastCol $ws
     for ($c = $cols; $c -ge 1; $c--) {
-        if ($drop -contains ([string]$ws.Cells.Item(1, $c).Text).Trim()) { $ws.Columns.Item($c).Delete() | Out-Null }
+        if ($drop -contains (Text (Cell $ws 1 $c))) { [void](M (Col $ws $c) 'Delete') }
     }
     $head = @{}
     $width = @{}  # ширина столбцов из АБС — потолок для автоширины
-    $cols = $ws.UsedRange.Column + $ws.UsedRange.Columns.Count - 1
-    for ($c = 1; $c -le $cols; $c++) { $head[([string]$ws.Cells.Item(1, $c).Text).Trim()] = $c; $width[$c] = [double]$ws.Columns.Item($c).ColumnWidth }
+    $cols = LastCol $ws
+    for ($c = 1; $c -le $cols; $c++) { $head[(Text (Cell $ws 1 $c))] = $c; $width[$c] = [double](G (Col $ws $c) 'ColumnWidth') }
     $last = LastRow $ws
     $total = $null  # строка «Кол-во» внизу отчёта АБС
-    for ($r = 2; $r -le $last; $r++) { if (([string]$ws.Cells.Item($r, 1).Text).Trim() -like 'Кол-во*') { $total = $r; break } }
+    for ($r = 2; $r -le $last; $r++) { if ((Text (Cell $ws $r 1)) -like 'Кол-во*') { $total = $r; break } }
     $end = $(if ($total) { $total - 1 } else { $last })
     # 4.1.2 номера счетов — текстом, все цифры
     foreach ($name in @('Счет клиента отправителя', 'Счет клиента получателя')) {
         if (-not $head.ContainsKey($name)) { continue }
         $c = $head[$name]
         for ($r = 2; $r -le $end; $r++) {
-            $cell = $ws.Cells.Item($r, $c)
-            $value = $cell.Value2
-            $cell.NumberFormat = '@'
-            if ($value -is [double]) { $cell.Value2 = ([decimal]$value).ToString('0') }
+            $cell = Cell $ws $r $c
+            $value = G $cell 'Value2'
+            Put $cell 'NumberFormat' '@'
+            if ($value -is [double]) { Put $cell 'Value2' (([decimal]$value).ToString('0')) }
         }
     }
     # 4.1.3 количество по столбцу «Гросс/Клиринг» — внизу, в строке «Кол-во»
     $gc = $head['Гросс/Клиринг']
     $count = 0
-    for ($r = 2; $r -le $end; $r++) { if (([string]$ws.Cells.Item($r, $gc).Text).Trim()) { $count++ } }
+    for ($r = 2; $r -le $end; $r++) { if (Text (Cell $ws $r $gc)) { $count++ } }
     if (-not $total) { $total = $last + 1 }
-    $ws.Cells.Item($total, $gc).Value2 = [double]$count  # Int32 через COM здесь не проходит, число — double
+    Put (Cell $ws $total $gc) 'Value2' ([double]$count)  # Int32 через COM здесь не проходит, число — double
     # 4.1.4 строка сверху, над «Назначение платежа» — дата отчёта
-    $ws.Rows.Item(1).Insert() | Out-Null
+    [void](M (Row $ws 1) 'Insert')
     $total++
-    $dc = $ws.Cells.Item(1, $head['Назначение платежа'])
-    $dc.NumberFormat = '@'
-    $dc.Value2 = $day
-    $dc.HorizontalAlignment = -4152  # xlRight: дата у правого края ячейки (заказчик 21.10.2026)
+    $dc = Cell $ws 1 $head['Назначение платежа']
+    Put $dc 'NumberFormat' '@'
+    Put $dc 'Value2' $day
+    Put $dc 'HorizontalAlignment' (-4152)  # xlRight: дата у правого края ячейки (заказчик 21.10.2026)
     # 4.1.0 ширина столбцов и высота строк — по содержимому. Длинные названия и назначения (в исходящих их много)
     # растягивали столбцы в одну строку, и вписывание в лист мельчило шрифт: шире, чем в АБС, не делаем — переносим по словам
-    $ws.Cells.EntireColumn.AutoFit() | Out-Null
+    [void](M (G (G $ws 'Cells') 'EntireColumn') 'AutoFit')
     for ($c = 1; $c -le $cols; $c++) {
-        if ([double]$ws.Columns.Item($c).ColumnWidth -gt $width[$c]) {
-            $ws.Columns.Item($c).ColumnWidth = $width[$c]
-            $ws.Range($ws.Cells.Item(3, $c), $ws.Cells.Item($total - 1, $c)).WrapText = $true
+        $column = Col $ws $c
+        if ([double](G $column 'ColumnWidth') -gt $width[$c]) {
+            Put $column 'ColumnWidth' $width[$c]
+            Put (Rng $ws 3 $c ($total - 1) $c) 'WrapText' $true
         }
     }
-    $ws.Cells.EntireRow.AutoFit() | Out-Null
+    [void](M (G (G $ws 'Cells') 'EntireRow') 'AutoFit')
     FixHashes $ws
     # 4.1.6 разметка страницы
     Setup $ws $true
-    $ps = $ws.PageSetup
-    $ps.TopMargin = $excel.CentimetersToPoints(3.5)
-    $ps.BottomMargin = $excel.CentimetersToPoints(1.9)
-    $ps.LeftMargin = $excel.CentimetersToPoints(0.3)
-    $ps.RightMargin = $excel.CentimetersToPoints(0.3)
-    $ps.CenterHorizontally = $true
-    $ps.CenterVertically = $false
+    $ps = G $ws 'PageSetup'
+    Put $ps 'TopMargin' (M $excel 'CentimetersToPoints' @(3.5))
+    Put $ps 'BottomMargin' (M $excel 'CentimetersToPoints' @(1.9))
+    Put $ps 'LeftMargin' (M $excel 'CentimetersToPoints' @(0.3))
+    Put $ps 'RightMargin' (M $excel 'CentimetersToPoints' @(0.3))
+    Put $ps 'CenterHorizontally' $true
+    Put $ps 'CenterVertically' $false
     # 4.1.5 подписи — в столбце B
     $sign = Sign $ws $total 2
     return @{ rows = $count; sign = $sign }
 }
 
 function Swift($ws) {
-    $ws.Rows.Item(3).Delete() | Out-Null  # служебная строка АБС
+    [void](M (Row $ws 3) 'Delete')  # служебная строка АБС
     $last = LastRow $ws
     # в самом низу — одинокое число (номер страницы АБС): убрать
-    $cols = $ws.UsedRange.Column + $ws.UsedRange.Columns.Count - 1
-    $cells = @(); for ($c = 1; $c -le $cols; $c++) { $t = ([string]$ws.Cells.Item($last, $c).Text).Trim(); if ($t) { $cells += , @($c, $t) } }
-    if ($cells.Count -eq 1 -and $cells[0][1] -match '^\d+$') { $ws.Cells.Item($last, $cells[0][0]).MergeArea.ClearContents() | Out-Null; $last = LastRow $ws }
-    $ws.Cells.EntireColumn.AutoFit() | Out-Null
+    $cols = LastCol $ws
+    $cells = @(); foreach ($cell in (Filled (Rng $ws $last 1 $last $cols))) { $t = Text $cell; if ($t) { $cells += , @([int](G $cell 'Column'), $t) } }
+    if ($cells.Count -eq 1 -and $cells[0][1] -match '^\d+$') { [void](M (G (Cell $ws $last $cells[0][0]) 'MergeArea') 'ClearContents'); $last = LastRow $ws }
+    [void](M (G (G $ws 'Cells') 'EntireColumn') 'AutoFit')
     FixHashes $ws
     # «Получатель» — переносить по словам, как «Отправитель» (ширина — как у столбцов отправителя): лист уже, шрифт крупнее
     $recv = FindWhole $ws 'Получатель'
     $send = FindWhole $ws 'Отправитель'
     if ($null -ne $recv -and $null -ne $send) {
-        $area = $send.MergeArea
+        $area = G $send 'MergeArea'
+        $first = [int](G $area 'Column')
         [double]$w = 0
-        for ($i = 1; $i -le $area.Columns.Count; $i++) { $w += [double]$ws.Columns.Item($area.Column + $i - 1).ColumnWidth }
-        $rc = [int]$recv.Column
-        $ws.Columns.Item($rc).ColumnWidth = [double][Math]::Min(255.0, [Math]::Max($w, 12.0))
-        for ($r = $recv.Row + 1; $r -le $last; $r++) {
-            $cell = $ws.Cells.Item($r, $rc)
-            if (-not ([string]$cell.Text).Trim()) { continue }
-            $h = [double]$ws.Rows.Item($r).RowHeight
-            $cell.WrapText = $true
-            $ws.Rows.Item($r).AutoFit() | Out-Null  # объединённые ячейки отправителя автовысота не видит — высоту не уменьшаем
-            if ([double]$ws.Rows.Item($r).RowHeight -lt $h) { $ws.Rows.Item($r).RowHeight = $h }
+        for ($i = 0; $i -lt [int](G (G $area 'Columns') 'Count'); $i++) { $w += [double](G (Col $ws ($first + $i)) 'ColumnWidth') }
+        $rc = [int](G $recv 'Column')
+        $top = [int](G $recv 'Row') + 1
+        Put (Col $ws $rc) 'ColumnWidth' ([double][Math]::Min(255.0, [Math]::Max($w, 12.0)))
+        foreach ($cell in (Filled (Rng $ws $top $rc ([Math]::Max($last, $top)) $rc))) {
+            if (-not (Text $cell)) { continue }
+            $row = Row $ws ([int](G $cell 'Row'))
+            $h = [double](G $row 'RowHeight')
+            Put $cell 'WrapText' $true
+            [void](M $row 'AutoFit')  # объединённые ячейки отправителя автовысота не видит — высоту не уменьшаем
+            if ([double](G $row 'RowHeight') -lt $h) { Put $row 'RowHeight' $h }
         }
     }
     Setup $ws $false
     # подписи — под последней строкой («Количество: … Сумма: …»), в столбце «Сумма:»
     $col = 2
-    for ($c = 1; $c -le $cols; $c++) { if (([string]$ws.Cells.Item($last, $c).Text).Trim() -like 'Сумм*') { $col = $c; break } }
+    foreach ($cell in (Filled (Rng $ws $last 1 $last $cols))) { if ((Text $cell) -like 'Сумм*') { $col = [int](G $cell 'Column'); break } }
     $sign = Sign $ws $last $col
     return @{ sign = $sign }
 }
@@ -182,26 +208,26 @@ function Reval($ws) {
     $hit = FindCell $ws 'Контролер'
     if ($null -ne $hit) {
         $last = LastRow $ws
-        $ws.Range($ws.Rows.Item($hit.Row), $ws.Rows.Item($last)).Delete() | Out-Null
+        [void](M (GA $ws 'Range' @((Row $ws ([int](G $hit 'Row'))), (Row $ws $last))) 'Delete')
     }
-    Setup $ws ($ws.PageSetup.Orientation -eq 2)
+    Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
     return @{}
 }
 
 function Account($ws) {
     $hit = FindCell $ws 'Дата печати'
-    if ($null -ne $hit) { $hit.MergeArea.ClearContents() | Out-Null }
+    if ($null -ne $hit) { [void](M (G $hit 'MergeArea') 'ClearContents') }
     $last = LastRow $ws
     # длинное «Назначение платежа» (последний столбец) Excel печатает целиком правее таблицы — и вписывание
     # по ширине делает всё мелким; переносим текст по словам внутри столбца
-    $cols = $ws.UsedRange.Column + $ws.UsedRange.Columns.Count - 1
-    $ws.Range($ws.Cells.Item(5, $cols), $ws.Cells.Item($last, $cols)).WrapText = $true
-    $ws.Range($ws.Cells.Item(5, 1), $ws.Cells.Item($last, $cols)).Rows.AutoFit() | Out-Null
-    $ws.PageSetup.PrintArea = $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item($last + 6, $cols)).Address()
+    $cols = LastCol $ws
+    Put (Rng $ws 5 $cols $last $cols) 'WrapText' $true
+    [void](M (G (Rng $ws 5 1 $last $cols) 'Rows') 'AutoFit')
+    Put (G $ws 'PageSetup') 'PrintArea' (G (Rng $ws 1 1 ($last + 6) $cols) 'Address')
     Setup $ws $false
     # подписи — в столбце «Корреспондент»
     $head = FindWhole $ws 'Корреспондент'
-    $sign = Sign $ws $last $(if ($null -ne $head) { $head.Column } else { 1 })
+    $sign = Sign $ws $last $(if ($null -ne $head) { [int](G $head 'Column') } else { 1 })
     return @{ sign = $sign }
 }
 
@@ -220,7 +246,7 @@ try {
                 'swift' { $info = Swift $ws }
                 'account' { $info = Account $ws }
                 'reval' { $info = Reval $ws }
-                default { Setup $ws ($ws.PageSetup.Orientation -eq 2); $info = @{} }
+                default { Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2); $info = @{} }
             }
             $book.Save() | Out-Null
             $ws.ExportAsFixedFormat(0, $item.pdf, 0, $false, $false)  # xlTypePDF, стандартное качество
