@@ -1745,6 +1745,8 @@ class ReportService:
                     preview: bool) -> dict[str, Any]:
         from automation_hub import day_docs
 
+        if not preview:  # заказчик 21.10.2026: пока только просмотр — печать включим после его проверки
+            raise ValueError("Печать пока отключена — только просмотр")
         day = datetime.strptime(day_text.strip(), "%d.%m.%Y").date()
         opday = _acc_opday(self)
         if day > opday:
@@ -2510,7 +2512,7 @@ body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:non
 <textarea id="pm_biks" rows="10" style="width:100%"></textarea><div class="row"><button onclick="pmSaveBiks()"><b>Сохранить перечень</b></button><span id="pm_biks_info" class="note"></span></div></details></section></div>
 <div id="tab_daydocs" class="hidden"><section class="run"><h2>Документы дня РКО ю/л ОУ</h2>
 <div class="note">Одной пачкой по порядку: титульный лист, сводный мемориальный ордер (по сотрудникам ниже), ордер по переоценке позиционных счетов, документы проводок «конвертация» (кроме iBank), клиринг-гросс входящие (подтверждён) и исходящие (отправлен), SWIFT в рублях, выписки счетов 606 в сомах (только с движением; короткие — по две на лист). Отчёты оформляются в Excel сами (лишние столбцы, исполнитель и контролер, вписать по ширине).</div>
-<div class="row" style="margin-top:6px"><label>За день<input id="dd_date" style="width:110px"></label><label>Принтер<select id="dd_printer" style="min-width:200px"></select></label><button onclick="ddRun(false)" style="padding:8px 18px;font-size:14px"><b>Печатать</b></button><button onclick="ddRun(true)">Просмотр без печати</button><span id="dd_info" class="note"></span></div>
+<div class="row" style="margin-top:6px"><label>За день<input id="dd_date" style="width:110px"></label><label style="display:none">Принтер<select id="dd_printer" style="min-width:200px"></select></label><button onclick="ddRun(true)" style="padding:8px 18px;font-size:14px"><b>Просмотр без печати</b></button><span id="dd_info" class="note"></span></div>
 <div class="row mn-opts" id="dd_parts"><label><input type="checkbox" value="title" checked>Титульный лист</label><label><input type="checkbox" value="memorial" checked>Мемориальный ордер</label><label><input type="checkbox" value="reval" checked>Ордер по переоценке</label><label><input type="checkbox" value="conv" checked>Конвертации</label><label><input type="checkbox" value="cg_in" checked>Клиринг-гросс входящие</label><label><input type="checkbox" value="cg_out" checked>Клиринг-гросс исходящие</label><label><input type="checkbox" value="swift" checked>SWIFT</label><label><input type="checkbox" value="accounts" checked>Выписки счетов 606</label></div>
 <div id="dd_result"></div></section>
 <section><details><summary>Сотрудники для мемориального ордера (<span id="dd_users_n">…</span>)</summary><input id="dd_filter" placeholder="Поиск сотрудника" oninput="ddRender()"><div id="dd_users" class="users" style="grid-auto-rows:max-content"></div><p class="note">Ордер — отдельно по каждому отмеченному (как на вкладке «Мемориальный ордер»). Выбор запоминается при печати/просмотре.</p></details></section></div>
