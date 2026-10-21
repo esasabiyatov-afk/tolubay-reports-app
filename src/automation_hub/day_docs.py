@@ -126,173 +126,187 @@ def _swift_rows(path: Path) -> int:
     return total
 
 
-def run_day_docs(client: Any, *, day: date, parts: set[str], users: list[dict[str, str]],
-                 memorial_fields: Callable[[str, str], dict[str, str]], memorial_action: str, printer: str,
-                 preview: Path | None = None) -> dict[str, Any]:
+def _compose(jobs: list[dict[str, Any]], work: Path, name: str, printer: str, preview: Path | None) -> int:
+    """Склеить куски по порядку (половинки — по две на лист) и напечатать или положить в preview."""
+    job_file = work / "job.json"
+    job_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+    combined = work / name
+    pages = _worker("compose", str(job_file), str(combined))
+    if preview is not None:
+        shutil.copyfile(combined, preview)
+    else:
+        print_pdf(combined, printer, work)
+    return pages
+
+
+def run_day_docs(client: Any, *, day: date, parts: set[str], printer: str, preview: Path | None = None,
+                 **kw: Any) -> dict[str, Any]:
     """Скачать отмеченные части за день, оформить, склеить по порядку и напечатать (или в preview)."""
     _worker("check", timeout=120)  # библиотека PDF работает на этом ПК — до долгих запросов к АБС
-    day_text = day.strftime("%d.%m.%Y")
     work = Path(tempfile.mkdtemp(prefix="tolubay-docday-"))
-    status: dict[str, str] = {}  # часть → что получилось (для итога)
-    notes: list[str] = []
     try:
-        def safe(task: Callable[[Any], Any]) -> Callable[[Any], Any]:
-            def run(c: Any) -> Any:
-                try:
-                    return task(c)
-                except (ProtocolError, ValueError, OSError) as exc:  # одна часть не должна срывать остальные
-                    return exc
-            return run
-
-        def cg_both(c: Any) -> list[Path]:  # одно задание АБС за другим: ключ задания у обоих одинаковый
-            return [c.clearing_gross_report(day, 1, 2, work / "cg_in"), c.clearing_gross_report(day, 2, 3, work / "cg_out")]
-
-        def conversions(c: Any) -> list[Any]:
-            found = [t for t in c.find_transactions(day_text, comment=CONVERSION)
-                     if str(t.get("UserFullName") or "").strip().casefold() != "ibank"]
-            found.sort(key=lambda t: (str(t.get("OperationDate") or ""), int(t.get("Position") or 0), int(t.get("Positionn") or 0)))
-            out = []
-            for t in found:
-                try:
-                    out.append(c.transaction_document_pdf(t, work, kinds=("Мемориальный ордер", "Платежное поручение")))
-                except (ProtocolError, ValueError) as exc:
-                    out.append(ProtocolError(f"проводка № {str(t.get('DocumentNo') or '').strip()}: {exc}"))
-            return out
-
-        tasks: dict[str, Callable[[Any], Any]] = {}
-        for u in users if "memorial" in parts else []:
-            tasks[f"memorial:{u['id']}"] = (lambda uid: lambda c: c.execute_report(
-                memorial_action, memorial_fields(uid, day_text), work / f"mo-{uid}", fallback_name="Сводный мемориальный ордер").path)(u["id"])
-        if "reval" in parts:
-            tasks["reval"] = lambda c: c.revaluation_order_xls(day, work / "reval")
-        if "conv" in parts:
-            tasks["conv"] = conversions
-        if parts & {"cg_in", "cg_out"}:
-            tasks["cg"] = cg_both
-        if "swift" in parts:
-            tasks["swift"] = lambda c: c.swift_report_xls(day, work / "swift")
-        for a in ACCOUNTS if "accounts" in parts else []:
-            tasks[f"acc:{a}"] = (lambda acc: lambda c: c.account_statement_xls(acc, day, work / f"acc-{acc}", 417))(a)
-        got = dict(zip(tasks, client.parallel([safe(t) for t in tasks.values()]))) if tasks else {}
-
-        excel: list[dict[str, Any]] = []  # книги для Excel; номер в списке — id
-
-        def add(part: str, src: Path, kind: str) -> None:
-            excel.append({"id": len(excel), "part": part, "kind": kind, "src": str(src),
-                          "pdf": str(src.with_suffix(".pdf")), "day": day_text})
-
-        memorial_ok, memorial_empty = 0, []
-        for u in users if "memorial" in parts else []:
-            result = got[f"memorial:{u['id']}"]
-            if isinstance(result, Exception):
-                notes.append(f"Мемориальный ордер {u['name']}: {result}")
-                continue
-            if not _memorial_moves(result):  # нет движений — не печатаем
-                memorial_empty.append(u["name"])
-                continue
-            try:
-                process_memorial_order_xls(result)  # «Исполнитель»/«Контролер», как на вкладке «Мемориальный ордер»
-            except Exception as exc:  # noqa: BLE001 — нет проводок у сотрудника и т.п.: в итог, без остановки
-                notes.append(f"Мемориальный ордер {u['name']}: {exc}")
-                continue
-            memorial_ok += 1
-            add("memorial", result, "plain")
-        if "memorial" in parts:
-            status["memorial"] = f"сотрудников: {memorial_ok} из {len(users)}" if users else "не выбраны сотрудники"
-            if memorial_empty:
-                status["memorial"] += f" (без проводок, не печатается: {', '.join(memorial_empty)})"
-        if "reval" in parts:
-            if isinstance(got["reval"], Exception):
-                status["reval"] = f"ошибка: {got['reval']}"
-            else:
-                add("reval", got["reval"], "reval")
-        if "cg" in got:
-            if isinstance(got["cg"], Exception):
-                for part in parts & {"cg_in", "cg_out"}:
-                    status[part] = f"ошибка: {got['cg']}"
-            else:
-                for part, path in zip(("cg_in", "cg_out"), got["cg"]):
-                    if part not in parts:
-                        continue
-                    rows = _cg_rows(path)
-                    status[part] = f"переводов: {rows}" if rows else "переводов нет — не печатается"
-                    if rows:
-                        add(part, path, "cg")
-        if "swift" in parts:
-            if isinstance(got["swift"], Exception):
-                status["swift"] = f"ошибка: {got['swift']}"
-            else:
-                rows = _swift_rows(got["swift"])
-                status["swift"] = f"переводов: {rows}" if rows else "переводов нет — не печатается"
-                if rows:
-                    add("swift", got["swift"], "swift")
-        moved = 0
-        for a in ACCOUNTS if "accounts" in parts else []:
-            result = got[f"acc:{a}"]
-            if isinstance(result, Exception):
-                notes.append(f"Выписка {a}: {result}")
-            elif _account_moves(result, day):
-                moved += 1
-                add("accounts", result, "account")
-        if "accounts" in parts:
-            status["accounts"] = f"с движением: {moved} из {len(ACCOUNTS)}"
-
-        done = _excel(excel, work)
-        jobs: list[dict[str, Any]] = []
-        if "title" in parts:
-            title = work / "title.pdf"
-            _worker("title", day_text, str(title))
-            jobs.append({"pdf": str(title), "top_half": False, "whole": True})
-            status["title"] = "готов"
-
-        def put(part: str) -> None:
-            for item in excel:
-                if item["part"] != part:
-                    continue
-                info = done.get(item["id"])
-                if not info or not info.get("ok"):
-                    notes.append(f"{PARTS[part]} ({Path(item['src']).name}): Excel — {(info or {}).get('error', 'нет ответа')}")
-                    continue
-                # отчёты — каждый лист как есть; выписки счетов — короткие по две на лист
-                jobs.append({"pdf": item["pdf"], "top_half": False, "whole": item["kind"] != "account"})
-
-        for part in ("memorial", "reval"):
-            put(part)
-        if "conv" in parts:
-            result = got["conv"]
-            if isinstance(result, Exception):
-                status["conv"] = f"ошибка: {result}"
-            else:
-                docs = [r for r in result if not isinstance(r, Exception)]
-                notes += [f"Конвертации: {r}" for r in result if isinstance(r, Exception)]
-                status["conv"] = f"документов: {len(docs)}" if docs else "проводок (кроме iBank) нет"
-                jobs += [{"pdf": str(d), "top_half": False} for d in docs]
-        for part in ("cg_in", "cg_out", "swift", "accounts"):
-            put(part)
-        for part in ("reval", "cg_in", "cg_out", "swift"):
-            if part in parts and part not in status:
-                status[part] = "готов"
-        summary = {"day": day_text, "parts": [{"part": PARTS[p], "status": status.get(p, "")} for p in PARTS if p in parts],
-                   "notes": notes}
+        summary, jobs = _day_jobs(client, day=day, parts=parts, work=work, **kw)
         if not jobs:
             return {**summary, "pages": 0}
-        job_file = work / "job.json"
-        job_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
-        combined = work / f"Документы дня {day_text}.pdf"
-        pages = _worker("compose", str(job_file), str(combined))
-        if preview is not None:
-            shutil.copyfile(combined, preview)
-        else:
-            print_pdf(combined, printer, work)
-        return {**summary, "pages": pages}
+        return {**summary, "pages": _compose(jobs, work, f"Документы дня {summary['day']}.pdf", printer, preview)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _day_jobs(client: Any, *, day: date, parts: set[str], users: list[dict[str, str]],
+              memorial_fields: Callable[[str, str], dict[str, str]], memorial_action: str,
+              work: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Части за день в папке work: итог и куски для склейки по порядку (первый — титульный лист, если отмечен)."""
+    day_text = day.strftime("%d.%m.%Y")
+    status: dict[str, str] = {}  # часть → что получилось (для итога)
+    notes: list[str] = []
+    def safe(task: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        def run(c: Any) -> Any:
+            try:
+                return task(c)
+            except (ProtocolError, ValueError, OSError) as exc:  # одна часть не должна срывать остальные
+                return exc
+        return run
+
+    def cg_both(c: Any) -> list[Path]:  # одно задание АБС за другим: ключ задания у обоих одинаковый
+        return [c.clearing_gross_report(day, 1, 2, work / "cg_in"), c.clearing_gross_report(day, 2, 3, work / "cg_out")]
+
+    def conversions(c: Any) -> list[Any]:
+        found = [t for t in c.find_transactions(day_text, comment=CONVERSION)
+                 if str(t.get("UserFullName") or "").strip().casefold() != "ibank"]
+        found.sort(key=lambda t: (str(t.get("OperationDate") or ""), int(t.get("Position") or 0), int(t.get("Positionn") or 0)))
+        out = []
+        for t in found:
+            try:
+                out.append(c.transaction_document_pdf(t, work, kinds=("Мемориальный ордер", "Платежное поручение")))
+            except (ProtocolError, ValueError) as exc:
+                out.append(ProtocolError(f"проводка № {str(t.get('DocumentNo') or '').strip()}: {exc}"))
+        return out
+
+    tasks: dict[str, Callable[[Any], Any]] = {}
+    for u in users if "memorial" in parts else []:
+        tasks[f"memorial:{u['id']}"] = (lambda uid: lambda c: c.execute_report(
+            memorial_action, memorial_fields(uid, day_text), work / f"mo-{uid}", fallback_name="Сводный мемориальный ордер").path)(u["id"])
+    if "reval" in parts:
+        tasks["reval"] = lambda c: c.revaluation_order_xls(day, work / "reval")
+    if "conv" in parts:
+        tasks["conv"] = conversions
+    if parts & {"cg_in", "cg_out"}:
+        tasks["cg"] = cg_both
+    if "swift" in parts:
+        tasks["swift"] = lambda c: c.swift_report_xls(day, work / "swift")
+    for a in ACCOUNTS if "accounts" in parts else []:
+        tasks[f"acc:{a}"] = (lambda acc: lambda c: c.account_statement_xls(acc, day, work / f"acc-{acc}", 417))(a)
+    got = dict(zip(tasks, client.parallel([safe(t) for t in tasks.values()]))) if tasks else {}
+
+    excel: list[dict[str, Any]] = []  # книги для Excel; номер в списке — id
+
+    def add(part: str, src: Path, kind: str) -> None:
+        excel.append({"id": len(excel), "part": part, "kind": kind, "src": str(src),
+                      "pdf": str(src.with_suffix(".pdf")), "day": day_text})
+
+    memorial_ok, memorial_empty = 0, []
+    for u in users if "memorial" in parts else []:
+        result = got[f"memorial:{u['id']}"]
+        if isinstance(result, Exception):
+            notes.append(f"Мемориальный ордер {u['name']}: {result}")
+            continue
+        if not _memorial_moves(result):  # нет движений — не печатаем
+            memorial_empty.append(u["name"])
+            continue
+        try:
+            process_memorial_order_xls(result)  # «Исполнитель»/«Контролер», как на вкладке «Мемориальный ордер»
+        except Exception as exc:  # noqa: BLE001 — нет проводок у сотрудника и т.п.: в итог, без остановки
+            notes.append(f"Мемориальный ордер {u['name']}: {exc}")
+            continue
+        memorial_ok += 1
+        add("memorial", result, "plain")
+    if "memorial" in parts:
+        status["memorial"] = f"сотрудников: {memorial_ok} из {len(users)}" if users else "не выбраны сотрудники"
+        if memorial_empty:
+            status["memorial"] += f" (без проводок, не печатается: {', '.join(memorial_empty)})"
+    if "reval" in parts:
+        if isinstance(got["reval"], Exception):
+            status["reval"] = f"ошибка: {got['reval']}"
+        else:
+            add("reval", got["reval"], "reval")
+    if "cg" in got:
+        if isinstance(got["cg"], Exception):
+            for part in parts & {"cg_in", "cg_out"}:
+                status[part] = f"ошибка: {got['cg']}"
+        else:
+            for part, path in zip(("cg_in", "cg_out"), got["cg"]):
+                if part not in parts:
+                    continue
+                rows = _cg_rows(path)
+                status[part] = f"переводов: {rows}" if rows else "переводов нет — не печатается"
+                if rows:
+                    add(part, path, "cg")
+    if "swift" in parts:
+        if isinstance(got["swift"], Exception):
+            status["swift"] = f"ошибка: {got['swift']}"
+        else:
+            rows = _swift_rows(got["swift"])
+            status["swift"] = f"переводов: {rows}" if rows else "переводов нет — не печатается"
+            if rows:
+                add("swift", got["swift"], "swift")
+    moved = 0
+    for a in ACCOUNTS if "accounts" in parts else []:
+        result = got[f"acc:{a}"]
+        if isinstance(result, Exception):
+            notes.append(f"Выписка {a}: {result}")
+        elif _account_moves(result, day):
+            moved += 1
+            add("accounts", result, "account")
+    if "accounts" in parts:
+        status["accounts"] = f"с движением: {moved} из {len(ACCOUNTS)}"
+
+    done = _excel(excel, work)
+    jobs: list[dict[str, Any]] = []
+    if "title" in parts:
+        title = work / "title.pdf"
+        _worker("title", day_text, str(title))
+        jobs.append({"pdf": str(title), "top_half": False, "whole": True})
+        status["title"] = "готов"
+
+    def put(part: str) -> None:
+        for item in excel:
+            if item["part"] != part:
+                continue
+            info = done.get(item["id"])
+            if not info or not info.get("ok"):
+                notes.append(f"{PARTS[part]} ({Path(item['src']).name}): Excel — {(info or {}).get('error', 'нет ответа')}")
+                continue
+            # отчёты — каждый лист как есть; выписки счетов — короткие по две на лист
+            jobs.append({"pdf": item["pdf"], "top_half": False, "whole": item["kind"] != "account"})
+
+    for part in ("memorial", "reval"):
+        put(part)
+    if "conv" in parts:
+        result = got["conv"]
+        if isinstance(result, Exception):
+            status["conv"] = f"ошибка: {result}"
+        else:
+            docs = [r for r in result if not isinstance(r, Exception)]
+            notes += [f"Конвертации: {r}" for r in result if isinstance(r, Exception)]
+            status["conv"] = f"документов: {len(docs)}" if docs else "проводок (кроме iBank) нет"
+            jobs += [{"pdf": str(d), "top_half": False} for d in docs]
+    for part in ("cg_in", "cg_out", "swift", "accounts"):
+        put(part)
+    for part in ("reval", "cg_in", "cg_out", "swift"):
+        if part in parts and part not in status:
+            status[part] = "готов"
+    summary = {"day": day_text, "parts": [{"part": PARTS[p], "status": status.get(p, "")} for p in PARTS if p in parts],
+               "notes": notes}
+    return summary, jobs
+
+
 def run_days(client: Any, *, days: list[date], parts: set[str], printer: str, preview: Path | None = None,
              **kw: Any) -> dict[str, Any]:
-    """«С … по …»: пачка за каждый день отдельно, по порядку. Выходные пропускаются; день, где кроме титульного
-    листа ничего нет (праздник), — тоже. Просмотр — все дни одним PDF; печать — день за днём."""
+    """«С … по …»: дни по порядку, у каждого свой титульный лист. Выходные пропускаются; день, где кроме титульного
+    листа ничего нет (праздник), — тоже. Склейка — одна на весь период: половинки (документы конвертаций, короткие
+    выписки) разных дней ложатся на один лист, пустых половин не остаётся (заказчик 21.10.2026)."""
+    _worker("check", timeout=120)
     work = Path(tempfile.mkdtemp(prefix="tolubay-docdays-"))
     results: list[dict[str, Any]] = []
     jobs: list[dict[str, Any]] = []
@@ -300,20 +314,16 @@ def run_days(client: Any, *, days: list[date], parts: set[str], printer: str, pr
         for day in days:
             if day.weekday() >= 5:
                 continue
-            pdf = work / f"{day:%Y%m%d}.pdf"  # сначала в файл: пустой день не печатаем
-            one = run_day_docs(client, day=day, parts=parts, printer=printer, preview=pdf, **kw)
-            if parts != {"title"} and one.get("pages", 0) <= int("title" in parts):
-                one = {**one, "pages": 0, "skipped": "операций нет — не печатается"}
-            elif one.get("pages"):
-                if preview is None:
-                    print_pdf(pdf, printer, work)
-                jobs.append({"pdf": str(pdf), "top_half": False, "whole": True})
+            folder = work / f"{day:%Y%m%d}"
+            folder.mkdir()
+            one, day_jobs = _day_jobs(client, day=day, parts=parts, work=folder, **kw)
+            if parts != {"title"} and len(day_jobs) <= int("title" in parts):
+                one["skipped"] = "операций нет — не печатается"
+            else:
+                jobs += day_jobs
             results.append(one)
-        pages = sum(int(r.get("pages") or 0) for r in results)
-        if preview is not None and jobs:
-            job_file = work / "job.json"
-            job_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
-            _worker("compose", str(job_file), str(preview))
+        pages = _compose(jobs, work, f"Документы дня {days[0]:%d.%m.%Y}-{days[-1]:%d.%m.%Y}.pdf", printer,
+                         preview) if jobs else 0
         return {"days": results, "pages": pages}
     finally:
         shutil.rmtree(work, ignore_errors=True)

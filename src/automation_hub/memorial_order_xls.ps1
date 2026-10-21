@@ -14,8 +14,7 @@ if ($extension -notin '.xls', '.xlsx') {
 $controllerLabel = -join [char[]](0x041A, 0x043E, 0x043D, 0x0442, 0x0440, 0x043E, 0x043B, 0x0435, 0x0440)
 $executorLabel = -join [char[]](0x0418, 0x0441, 0x043F, 0x043E, 0x043B, 0x043D, 0x0438, 0x0442, 0x0435, 0x043B, 0x044C)
 # Row heights are set exactly. Requested in pixels (96 dpi); Excel stores points (1 px = 0.75 pt).
-$executorSignatureRowHeight = 48 * 0.75   # executor row = 48 px
-$signatureGapHeight = 60 * 0.75           # blank row between executor and controller = 60 px
+# Executor row = 48 px, blank row between executor and controller = 60 px (less if otherwise an extra page).
 $excel = $null
 $workbook = $null
 try {
@@ -67,11 +66,15 @@ try {
             ).ClearContents() | Out-Null
         }
         $sheet.UsedRange.Rows.AutoFit() | Out-Null
+        $sheet.Columns.Item(3).ColumnWidth = [double]$sheet.Columns.Item(3).ColumnWidth + 0.75
+        $sheet.Columns.Item(6).ColumnWidth = [double]$sheet.Columns.Item(6).ColumnWidth + 0.75
+        $sheet.PageSetup.Zoom = $false
+        $sheet.PageSetup.FitToPagesWide = 1
+        $sheet.PageSetup.FitToPagesTall = $false
         # In the ABS template "Итого" can be immediately above "Исполнитель:".
         # Preserve a normal blank line there by extending the signature row and
         # placing its text at the bottom.  Do not stretch a blank row above
         # "Итого", which would create space in the wrong place.
-        $sheet.Rows.Item($executor.Row).RowHeight = $executorSignatureRowHeight
         $executor.VerticalAlignment = -4107 # xlVAlignBottom
 
         # Blank row between the two signatures.
@@ -83,14 +86,31 @@ try {
                 break
             }
         }
-        foreach ($rowNumber in $signatureGapRows) {
-            $sheet.Rows.Item($rowNumber).RowHeight = $signatureGapHeight
+        # If the signatures push "Controller" onto an extra page (customer 21.10.2026), shrink the gap
+        # 60 -> 45 -> 30 -> 15 px, then the executor row 48 -> 36 -> 24 px; if even that is not enough,
+        # 36/30 px and the whole sheet slightly smaller (fit to the page count without signatures).
+        $place = {
+            param([double]$executorPx, [double]$gapPx)
+            $sheet.Rows.Item($executor.Row).RowHeight = $executorPx * 0.75
+            foreach ($rowNumber in $signatureGapRows) { $sheet.Rows.Item($rowNumber).RowHeight = $gapPx * 0.75 }
         }
-        $sheet.Columns.Item(3).ColumnWidth = [double]$sheet.Columns.Item(3).ColumnWidth + 0.75
-        $sheet.Columns.Item(6).ColumnWidth = [double]$sheet.Columns.Item(6).ColumnWidth + 0.75
-        $sheet.PageSetup.Zoom = $false
-        $sheet.PageSetup.FitToPagesWide = 1
-        $sheet.PageSetup.FitToPagesTall = $false
+        # Without DisplayPageBreaks a hidden Excel reports 1 page for any sheet.
+        # Print area ends at "Controller": blank formatted rows below were printed as an empty extra page.
+        $sheet.DisplayPageBreaks = $true
+        $pages = { [int]$sheet.PageSetup.Pages.Count }
+        $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item($executor.Row - 1, $lastUsedColumn)).Address()
+        $least = & $pages
+        $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item($controller.Row, $lastUsedColumn)).Address()
+        $fits = $false
+        foreach ($size in @(@(48, 60), @(48, 45), @(48, 30), @(48, 15), @(36, 15), @(24, 15))) {
+            & $place $size[0] $size[1]
+            if ((& $pages) -le $least) { $fits = $true; break }
+        }
+        if (-not $fits) {
+            & $place 36 30
+            $sheet.PageSetup.FitToPagesTall = $least
+        }
+        $sheet.DisplayPageBreaks = $false
     }
     $workbook.Save() | Out-Null
     if ($PrintAfterProcessing) {

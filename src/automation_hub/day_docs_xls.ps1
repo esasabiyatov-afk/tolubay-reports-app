@@ -30,6 +30,7 @@ function LastCol($ws) {
 }
 
 function Pages($ws) {
+    Put $ws 'DisplayPageBreaks' $true  # без этого Excel без окна на любой лист отвечает «1 страница»
     try { return [int](G (G (G $ws 'PageSetup') 'Pages') 'Count') } catch { return [int](G (G $ws 'HPageBreaks') 'Count') + 1 }
 }
 
@@ -49,8 +50,14 @@ function LastRow($ws) {  # последняя непустая строка: п�
 }
 
 # «Исполнитель:» на 3 строки ниже последней строки, через строку «Контролер:», строка между ними 65 px.
-# Если из-за подписей добавляется лист — сначала сокращаем отступ (3 → 1 строка), потом высоту строки между ними.
+# Если из-за подписей добавляется лист — сначала сокращаем отступ (3 → 1 строка), потом высоту строки между ними;
+# не хватило и этого — 1 строка, 30 px, и весь лист чуть мельче (по числу листов без подписей).
 function Sign($ws, [int]$row, [int]$col) {
+    # область печати — до последней строки с текстом: пустые оформленные строки ниже Excel печатает лишним листом
+    $cols = LastCol $ws
+    $ps = G $ws 'PageSetup'
+    Put $ps 'PrintArea' (G (Rng $ws 1 1 $row $cols) 'Address')
+    $least = Pages $ws
     $std = G $ws 'StandardHeight'
     $state = @{ rows = @() }
     $place = {
@@ -61,14 +68,15 @@ function Sign($ws, [int]$row, [int]$col) {
         Put (Row $ws ($a + 1)) 'RowHeight' ($px * 0.75)
         Put (Cell $ws ($a + 2) $col) 'Value2' 'Контролер:'
         $state.rows = @($a, ($a + 1), ($a + 2))
+        Put $ps 'PrintArea' (G (Rng $ws 1 1 ($a + 2) $cols) 'Address')
     }
-    & $place 1 15
-    $least = Pages $ws
     foreach ($c in @(@(3, 65), @(2, 65), @(1, 65), @(1, 45), @(1, 30), @(1, 15))) {
         & $place $c[0] $c[1]
         if ((Pages $ws) -le $least) { return "$($c[0]) $($c[1])" }
     }
-    return 'min'
+    & $place 1 30
+    Put $ps 'FitToPagesTall' $least
+    return 'fit'
 }
 
 # Непустые ячейки диапазона (SpecialCells — без перебора пустых)
@@ -174,10 +182,34 @@ function Swift($ws) {
     $cells = @(); foreach ($cell in (Filled (Rng $ws $last 1 $last $cols))) { $t = Text $cell; if ($t) { $cells += , @([int](G $cell 'Column'), $t) } }
     if ($cells.Count -eq 1 -and $cells[0][1] -match '^\d+$') { [void](M (G (Cell $ws $last $cells[0][0]) 'MergeArea') 'ClearContents'); $last = LastRow $ws }
     [void](M (G (G $ws 'Cells') 'EntireColumn') 'AutoFit')
+    $send = FindWhole $ws 'Отправитель'
+    # сумма в строках «Количество: … Сумма: …» — узкая объединённая ячейка внутри столбцов «Отправителя»: FixHashes
+    # расширял её столбец, и между «Отправителем» и «Моб номер» была пустота (заказчик 21.10.2026). Ячейку суммы
+    # продлеваем вправо до конца «Отправителя» (там пусто) — места хватает без расширения столбцов
+    if ($null -ne $send) {
+        $area = G $send 'MergeArea'
+        $end = [int](G $area 'Column') + [int](G (G $area 'Columns') 'Count') - 1
+        foreach ($label in (Filled (Rng $ws 1 1 $last ($end - 1)))) {
+            if ((Text $label) -notlike 'Сумма:*') { continue }
+            $r = [int](G $label 'Row')
+            $la = G $label 'MergeArea'
+            $sum = Cell $ws $r ([int](G $la 'Column') + [int](G (G $la 'Columns') 'Count'))
+            $sa = G $sum 'MergeArea'
+            $from = [int](G $sa 'Column')
+            $to = $from + [int](G (G $sa 'Columns') 'Count') - 1
+            if ($null -eq (G $sum 'Value2') -or $to -ge $end) { continue }
+            $busy = $false
+            foreach ($cell in (Filled (Rng $ws $r ($to + 1) $r $end))) { if (Text $cell) { $busy = $true } }
+            if ($busy) { continue }
+            [void](M $sa 'UnMerge')
+            $wide = Rng $ws $r $from $r $end
+            [void](M $wide 'Merge')
+            Put $wide 'HorizontalAlignment' (-4131)  # xlLeft: сумма остаётся рядом с «Сумма:»
+        }
+    }
     FixHashes $ws
     # «Получатель» — переносить по словам, как «Отправитель» (ширина — как у столбцов отправителя): лист уже, шрифт крупнее
     $recv = FindWhole $ws 'Получатель'
-    $send = FindWhole $ws 'Отправитель'
     if ($null -ne $recv -and $null -ne $send) {
         $area = G $send 'MergeArea'
         $first = [int](G $area 'Column')
@@ -246,7 +278,12 @@ try {
                 'swift' { $info = Swift $ws }
                 'account' { $info = Account $ws }
                 'reval' { $info = Reval $ws }
-                default { Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2); $info = @{} }
+                default {  # ордер: «в высоту» оставляем, как подобрал memorial_order_xls.ps1 (подписи без лишнего листа)
+                    $tall = G (G $ws 'PageSetup') 'FitToPagesTall'
+                    Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
+                    Put (G $ws 'PageSetup') 'FitToPagesTall' $tall
+                    $info = @{}
+                }
             }
             $book.Save() | Out-Null
             $ws.ExportAsFixedFormat(0, $item.pdf, 0, $false, $false)  # xlTypePDF, стандартное качество
