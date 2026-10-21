@@ -31,7 +31,7 @@ Get-ChildItem "$out\runtime\Lib" -Recurse -Force | ForEach-Object { $_.Attribute
 # 2. Приложение (без .env, шаблонов мемориального ордера и тестовых папок)
 Copy-Item -LiteralPath (Join-Path $repo 'tolubay_reports_app.py') -Destination "$out\app\"
 New-Item -ItemType Directory -Force "$out\app\src\automation_hub", "$out\app\specs", "$out\app\passive-templates" | Out-Null
-Get-ChildItem (Join-Path $repo 'src\automation_hub') -File | Where-Object { $_.Extension -in '.py', '.ps1' } |
+Get-ChildItem (Join-Path $repo 'src\automation_hub') -File | Where-Object { $_.Extension -in '.py', '.ps1', '.pdf' } |
     Copy-Item -Destination "$out\app\src\automation_hub\"
 Copy-Item -LiteralPath (Join-Path $repo 'specs\tolubay-report-forms.json') -Destination "$out\app\specs\"
 Copy-Item -LiteralPath (Join-Path $repo 'passive-templates\вал.xlsx') -Destination "$out\app\passive-templates\"

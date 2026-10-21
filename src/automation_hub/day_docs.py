@@ -31,33 +31,27 @@ PARTS = {  # ключ: название в итоге
 MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь",
           "декабрь"]  # как в образце титульного листа: «01 октябрь 2026г.»
 FONTS = Path(r"C:\Windows\Fonts")
+# образец заказчика «титульный лист док дня.doc», сохранённый Word в PDF как есть (21.10.2026: шрифты и положение
+# не менять) — в нём заменяется только дата
+TITLE_TEMPLATE = Path(__file__).with_name("day_docs_title.pdf")
 
 
 def title_pdf(day_text: str, out: str) -> int:
-    """Титульный лист по образцу заказчика («титульный лист док дня.doc»): рамка, срок хранения, дата, подписи."""
+    """Титульный лист — образец заказчика один в один, своя только дата («Дата: 20 октябрь 2026г.»)."""
     from .statements import _fitz
 
     fitz = _fitz()
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
-    doc = fitz.open()
-    page = doc.new_page(width=595.28, height=841.89)
-    page.draw_rect(fitz.Rect(26, 26, 569, 816), color=(0, 0, 0), width=3)
-    page.draw_rect(fitz.Rect(31, 31, 564, 811), color=(0, 0, 0), width=0.8)
-    fonts = {"r": FONTS / "times.ttf", "b": FONTS / "timesbd.ttf"}
-
-    def text(y: float, line: str, size: float, kind: str = "r", x: float | None = None) -> None:
-        font = fitz.Font(fontfile=str(fonts[kind]))
-        left = (page.rect.width - font.text_length(line, fontsize=size)) / 2 if x is None else x
-        page.insert_text((left, y), line, fontsize=size, fontname="tb" if kind == "b" else "tr",
-                         fontfile=str(fonts[kind]))
-
-    text(124, "СРОК хранения 10 лет", 16, "b")
-    text(258, f"Дата: {day.day:02} {MONTHS[day.month - 1]} {day.year}г.", 14)
-    text(318, "ЗАО АКБ «ТОЛУБАЙ»", 20)
-    text(392, "ДОКУМЕНТЫ ДНЯ РКО ю/л ОУ", 20)
-    for y, label in ((590, "Брошюровал и подсчитал"), (660, "Контролер")):
-        text(y, label, 14, x=88)
-        page.draw_line((380, y + 2), (500, y + 2), color=(0, 0, 0), width=0.6)
+    doc = fitz.open(str(TITLE_TEMPLATE))
+    page = doc[0]
+    span = next(s for b in page.get_text("dict")["blocks"] for line in b.get("lines", []) for s in line["spans"]
+                if "Дата:" in s["text"])
+    left = page.search_for("Дата:")[0].x0
+    box = fitz.Rect(left - 1, span["bbox"][1], span["bbox"][2] + 60, span["bbox"][3])
+    page.add_redact_annot(box, fill=(1, 1, 1))
+    page.apply_redactions()
+    page.insert_text((left, span["origin"][1]), f"Дата: {day.day:02} {MONTHS[day.month - 1]} {day.year}г.",
+                     fontsize=span["size"], fontname="tr", fontfile=str(FONTS / "times.ttf"))
     doc.save(out)
     return len(doc)
 
@@ -87,6 +81,18 @@ def _account_moves(path: Path, day: date) -> int:
 
     sheet = xlrd.open_workbook(str(path)).sheet_by_index(0)
     return sum(1 for r in range(sheet.nrows) if str(sheet.cell_value(r, 0)).startswith(f"{day:%Y-%m-%d}"))
+
+
+def _memorial_moves(path: Path) -> bool:
+    """Есть ли проводки в ордере сотрудника: у пустого строка «Итого по» без суммы."""
+    import xlrd
+
+    sheet = xlrd.open_workbook(str(path)).sheet_by_index(0)
+    for r in range(sheet.nrows):
+        row = [v for v in sheet.row_values(r) if str(v).strip()]
+        if row and str(row[0]).strip().startswith("Итого по") and len(row) > 1:
+            return True
+    return False
 
 
 def _cg_rows(path: Path) -> int:
@@ -175,11 +181,14 @@ def run_day_docs(client: Any, *, day: date, parts: set[str], users: list[dict[st
             excel.append({"id": len(excel), "part": part, "kind": kind, "src": str(src),
                           "pdf": str(src.with_suffix(".pdf")), "day": day_text})
 
-        memorial_ok = 0
+        memorial_ok, memorial_empty = 0, []
         for u in users if "memorial" in parts else []:
             result = got[f"memorial:{u['id']}"]
             if isinstance(result, Exception):
                 notes.append(f"Мемориальный ордер {u['name']}: {result}")
+                continue
+            if not _memorial_moves(result):  # нет движений — не печатаем
+                memorial_empty.append(u["name"])
                 continue
             try:
                 process_memorial_order_xls(result)  # «Исполнитель»/«Контролер», как на вкладке «Мемориальный ордер»
@@ -190,11 +199,13 @@ def run_day_docs(client: Any, *, day: date, parts: set[str], users: list[dict[st
             add("memorial", result, "plain")
         if "memorial" in parts:
             status["memorial"] = f"сотрудников: {memorial_ok} из {len(users)}" if users else "не выбраны сотрудники"
+            if memorial_empty:
+                status["memorial"] += f" (без проводок, не печатается: {', '.join(memorial_empty)})"
         if "reval" in parts:
             if isinstance(got["reval"], Exception):
                 status["reval"] = f"ошибка: {got['reval']}"
             else:
-                add("reval", got["reval"], "plain")
+                add("reval", got["reval"], "reval")
         if "cg" in got:
             if isinstance(got["cg"], Exception):
                 for part in parts & {"cg_in", "cg_out"}:

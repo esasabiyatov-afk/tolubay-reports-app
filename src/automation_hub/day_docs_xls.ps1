@@ -1,8 +1,10 @@
 ﻿param([Parameter(Mandatory = $true)][string]$Job)
 # «Документы дня»: правка скачанных отчётов АБС в Excel (без окна) по правилам заказчика и сохранение в PDF.
-# Job — JSON [{id, kind, src, pdf, day}], kind: cg (клиринг-гросс), swift, account (выписка счёта), plain (как есть).
+# Job — JSON [{id, kind, src, pdf, day}], kind: cg (клиринг-гросс), swift, account (выписка счёта), reval (переоценка),
+# plain (как есть).
 # Все книги — в одном запуске Excel (на 03 запуск Excel — несколько секунд). Итог по книге — строка JSON.
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8  # тексты ошибок Excel — по-русски, Python читает UTF-8
 $items = Get-Content -LiteralPath $Job -Raw -Encoding UTF8 | ConvertFrom-Json
 $excel = $null
 
@@ -70,17 +72,23 @@ function FindCell($ws, [string]$text) {
     return $used.Find($text, [Type]::Missing, -4163, 2, 1, 1, $false, $false, $false)  # xlValues, xlPart, по строкам
 }
 
+function FindWhole($ws, [string]$text) {
+    $used = $ws.UsedRange
+    return $used.Find($text, [Type]::Missing, -4163, 1, 1, 1, $false, $false, $false)  # xlWhole
+}
+
 function Cg($ws, [string]$day) {
     # 4.1.1 лишние столбцы — по заголовкам первой строки, справа налево
     $drop = @('Формат', 'Банк/Клиент', 'Бик отправителя', 'Бик получателя', 'Статус', 'Дата статуса', 'Счет ГК Дт',
-              'Счет ГК Кт', 'Исполнитель', 'Авторизатор', '[Таблица]')
+              'Счет ГК Кт', 'Исполнитель', 'Авторизатор', '[Таблица]', 'Филиал')
     $cols = $ws.UsedRange.Column + $ws.UsedRange.Columns.Count - 1
     for ($c = $cols; $c -ge 1; $c--) {
         if ($drop -contains ([string]$ws.Cells.Item(1, $c).Text).Trim()) { $ws.Columns.Item($c).Delete() | Out-Null }
     }
     $head = @{}
+    $width = @{}  # ширина столбцов из АБС — потолок для автоширины
     $cols = $ws.UsedRange.Column + $ws.UsedRange.Columns.Count - 1
-    for ($c = 1; $c -le $cols; $c++) { $head[([string]$ws.Cells.Item(1, $c).Text).Trim()] = $c }
+    for ($c = 1; $c -le $cols; $c++) { $head[([string]$ws.Cells.Item(1, $c).Text).Trim()] = $c; $width[$c] = [double]$ws.Columns.Item($c).ColumnWidth }
     $last = LastRow $ws
     $total = $null  # строка «Кол-во» внизу отчёта АБС
     for ($r = 2; $r -le $last; $r++) { if (([string]$ws.Cells.Item($r, 1).Text).Trim() -like 'Кол-во*') { $total = $r; break } }
@@ -108,8 +116,15 @@ function Cg($ws, [string]$day) {
     $dc = $ws.Cells.Item(1, $head['Назначение платежа'])
     $dc.NumberFormat = '@'
     $dc.Value2 = $day
-    # 4.1.0 ширина столбцов и высота строк — по содержимому
+    # 4.1.0 ширина столбцов и высота строк — по содержимому. Длинные названия и назначения (в исходящих их много)
+    # растягивали столбцы в одну строку, и вписывание в лист мельчило шрифт: шире, чем в АБС, не делаем — переносим по словам
     $ws.Cells.EntireColumn.AutoFit() | Out-Null
+    for ($c = 1; $c -le $cols; $c++) {
+        if ([double]$ws.Columns.Item($c).ColumnWidth -gt $width[$c]) {
+            $ws.Columns.Item($c).ColumnWidth = $width[$c]
+            $ws.Range($ws.Cells.Item(3, $c), $ws.Cells.Item($total - 1, $c)).WrapText = $true
+        }
+    }
     $ws.Cells.EntireRow.AutoFit() | Out-Null
     FixHashes $ws
     # 4.1.6 разметка страницы
@@ -135,12 +150,41 @@ function Swift($ws) {
     if ($cells.Count -eq 1 -and $cells[0][1] -match '^\d+$') { $ws.Cells.Item($last, $cells[0][0]).MergeArea.ClearContents() | Out-Null; $last = LastRow $ws }
     $ws.Cells.EntireColumn.AutoFit() | Out-Null
     FixHashes $ws
+    # «Получатель» — переносить по словам, как «Отправитель» (ширина — как у столбцов отправителя): лист уже, шрифт крупнее
+    $recv = FindWhole $ws 'Получатель'
+    $send = FindWhole $ws 'Отправитель'
+    if ($null -ne $recv -and $null -ne $send) {
+        $area = $send.MergeArea
+        [double]$w = 0
+        for ($i = 1; $i -le $area.Columns.Count; $i++) { $w += [double]$ws.Columns.Item($area.Column + $i - 1).ColumnWidth }
+        $rc = [int]$recv.Column
+        $ws.Columns.Item($rc).ColumnWidth = [double][Math]::Min(255.0, [Math]::Max($w, 12.0))
+        for ($r = $recv.Row + 1; $r -le $last; $r++) {
+            $cell = $ws.Cells.Item($r, $rc)
+            if (-not ([string]$cell.Text).Trim()) { continue }
+            $h = [double]$ws.Rows.Item($r).RowHeight
+            $cell.WrapText = $true
+            $ws.Rows.Item($r).AutoFit() | Out-Null  # объединённые ячейки отправителя автовысота не видит — высоту не уменьшаем
+            if ([double]$ws.Rows.Item($r).RowHeight -lt $h) { $ws.Rows.Item($r).RowHeight = $h }
+        }
+    }
     Setup $ws $false
-    # подписи — под последней строкой («Количество: … Сумма: …»), в столбце «Количество:»
+    # подписи — под последней строкой («Количество: … Сумма: …»), в столбце «Сумма:»
     $col = 2
-    for ($c = 1; $c -le $cols; $c++) { if (([string]$ws.Cells.Item($last, $c).Text).Trim() -like 'Количество*') { $col = $c; break } }
+    for ($c = 1; $c -le $cols; $c++) { if (([string]$ws.Cells.Item($last, $c).Text).Trim() -like 'Сумм*') { $col = $c; break } }
     $sign = Sign $ws $last $col
     return @{ sign = $sign }
+}
+
+# Ордер по переоценке: из подписей оставить только «Исполнитель» (заказчик 21.10.2026)
+function Reval($ws) {
+    $hit = FindCell $ws 'Контролер'
+    if ($null -ne $hit) {
+        $last = LastRow $ws
+        $ws.Range($ws.Rows.Item($hit.Row), $ws.Rows.Item($last)).Delete() | Out-Null
+    }
+    Setup $ws ($ws.PageSetup.Orientation -eq 2)
+    return @{}
 }
 
 function Account($ws) {
@@ -154,7 +198,9 @@ function Account($ws) {
     $ws.Range($ws.Cells.Item(5, 1), $ws.Cells.Item($last, $cols)).Rows.AutoFit() | Out-Null
     $ws.PageSetup.PrintArea = $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item($last + 6, $cols)).Address()
     Setup $ws $false
-    $sign = Sign $ws $last 1
+    # подписи — в столбце «Корреспондент»
+    $head = FindWhole $ws 'Корреспондент'
+    $sign = Sign $ws $last $(if ($null -ne $head) { $head.Column } else { 1 })
     return @{ sign = $sign }
 }
 
@@ -172,6 +218,7 @@ try {
                 'cg' { $info = Cg $ws $item.day }
                 'swift' { $info = Swift $ws }
                 'account' { $info = Account $ws }
+                'reval' { $info = Reval $ws }
                 default { Setup $ws ($ws.PageSetup.Orientation -eq 2); $info = @{} }
             }
             $book.Save() | Out-Null
