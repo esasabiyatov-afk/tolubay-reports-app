@@ -31,7 +31,11 @@ function LastCol($ws) {
 
 function Pages($ws) {
     Put $ws 'DisplayPageBreaks' $true  # без этого Excel без окна на любой лист отвечает «1 страница»
-    # Pages.Count после смены масштаба бывает старым; обращение к разрывам заставляет Excel пересчитать листы
+    # Pages.Count после смены масштаба бывает старым (клиринг-гросс 22.10.2026 — 4 листа при любом масштабе);
+    # пересчёт — повторно задать ту же область печати, затем обратиться к разрывам
+    $ps = G $ws 'PageSetup'
+    $area = [string](G $ps 'PrintArea')
+    if ($area) { Put $ps 'PrintArea' $area }
     [void](G (G $ws 'HPageBreaks') 'Count'); [void](G (G $ws 'VPageBreaks') 'Count')
     try { return [int](G (G (G $ws 'PageSetup') 'Pages') 'Count') } catch { return [int](G (G $ws 'HPageBreaks') 'Count') + 1 }
 }
@@ -203,7 +207,7 @@ function Cg($ws, [string]$day) {
     # 4.1.6 разметка страницы
     Setup $ws $true
     $ps = G $ws 'PageSetup'
-    Put $ps 'TopMargin' (M $excel 'CentimetersToPoints' @(3.5))
+    Put $ps 'TopMargin' (M $excel 'CentimetersToPoints' @(2.8))  # заказчик 22.10.2026 (было 3,5)
     Put $ps 'BottomMargin' (M $excel 'CentimetersToPoints' @(0.8))  # без нижнего колонтитула (заказчик 22.10.2026)
     foreach ($f in @('LeftFooter', 'CenterFooter', 'RightFooter')) { Put $ps $f '' }
     Put $ps 'FooterMargin' 0

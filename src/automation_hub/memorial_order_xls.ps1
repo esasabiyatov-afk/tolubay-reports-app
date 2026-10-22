@@ -97,8 +97,9 @@ try {
         # Without DisplayPageBreaks a hidden Excel reports 1 page for any sheet.
         # Print area ends at "Controller": blank formatted rows below were printed as an empty extra page.
         $sheet.DisplayPageBreaks = $true
-        # Pages.Count after a zoom change can be stale; reading the page breaks makes Excel recount.
-        $pages = { [void]$sheet.HPageBreaks.Count; [void]$sheet.VPageBreaks.Count; [int]$sheet.PageSetup.Pages.Count }
+        # Pages.Count after a zoom change can be stale; re-setting the same print area and reading the page breaks
+        # makes Excel recount.
+        $pages = { $sheet.PageSetup.PrintArea = $sheet.PageSetup.PrintArea; [void]$sheet.HPageBreaks.Count; [void]$sheet.VPageBreaks.Count; [int]$sheet.PageSetup.Pages.Count }
         $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item($executor.Row - 1, $lastUsedColumn)).Address()
         $least = & $pages
         $sheet.PageSetup.PrintArea = $sheet.Range($sheet.Cells.Item(1, 1), $sheet.Cells.Item($controller.Row, $lastUsedColumn)).Address()
