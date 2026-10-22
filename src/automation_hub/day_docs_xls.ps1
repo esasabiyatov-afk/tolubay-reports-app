@@ -66,6 +66,9 @@ function Sign($ws, [int]$row, [int]$col) {
         param([int]$skip, [double]$px)
         foreach ($r in $state.rows) { [void](M (Cell $ws $r $col) 'ClearContents'); Put (Row $ws $r) 'RowHeight' $std }
         $a = $row + $skip
+        # пустые строки до «Исполнитель» — обычной высоты: в шаблоне АБС под таблицей строка в 190–300 pt
+        # (в SWIFT и выписках подписи уходили вниз листа с большим пробелом — заказчик 22.10.2026)
+        for ($r = $row + 1; $r -lt $a; $r++) { Put (Row $ws $r) 'RowHeight' $std }
         Put (Cell $ws $a $col) 'Value2' 'Исполнитель:'
         Put (Row $ws ($a + 1)) 'RowHeight' ($px * 0.75)
         Put (Cell $ws ($a + 2) $col) 'Value2' 'Контролер:'
@@ -201,7 +204,9 @@ function Cg($ws, [string]$day) {
     Setup $ws $true
     $ps = G $ws 'PageSetup'
     Put $ps 'TopMargin' (M $excel 'CentimetersToPoints' @(3.5))
-    Put $ps 'BottomMargin' (M $excel 'CentimetersToPoints' @(1.9))
+    Put $ps 'BottomMargin' (M $excel 'CentimetersToPoints' @(0.8))  # без нижнего колонтитула (заказчик 22.10.2026)
+    foreach ($f in @('LeftFooter', 'CenterFooter', 'RightFooter')) { Put $ps $f '' }
+    Put $ps 'FooterMargin' 0
     Put $ps 'LeftMargin' (M $excel 'CentimetersToPoints' @(0.3))
     Put $ps 'RightMargin' (M $excel 'CentimetersToPoints' @(0.3))
     Put $ps 'CenterHorizontally' $true
