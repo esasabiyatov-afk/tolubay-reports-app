@@ -85,7 +85,7 @@ def find_book(folder: Path, name: str) -> Path | None:
 
 
 PDF_SCRIPT = Path(__file__).with_name("passive_pdf.ps1")
-PDF_TIMEOUT = 90  # секунд; неактивированный Excel может повиснуть на окне «Активируйте Office»
+PDF_TIMEOUT = 90  # секунд; окна Office («Активируйте Office» и т.п.) закрываются сами (excel_run)
 
 
 def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
@@ -95,7 +95,7 @@ def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
     import shutil
     import subprocess
 
-    from .passive_safe import _excel_pids
+    from .excel_run import run_excel
     from .statements import printers
 
     printer = printer or printers()["default"]
@@ -104,19 +104,10 @@ def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
     try:
         copy = work / "book.xlsx"
         shutil.copy2(book, copy)
-        before = _excel_pids()
         try:
-            done = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(PDF_SCRIPT),
-                 "-Book", str(copy), "-Sheet", sheet, "-Printer", printer],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=PDF_TIMEOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
-            )
+            done, _ = run_excel([str(PDF_SCRIPT), "-Book", str(copy), "-Sheet", sheet, "-Printer", printer], PDF_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
-            for pid in _excel_pids() - before:  # снимаем только запущенный нами Excel
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
-            raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с (возможно, окно активации Office)") from exc
+            raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с") from exc
         if done.returncode or "OK" not in done.stdout:
             raise ValueError(f"Excel не напечатал лист: {(done.stderr or done.stdout).strip()[:300]}")
     finally:

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
+
+from .excel_run import run_excel
 
 
 class MemorialOrderProcessingError(RuntimeError):
@@ -24,25 +25,10 @@ def process_memorial_order_xls(path: str | Path, *, print_after_processing: bool
     if not script_path.is_file():
         raise MemorialOrderProcessingError(f"Не найден обработчик Excel: {script_path}")
 
-    completed = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script_path),
-            "-InputPath",
-            str(report_path),
-            *( ["-PrintAfterProcessing"] if print_after_processing else [] ),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # без мелькающего окна консоли
+    # без окна консоли; окна Office («Активируйте Office» и т.п.) закрываются сами
+    completed, _ = run_excel(
+        [str(script_path), "-InputPath", str(report_path), *(["-PrintAfterProcessing"] if print_after_processing else [])],
+        None,
     )
     if completed.returncode:
         detail = completed.stderr.strip() or completed.stdout.strip() or "неизвестная ошибка Excel"

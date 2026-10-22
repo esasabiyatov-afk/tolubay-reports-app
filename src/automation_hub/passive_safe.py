@@ -17,6 +17,7 @@ from typing import Any
 
 import openpyxl
 
+from .excel_run import run_excel
 from .passive_xlsx import (BLOCK1_FIRST, BLOCK1_LAST, BLOCKS, EMPLOYEE_ROWS, MARGIN_CM, NAME_COLUMNS, PRINT_AREA,
                            _find_template, sheet_name, write_day_sheet)
 
@@ -201,33 +202,16 @@ def _check(original: Path, written: Path, day: date, expected: dict[str, Any]) -
             raise ValueError(f"Проверка не прошла: в ячейке {address} не то значение. Книга не изменена.")
 
 
-EXCEL_TIMEOUT = 90  # секунд; неактивированный Excel может повиснуть на окне «Активируйте Office»
-
-
-def _excel_pids() -> set[int]:
-    listing = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq EXCEL.EXE", "/FO", "CSV", "/NH"], capture_output=True, text=True,
-        errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
-    ).stdout
-    return {int(line.split('","')[1]) for line in listing.splitlines() if line.startswith('"EXCEL.EXE"')}
+EXCEL_TIMEOUT = 90  # секунд; окна Office («Активируйте Office» и т.п.) закрываются сами (excel_run)
 
 
 def _excel_write(book: Path, plan: dict[str, Any], plan_path: Path) -> None:
-    """Перенос значений самим Excel. Если Excel завис (окно активации и т.п.) — снимаем только наш Excel."""
+    """Перенос значений самим Excel. Если Excel завис — снимаем только наш Excel."""
     plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-    before = _excel_pids()
     try:
-        completed = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(EXCEL_SCRIPT), "-Book", str(book), "-Plan", str(plan_path)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=EXCEL_TIMEOUT,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
-        )
+        completed, _ = run_excel([str(EXCEL_SCRIPT), "-Book", str(book), "-Plan", str(plan_path)], EXCEL_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
-        for pid in _excel_pids() - before:  # Excel, запущенный нами; открытые человеком книги не трогаем
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
-        raise ValueError(f"Excel не ответил за {EXCEL_TIMEOUT} с (возможно, окно активации Office)") from exc
+        raise ValueError(f"Excel не ответил за {EXCEL_TIMEOUT} с") from exc
     if completed.returncode or "OK" not in completed.stdout:
         detail = completed.stderr.strip() or completed.stdout.strip() or "неизвестная ошибка Excel"
         raise ValueError(f"Excel не смог записать лист: {detail[:300]}")

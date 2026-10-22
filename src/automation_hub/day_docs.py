@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from .excel_run import run_excel
 from .memorial_order_xls import process_memorial_order_xls
 from .statements import _worker, print_pdf
 from .tolubay import ProtocolError
@@ -62,10 +62,7 @@ def _excel(items: list[dict[str, Any]], work: Path) -> dict[int, dict[str, Any]]
         return {}
     job = work / "excel.json"
     job.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-    done = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(XLS_SCRIPT),
-         "-Job", str(job)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+    done, _ = run_excel([str(XLS_SCRIPT), "-Job", str(job)], 900)  # окна Office закрываются сами
     results = {}
     for line in done.stdout.splitlines():
         if line.startswith("JSON "):
