@@ -211,7 +211,7 @@ function Cg($ws, [string]$day) {
     Put $ps 'BottomMargin' (M $excel 'CentimetersToPoints' @(0.8))  # без нижнего колонтитула (заказчик 22.10.2026)
     foreach ($f in @('LeftFooter', 'CenterFooter', 'RightFooter')) { Put $ps $f '' }
     Put $ps 'FooterMargin' 0
-    Put $ps 'LeftMargin' (M $excel 'CentimetersToPoints' @(0.3))
+    Put $ps 'LeftMargin' (M $excel 'CentimetersToPoints' @(0.6))  # принтер обрезал левый край при 0,3 (заказчик 22.10.2026)
     Put $ps 'RightMargin' (M $excel 'CentimetersToPoints' @(0.3))
     Put $ps 'CenterHorizontally' $true
     Put $ps 'CenterVertically' $false
