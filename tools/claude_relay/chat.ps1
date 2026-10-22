@@ -251,12 +251,15 @@ function LoadHist {
 function AddStep($line) { Put "<div class=`"step`">$(Enc $line)</div>" }
 
 # картинки и файлы, которые Claude положил для текущего задания (outbox\<id>-files)
-function ShowNewFiles {
+function ShowNewFiles([switch]$All) {
     $d = Join-Path $outbox "$(Current)-files"
     if (-not (Current) -or -not (Test-Path $d)) { return }
     foreach ($f in Get-ChildItem -LiteralPath $d -File | Sort-Object LastWriteTime) {
         if ($script:shownFiles -contains $f.FullName) { continue }
-        if ((Get-Date) - $f.LastWriteTime -lt [TimeSpan]::FromSeconds(2)) { continue }  # ещё пишется
+        # ещё пишется — пропускаем до следующего раза; время файла ставит сервер, а часы этого ПК могут отставать
+        # (на 03 — на 6,5 мин, 22.10.2026: файлы «из будущего» не показывались совсем), поэтому с ответом — все
+        $age = ((Get-Date) - $f.LastWriteTime).TotalSeconds
+        if (-not $All -and $age -ge 0 -and $age -lt 2) { continue }
         $script:shownFiles += $f.FullName
         AddHist 'Файл' $f.FullName
     }
@@ -485,7 +488,7 @@ $timer.Add_Tick({
         $ans = Join-Path $outbox "$cur.answer.json"
         if (-not (Test-Path $ans)) { break }
         try { $a = (ReadShared $ans) | ConvertFrom-Json } catch { break }
-        ShowNewFiles
+        ShowNewFiles -All
         if ($a.error) { AddHist 'Ошибка' $a.error } else { AddHist 'Claude' $a.text }
         $script:queue.RemoveAt(0); SaveQueue
         $script:progShown = 0; $script:shownFiles = @()
