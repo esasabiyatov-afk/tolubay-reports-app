@@ -48,10 +48,18 @@ def internal_rows(client: Any, day_text: str, rules: dict[str, Any], work_dir: P
     accounts = list(dict.fromkeys(a for t in found for a in (t["debit"], t["credit"])))
     owners = dict(zip(accounts, client.parallel([lambda c, a=a: c.account_owner(a) for a in accounts])))
     names = {a: o[1] for a, o in owners.items() if o}
+    # 23.10.2026 заказчик: закрытие счетов — перевод остатка на «Невостребованные расч.счета» банка (20002/20003/20004) —
+    # не внутренняя проплата. Название счёта смотрим только у счетов банка из групп клиентов.
+    unclaimed_check = [a for a in accounts if names.get(a) == rules["head_office"] and not a[3:8].startswith(bank)]
+    infos = client.parallel([lambda c, a=a: c.account_info(a) for a in unclaimed_check]) if unclaimed_check else []
+    unclaimed = {a for a, info in zip(unclaimed_check, infos)
+                 if any(part in str(i.get("AccountName") or "") for i in info for part in rules["exclude_balance_names"])}
     shown = lambda account: account[3:8] in rs or bool(bank and account[3:8].startswith(bank))  # noqa: E731 — физ. лицо не пишем
     totals: dict[tuple[str, str], dict[str, Any]] = {}  # (строка, направление) → сумма; порядок — по первому появлению
     for t in found:
         debit, credit = t["debit"], t["credit"]
+        if debit in unclaimed or credit in unclaimed:
+            continue
         if owners[debit] and owners[credit] and owners[debit][0] == owners[credit][0]:
             continue  # тот же клиент: открытие/пополнение своего же счёта — не внутренняя проплата
         from_rs, to_rs = shown(debit), shown(credit)
