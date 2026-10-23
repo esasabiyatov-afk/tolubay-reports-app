@@ -702,9 +702,9 @@ const css = document.createElement('style');
 // Толик живёт внутри окна: в правом нижнем углу верхней карточки открытой вкладки (как в макете).
 // Слой — поверх страницы (по размеру body, лишнего не прокручивает) и прокручивается вместе с ней: координаты страничные.
 css.textContent = `body.tlk-on{position:relative}#tlk_layer{position:absolute;left:0;top:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:4}
-#tlk{position:absolute;left:0;top:0;width:120px;height:120px;pointer-events:none;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
+#tlk{position:absolute;left:0;top:0;width:104px;height:104px;pointer-events:none;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
 #tlk.drag{cursor:grabbing}#tlk svg{width:100%;height:100%;overflow:visible;display:block}#tlk .root{pointer-events:visiblePainted}
-body.tlk-on section.tlk-home{padding-right:88px;min-height:104px}
+body.tlk-on section.tlk-home{padding-right:76px;min-height:92px}
 .tlk-pbar{position:relative;height:22px;box-sizing:border-box;border:1.5px solid #9aa7b8;border-radius:11px;background:#f3f5f8;max-width:470px;margin:86px 56px 4px 0;overflow:hidden;transition:opacity .4s}
 .tlk-pbar.out{opacity:0}.tlk-pfill{height:100%;width:0;background:linear-gradient(#6be6a6,#22b86a);transition:width .3s linear}.tlk-pfill.err{background:linear-gradient(#ffb199,#e8590c)}
 .tlk-ppct{position:absolute;top:0;bottom:0;display:flex;align-items:center;font-weight:700;font-size:12px;font-variant-numeric:tabular-nums;color:#17212b;transition:right .3s linear}
@@ -728,14 +728,15 @@ const shown = e => !!(e && e.isConnected && e.getClientRects().length);
 const activeTab = () => [...document.querySelectorAll('div[id^="tab_"]')].find(shown);
 const homeSec = () => { const t = activeTab(); return t ? [...t.querySelectorAll('section')].find(shown) : null; };
 let off = false, dead = false, busy = false, lastBtn = null;
-document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b) lastBtn = {b, t: performance.now()}; }, true);
+// кнопка работы (не вкладка и не окно входа) — только после её нажатия Толик тянет полосу
+document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b && !b.closest('.tabs,#login_box')) lastBtn = {b, t: performance.now()}; }, true);
 
 const Tolik = (() => {
   const box = $('tlk'), rig = makeRig(box.querySelector('svg'));
   rig.inUI = true;
   const CL = Object.fromEntries(CLIPS.map(c => [c.name, c]));
   const EM = Object.fromEntries(EMOS.map(e => [e.name, e]));
-  const FEET = 142 / 160, size = 120;                        // где ноги внутри рисунка
+  const FEET = 142 / 160, size = 104;                        // где ноги внутри рисунка
   box.style.transformOrigin = `50% ${FEET * 100}%`;
   const pos = {x: 0, y: 0}, vel = {y: 0};
   let tpK = 1, landEmo = 'Страх', act = null, walk = null, flash = null, mode = 'idle', pointer = null, lastMove = performance.now(), quirkAt = performance.now() / 1000 + 6;
@@ -1146,6 +1147,8 @@ function longEnd(good) {
 }
 function track(url, p) {
   if (!/\/api\//.test(url) || /\/api\/(ping|bye)\b/.test(url)) return;
+  // работа = запрос сразу после нажатия кнопки или продолжение уже идущей работы; фоновые подгрузки не показываем
+  if (!(busy || req.n || lastBtn && performance.now() - lastBtn.t < 1500)) return;
   req.n++;
   let lt = setTimeout(() => { lt = 0; try { longStart(); } catch (e) { kill(e); } }, 1200);
   const end = good => {
