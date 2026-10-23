@@ -41,10 +41,11 @@ def internal_transfers(transactions: Iterable[dict[str, Any]], rules: dict[str, 
 
 
 def internal_name(account: str, names: dict[str, str], rules: dict[str, Any] | None = None) -> str:
-    """Название счёта для строки «Отправитель на Получатель»: ИП — с приставкой, неизвестный счёт — номером."""
+    """Название счёта для строки «Отправитель на Получатель»: ИП — с приставкой, неизвестный счёт — номером.
+    Счёт банка в группе ИП (23.10.2026: закрытие счетов ИП на счёт банка) — без «ИП»: «ЗАО АКБ Толубай»."""
     rules = _rules(rules)
     name = names.get(account) or account
-    return ip_name(name) if _is_ip(account, rules) else name
+    return ip_name(name) if _is_ip(account, rules) and name != rules["head_office"] else name
 
 
 def _is_ip(account: Any, rules: dict[str, Any]) -> bool:
