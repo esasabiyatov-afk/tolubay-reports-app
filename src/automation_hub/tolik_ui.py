@@ -772,13 +772,13 @@ const Tolik = (() => {
   }
   function flashEmo(name, dur) { flash = {e: EM[name], t0: now(), dur}; }
 
-  // ---------- кадр: в работе не чаще 30 раз в секунду, без работы — 20, во сне — 5; свёрнутое окно браузер сам не рисует ----------
+  // ---------- кадр: каждый кадр экрана (обычно 60 в секунду), во сне — 10; свёрнутое окно браузер сам не рисует ----------
   let last = performance.now(), raf = 0;
   function frame(tms) {
     raf = 0;
     if (off || dead) return;
     raf = requestAnimationFrame(frame);
-    if (tms - last < (mode === 'sleep' ? 200 : busy ? 33 : 50)) return;
+    if (mode === 'sleep' && tms - last < 100) return;
     const dt = Math.min(.05, (tms - last) / 1000); last = tms;
     try { draw(tms / 1000, dt); } catch (e) { kill(e); }
   }
