@@ -29,6 +29,7 @@ from automation_hub import branch_topup, commissions, payments, payments_book  #
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
+from automation_hub.tolik_ui import TOLIK_JS  # noqa: E402
 from automation_hub.statements import TRANSFER_GROUPS, load_clients, print_pdf, printers, run_statements  # noqa: E402
 from automation_hub.tolubay import (  # noqa: E402
     AdditionalReportItem,
@@ -2904,7 +2905,7 @@ async function passivePrint(){let r=document.getElementById('passive_result');r.
 async function runPassive(overwrite=false,no_vu=false,printer){if(printer===undefined){await psInit();printer=document.getElementById('passive_print').checked?v('passive_printer'):''}let r=document.getElementById('passive_result');r.className='note';try{r.textContent='Формирую…';let x=await api('/api/passive-run',{date:v('passive_date'),overwrite,no_vu,printer});if(x.confirm_vu){if(confirm(x.confirm_vu))return runPassive(overwrite,true,printer);r.textContent='Отменено: ждём файл «ву»';return}if(x.confirm){if(confirm(x.confirm))return runPassive(true,no_vu,printer);r.textContent='Отменено, книга не изменена';return}r.className='ok';const N={block1:'клиенты «ву»',balances:'остатки',incoming:'поступления корсчёт',outgoing:'проплаты корсчёт',unclear:'невыясненные',requests:'заявки',cash_in:'приход кассы',cash_out:'расход кассы'};r.textContent='Готово: лист '+x.sheet+' в '+x.file+(x.printed?' — отправлен на печать':'')+'. Строк: '+Object.entries(x.rows).filter(e=>N[e[0]]).map(e=>N[e[0]]+' — '+e[1]).join(', ')+(x.notes&&x.notes.length?'. Внимание: '+x.notes.join('; '):'')}catch(e){r.className='error';r.textContent=e.message}}
 async function download(){try{msg('Скачивание…');let x=await api('/api/download',{output_dir:v('output')});document.getElementById('result').textContent='Скачано файлов: '+x.paths.length;msg('Готово')}catch(e){msg(e.message,'error')}}
 (async()=>{let x=await api('/api/forms');forms=x.forms;let s=document.getElementById('standard');Object.keys(forms).forEach(n=>s.add(new Option(n,n)));setOptions('memorial_branch',x.memorial.branch_options);setOptions('memorial_office',x.memorial.office_options);setDefaults();refresh();loadTemplates()})()
-</script></body></html>"""
+</script><script src="/tolik.js" defer></script></body></html>"""
 
 
 class Presence:
@@ -2968,6 +2969,14 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 body = page.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif urlparse(self.path).path == "/tolik.js":  # маскот, только украшение
+                body = TOLIK_JS.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
