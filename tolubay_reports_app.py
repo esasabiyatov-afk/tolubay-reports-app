@@ -441,7 +441,8 @@ class MnAuto:
             if not state or state.get("fire") or state.get("base") != base:
                 return  # пока проверяли — выключили или включили заново
             if day == base:
-                state.update(seen=0, msg=[f"Жду перехода дня: опердень {base}, проверено в {hm}", "note"])
+                tp = f". Пополнение ({state['topup']} пров.) проведу после перехода" if state.get("topup") else ""
+                state.update(seen=0, msg=[f"Жду перехода дня: опердень {base}, проверено в {hm}{tp}", "note"])
             elif not state.get("seen"):
                 state.update(seen=1, msg=[f"Опердень сменился: {base} → {day}. Через минуту проверю ещё раз и запущу", "note"])
             else:
