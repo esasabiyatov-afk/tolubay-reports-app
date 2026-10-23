@@ -25,7 +25,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, commissions, payments, payments_book  # noqa: E402
+from automation_hub import branch_topup, commissions, payments, payments_book, progress  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -51,6 +51,7 @@ STATEMENTS_FILE = APP_DIR / "statements-templates.json"  # группы и ша�
 PAYMENTS_BIK_FILE = APP_DIR / "payments-bik.json"  # перечень БИК вкладки «Проплаты» (правит заказчик)
 PAYMENTS_BOOKS_DIR = os.environ.get(  # книги отчёта «Проплаты» по месяцам; {year} — год
     "TOLUBAY_PAYMENTS_DIR", r"R:\Банк\Управление бухгалтерского учета и отчетности\Операционный отдел\Проплаты\Проплаты {year}")
+progress.setup(APP_DIR / "tolik-steps.json")  # сколько шагов АБС было у каждой кнопки — для полосы Толика
 TOPUP_CASHIERS_FILE =APP_DIR / "topup-cashiers.json"  # «Ранее выбранные» кассиры: с кем прошёл полный цикл проводок
 TOPUP_BRANCH_KEYS = {"ФТЗ": "FTZ", "БФ": "BF"}  # ключи филиалов на странице
 TOPUP_ORDERS_DIR = APP_DIR / "ready-reports" / "кассовые ордера"  # PDF ордеров пополнений — хранятся сутки
@@ -2945,6 +2946,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
     class Handler(BaseHTTPRequestHandler):
         def _json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._status = status
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2998,11 +3000,17 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 self._json(HTTPStatus.OK, {"ok": True, "version": presence.version, "mn_auto": {
                     "on": bool(state), "fire": bool(state and state.get("fire")), "msg": (state or {}).get("msg")}})
                 return
+            if path == "/api/progress":  # ход работы для полосы Толика (сколько шагов АБС из скольких в прошлый раз)
+                self._json(HTTPStatus.OK, {"jobs": progress.snapshot()})
+                return
             with presence.lock:
                 presence.busy += 1
+            self._status = None
+            progress.start(path)
             try:
                 self._post(path)
             finally:
+                progress.finish(self._status == HTTPStatus.OK)
                 with presence.lock:
                     presence.busy -= 1
 

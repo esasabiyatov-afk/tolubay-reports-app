@@ -760,12 +760,12 @@ const Tolik = (() => {
     return best === null ? Math.min(y + 400, view().y1 - 4) : best;
   }
 
-  // ---------- полоса загрузки — в окне под нажатой кнопкой, с процентами (для вида: сколько осталось, приложение не знает) ----------
+  // ---------- полоса загрузки — в окне под нажатой кнопкой; проценты по замерам: шаги и секунды против прошлых прогонов этой кнопки ----------
   const bar = document.createElement('div');
   bar.className = 'tlk-pbar';
   bar.innerHTML = '<div class="tlk-pfill"></div><span class="tlk-ppct">0%</span>';
   const fill = bar.firstChild, pct = bar.lastChild;
-  const prog = {on: false, v: 0, stallUntil: 0, nextStall: 0, chk: 0};
+  const prog = {on: false, v: 0, real: null, secs: 0, chk: 0};
   let barGone = 0;
   // куда вставить: после ряда с нажатой кнопкой (нажали только что), иначе — в конец верхней карточки
   function mountBar() {
@@ -779,13 +779,14 @@ const Tolik = (() => {
   }
   function progStart() {
     clearTimeout(barGone);
-    Object.assign(prog, {on: true, v: 0, stallUntil: 0, nextStall: now() + rnd(4, 8), chk: 0});
+    Object.assign(prog, {on: true, v: 0, real: null, secs: 0, chk: 0});
     fill.classList.remove('err'); bar.classList.remove('out'); setP(0);
     mountBar();
   }
   function setP(v) {
     v = Math.max(0, Math.min(100, Math.round(v * 100)));
-    fill.style.width = v + '%'; pct.textContent = v + '%';
+    fill.style.width = v + '%';
+    pct.textContent = prog.real === null && prog.on ? (prog.secs ? 'работаю… ' + prog.secs + ' с' : 'работаю…') : v + '%';   // первый раз — сколько всего, ещё не знаем
     const push = pushInfo.on, inside = v >= 15 && !push, pushL = push && v > 80;   // толкает — стоит слева от края, проценты справа
     pct.classList.toggle('in', inside || pushL);
     pct.style.right = inside ? `calc(${100 - v}% + 18px)` : '';
@@ -794,13 +795,11 @@ const Tolik = (() => {
   function progTick(t, dt) {
     if (!prog.on) return;
     if (t > prog.chk) { prog.chk = t + .5; if (!shown(bar)) mountBar(); }       // перешли на другую вкладку или страница перерисовалась
-    if (pushInfo.on) { if (pushInfo.slid) { pushInfo.slid = false; prog.v = Math.max(0, prog.v - .08); } }
-    else if (prog.v < 1 && t > prog.stallUntil) {
-      prog.v += (.95 - prog.v) * dt / 16;                       // всё медленнее к 95%, пока ответ не пришёл
-      if (t > prog.nextStall) { prog.stallUntil = t + rnd(1.5, 3); prog.nextStall = t + rnd(7, 13); }
-    }
+    const goal = prog.real === null ? .04 : prog.real;           // плавно догоняет настоящее значение, назад не идёт
+    if (prog.v < goal) prog.v = Math.min(goal, prog.v + Math.max(.002, (goal - prog.v) * Math.min(1, dt * 3)));
     setP(prog.v);
   }
+  function real(v, secs) { prog.real = v; prog.secs = secs; }
   function progEnd() { prog.on = false; bar.classList.add('out'); barGone = setTimeout(() => bar.remove(), 450); }
 
   // ---------- действия: сценка, эмоция, ходьба ----------
@@ -1085,7 +1084,7 @@ const Tolik = (() => {
   }
   async function finish(ok, n) {
     job = null; pushInfo.on = false; cutWalk();
-    prog.v = 1;
+    if (ok) { prog.real = 1; prog.v = 1; }                    // ответ пришёл — работа сделана
     // последний рывок до 100%, отпускает и плюхается на попу
     if (!pull.on) { await walkTo(grabSpot(), true); startPull(false); }
     pull.pushDone = true; pull.nextBeat = now() + 99;
@@ -1116,7 +1115,7 @@ const Tolik = (() => {
     if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
   }
   function unhome() { if (homeEl) homeEl.classList.remove('tlk-home'); homeEl = null; bar.remove(); }
-  return {stepStart, stepDone, stepFail, finish, notice, oops, reset, appear, progStart, tabChanged, unhome};
+  return {stepStart, stepDone, stepFail, finish, notice, oops, reset, appear, progStart, real, tabChanged, unhome};
 })();
 
 function kill(e) {
@@ -1145,15 +1144,18 @@ function longEnd(good) {
   if (off || dead || !busy || finishing) return;
   if (good) { req.ok++; Tolik.stepDone(); } else { req.bad++; Tolik.stepFail().catch(kill); }
 }
+const routes = new Map();                          // идущие работы: маршрут → сколько запросов
 function track(url, p) {
-  if (!/\/api\//.test(url) || /\/api\/(ping|bye)\b/.test(url)) return;
+  if (!/\/api\//.test(url) || /\/api\/(ping|bye|progress)\b/.test(url)) return;
   // работа = запрос сразу после нажатия кнопки или продолжение уже идущей работы; фоновые подгрузки не показываем
   if (!(busy || req.n || lastBtn && performance.now() - lastBtn.t < 1500)) return;
   req.n++;
+  const route = (url.match(/\/api\/[^?#]*/) || [''])[0];
+  routes.set(route, (routes.get(route) || 0) + 1);
   let lt = setTimeout(() => { lt = 0; try { longStart(); } catch (e) { kill(e); } }, 1200);
   const end = good => {
     try {
-      req.n = Math.max(0, req.n - 1); if (!req.n) req.idleAt = performance.now();
+      req.n = Math.max(0, req.n - 1); routes.get(route) > 1 ? routes.set(route, routes.get(route) - 1) : routes.delete(route); if (!req.n) req.idleAt = performance.now();
       if (lt) { clearTimeout(lt); if (!good && !busy && !off && !dead) Tolik.oops(); }
       else longEnd(good);
     } catch (e) { kill(e); }
@@ -1166,6 +1168,22 @@ window.fetch = function (u) {
   try { if (!dead) track(String(u && u.url || u), p); } catch (e) {}
   return p;
 };
+// ход работы — раз в секунду спрашивает у приложения, сколько шагов АБС сделано (только пока идёт работа)
+let polling = false;
+setInterval(() => {
+  if (!busy || finishing || off || dead || polling || !routes.size) return;
+  polling = true;
+  origFetch('/api/progress', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).then(r => r.json()).then(d => {
+    // доля = больше из «шагов АБС» и «секунд» против середины прошлых прогонов; 100% — только когда пришёл ответ
+    let f = 1, secs = 0, any = false;
+    for (const j of d.jobs || []) if (routes.has(j.route)) {
+      any = true; secs = Math.max(secs, Math.round(j.elapsed));
+      const k = j.secs ? Math.max(j.expected ? j.done / j.expected : 0, j.elapsed / j.secs) : null;
+      f = k === null || f === null ? null : Math.min(f, k);
+    }
+    if (any && busy && !finishing) Tolik.real(f === null ? null : Math.min(.99, f), secs);
+  }).catch(() => {}).then(() => { polling = false; });
+}, 1000);
 // все запросы кончились и 1,5 с новых нет — дотягивает полосу до конца
 setInterval(() => {
   try {

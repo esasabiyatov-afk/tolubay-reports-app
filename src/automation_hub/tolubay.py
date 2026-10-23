@@ -22,6 +22,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
 
+from . import progress
 from .readonly import ActionApproval, ReadOnlyPolicy
 
 
@@ -545,6 +546,7 @@ class TolubayClient:
                         body = gzip.decompress(body)
                     elif content_encoding == "deflate":
                         body = zlib.decompress(body)
+                progress.step()  # шаг для полосы Толика
                 break
             except HTTPError as exc:
                 payload = exc.read(1024).decode("utf-8", errors="replace")
@@ -660,7 +662,10 @@ class TolubayClient:
         for client in [self, *self._spare_sessions(min(sessions, len(tasks)) - 1)]:
             free.put(client)
 
+        job = progress.current()
+
         def run(task: Callable[[TolubayClient], Any]) -> Any:
+            progress.attach(job)
             client = free.get()
             try:
                 try:
