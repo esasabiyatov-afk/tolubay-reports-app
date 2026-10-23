@@ -699,52 +699,108 @@ const EMOS = [
 // Любая ошибка внутри — Толик тихо выключается до перезагрузки страницы, приложение работает как обычно.
 const OFF_KEY = 'tolik_off';
 const css = document.createElement('style');
-css.textContent = `#tlk_layer{position:fixed;left:0;top:0;right:0;bottom:0;pointer-events:none;z-index:9;overflow:hidden}
-#tlk{position:absolute;left:0;top:0;width:96px;height:96px;pointer-events:none;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
+// Толик живёт внутри окна: в правом нижнем углу верхней карточки открытой вкладки (как в макете).
+// Слой — поверх страницы (по размеру body, лишнего не прокручивает) и прокручивается вместе с ней: координаты страничные.
+css.textContent = `body.tlk-on{position:relative}#tlk_layer{position:absolute;left:0;top:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:4}
+#tlk{position:absolute;left:0;top:0;width:120px;height:120px;pointer-events:none;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
 #tlk.drag{cursor:grabbing}#tlk svg{width:100%;height:100%;overflow:visible;display:block}#tlk .root{pointer-events:visiblePainted}
-body.tlk-on{padding-bottom:110px}
-#tlk_bar{position:absolute;right:76px;bottom:8px;width:240px;height:14px;box-sizing:border-box;border:1.5px solid #9aa7b8;border-radius:8px;background:#f3f5f8;overflow:hidden;opacity:0;transition:opacity .4s;box-shadow:0 1px 3px rgba(23,33,43,.12)}
-#tlk_bar.on{opacity:1}#tlk_fill{height:100%;width:0;background:linear-gradient(#6be6a6,#22b86a);transition:width .3s linear}#tlk_fill.err{background:linear-gradient(#ffb199,#e8590c)}
+body.tlk-on section.tlk-home{padding-right:88px;min-height:104px}
+.tlk-pbar{position:relative;height:22px;box-sizing:border-box;border:1.5px solid #9aa7b8;border-radius:11px;background:#f3f5f8;max-width:470px;margin:86px 56px 4px 0;overflow:hidden;transition:opacity .4s}
+.tlk-pbar.out{opacity:0}.tlk-pfill{height:100%;width:0;background:linear-gradient(#6be6a6,#22b86a);transition:width .3s linear}.tlk-pfill.err{background:linear-gradient(#ffb199,#e8590c)}
+.tlk-ppct{position:absolute;top:0;bottom:0;display:flex;align-items:center;font-weight:700;font-size:12px;font-variant-numeric:tabular-nums;color:#17212b;transition:right .3s linear}
+.tlk-ppct.in{color:#fff;text-shadow:0 1px 1px #0005}
 .top label.tlk-sw{display:inline-flex;align-items:center;gap:3px;margin:0 0 0 auto;color:#8a94a3;font-size:11px;cursor:pointer}.top label.tlk-sw input{width:auto;margin:0}
-@media print{#tlk_layer{display:none}}`;
+@media print{#tlk_layer,.tlk-pbar{display:none}}`;
 document.head.appendChild(css);
 const layer = document.createElement('div');
 layer.id = 'tlk_layer';
-layer.innerHTML = '<div id="tlk_bar"><div id="tlk_fill"></div></div><div id="tlk" role="img" aria-label="Толик" title="Толик. Можно тыкнуть или перетащить"><svg viewBox="0 0 160 160"></svg></div>';
+layer.innerHTML = '<div id="tlk" role="img" aria-label="Толик" title="Толик. Можно тыкнуть или перетащить"><svg viewBox="0 0 160 160"></svg></div>';
 document.body.appendChild(layer);
 const $ = id => document.getElementById(id);
 const rnd = (a, b) => a + Math.random() * (b - a);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const pick = a => a[Math.floor(Math.random() * a.length)];
 const VW = () => document.documentElement.clientWidth, VH = () => document.documentElement.clientHeight;
-const rect = e => { const r = e.getBoundingClientRect(); return {x: r.left, y: r.top, w: r.width, h: r.height}; };
-let off = false, dead = false, busy = false;
+const rect = e => { const r = e.getBoundingClientRect(), o = layer.getBoundingClientRect(); return {x: r.left - o.left, y: r.top - o.top, w: r.width, h: r.height}; };
+const view = () => { const o = layer.getBoundingClientRect(); return {x0: Math.max(0, -o.left), y0: Math.max(0, -o.top), x1: Math.min(o.width, VW() - o.left), y1: Math.min(o.height, VH() - o.top)}; };   // видимая часть слоя
+const shown = e => !!(e && e.isConnected && e.getClientRects().length);
+// открытая вкладка и её верхняя карточка — «дом» Толика
+const activeTab = () => [...document.querySelectorAll('div[id^="tab_"]')].find(shown);
+const homeSec = () => { const t = activeTab(); return t ? [...t.querySelectorAll('section')].find(shown) : null; };
+let off = false, dead = false, busy = false, lastBtn = null;
+document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b) lastBtn = {b, t: performance.now()}; }, true);
 
 const Tolik = (() => {
-  const box = $('tlk'), rig = makeRig(box.querySelector('svg')), fill = $('tlk_fill'), bar = $('tlk_bar');
+  const box = $('tlk'), rig = makeRig(box.querySelector('svg'));
   rig.inUI = true;
   const CL = Object.fromEntries(CLIPS.map(c => [c.name, c]));
   const EM = Object.fromEntries(EMOS.map(e => [e.name, e]));
-  const FEET = 142 / 160, size = 96;                         // где ноги внутри рисунка
+  const FEET = 142 / 160, size = 120;                        // где ноги внутри рисунка
   box.style.transformOrigin = `50% ${FEET * 100}%`;
   const pos = {x: 0, y: 0}, vel = {y: 0};
   let tpK = 1, landEmo = 'Страх', act = null, walk = null, flash = null, mode = 'idle', pointer = null, lastMove = performance.now(), quirkAt = performance.now() / 1000 + 6;
+  let atHome = false, homeT = 0, goHomeAt = 0;
   const now = () => performance.now() / 1000;
-  const homeSpot = () => ({x: VW() - 50, y: VH() - 4});      // дом — правый нижний угол окна
+  let homeEl = null;
+  function homeSpot() {
+    const s = homeSec();
+    if (s !== homeEl) { if (homeEl) homeEl.classList.remove('tlk-home'); homeEl = s; if (s) s.classList.add('tlk-home'); }
+    if (!s) { const v = view(); return {x: v.x1 - 60, y: v.y1 - 4}; }      // вкладки не видно (окно входа) — угол окна
+    const r = rect(s);
+    return {x: r.x + r.w - 48, y: r.y + r.h - 6};
+  }
+  function floorBelow(x, y) {
+    let best = null;
+    const t = activeTab();
+    if (t) t.querySelectorAll('section').forEach(e => {
+      if (!shown(e)) return; const r = rect(e);
+      for (const top of [r.y, r.y + r.h - 6]) if (x >= r.x && x <= r.x + r.w && top >= y - 3 && (best === null || top < best)) best = top;
+    });
+    return best === null ? Math.min(y + 400, view().y1 - 4) : best;
+  }
 
-  // ---------- полоса загрузки (только для вида: сколько осталось, приложение не знает) ----------
-  const prog = {on: false, v: 0, stallUntil: 0, nextStall: 0};
-  function progStart() { Object.assign(prog, {on: true, v: 0, stallUntil: 0, nextStall: now() + rnd(4, 8)}); fill.classList.remove('err'); fill.style.width = '0%'; bar.classList.add('on'); }
+  // ---------- полоса загрузки — в окне под нажатой кнопкой, с процентами (для вида: сколько осталось, приложение не знает) ----------
+  const bar = document.createElement('div');
+  bar.className = 'tlk-pbar';
+  bar.innerHTML = '<div class="tlk-pfill"></div><span class="tlk-ppct">0%</span>';
+  const fill = bar.firstChild, pct = bar.lastChild;
+  const prog = {on: false, v: 0, stallUntil: 0, nextStall: 0, chk: 0};
+  let barGone = 0;
+  // куда вставить: после ряда с нажатой кнопкой (нажали только что), иначе — в конец верхней карточки
+  function mountBar() {
+    const s = homeSec();
+    let a = lastBtn && performance.now() - lastBtn.t < 4000 && shown(lastBtn.b) ? lastBtn.b : null;
+    if (a) { while (a.parentElement && a.parentElement.tagName !== 'SECTION' && /flex|grid/.test(getComputedStyle(a.parentElement).display)) a = a.parentElement; }
+    if (a && a.parentElement) a.after(bar);
+    else if (s) s.appendChild(bar);
+    else return false;
+    return true;
+  }
+  function progStart() {
+    clearTimeout(barGone);
+    Object.assign(prog, {on: true, v: 0, stallUntil: 0, nextStall: now() + rnd(4, 8), chk: 0});
+    fill.classList.remove('err'); bar.classList.remove('out'); setP(0);
+    mountBar();
+  }
+  function setP(v) {
+    v = Math.max(0, Math.min(100, Math.round(v * 100)));
+    fill.style.width = v + '%'; pct.textContent = v + '%';
+    const push = pushInfo.on, inside = v >= 15 && !push, pushL = push && v > 80;   // толкает — стоит слева от края, проценты справа
+    pct.classList.toggle('in', inside || pushL);
+    pct.style.right = inside ? `calc(${100 - v}% + 18px)` : '';
+    pct.style.left = inside ? '' : pushL ? '10px' : `calc(${v}% + ${push ? 12 : 66}px)`;
+  }
   function progTick(t, dt) {
     if (!prog.on) return;
+    if (t > prog.chk) { prog.chk = t + .5; if (!shown(bar)) mountBar(); }       // перешли на другую вкладку или страница перерисовалась
     if (pushInfo.on) { if (pushInfo.slid) { pushInfo.slid = false; prog.v = Math.max(0, prog.v - .08); } }
     else if (prog.v < 1 && t > prog.stallUntil) {
       prog.v += (.95 - prog.v) * dt / 16;                       // всё медленнее к 95%, пока ответ не пришёл
       if (t > prog.nextStall) { prog.stallUntil = t + rnd(1.5, 3); prog.nextStall = t + rnd(7, 13); }
     }
-    fill.style.width = (prog.v * 100).toFixed(1) + '%';
+    setP(prog.v);
   }
-  function progEnd() { prog.on = false; bar.classList.remove('on'); }
+  function progEnd() { prog.on = false; bar.classList.add('out'); barGone = setTimeout(() => bar.remove(), 450); }
 
   // ---------- действия: сценка, эмоция, ходьба ----------
   function play(name, maxDur) {
@@ -823,13 +879,20 @@ const Tolik = (() => {
     if (mode === 'land') {
       const p = t - landT;
       if (p < .18) { s.sy = .78; s.sx = 1.1; }
-      else if (p < 1.6) EM[landEmo].f(s, t, rig); else if (p < 2.6) stare(s); else mode = busy ? 'work' : 'idle';
+      else if (p < 1.6) EM[landEmo].f(s, t, rig); else if (p < 2.6) stare(s); else { mode = busy ? 'work' : 'idle'; goHomeAt = t + 6; }
     }
     if (flash) { const p = t - flash.t0; if (p < flash.dur) flash.e.f(s, t, rig); else flash = null; }
+    // дома: карточка выросла/сдвинулась — стоит в её углу; уронили в другом месте — через 6 с идёт домой
+    if ((mode === 'idle' || mode === 'sleep') && !walk && !drag && t > homeT) {
+      homeT = t + .3;
+      if (atHome) { const h = homeSpot(); pos.x = h.x; pos.y = h.y; }
+      else if (goHomeAt && t > goHomeAt && !act) { goHomeAt = 0; goHome(); }
+    }
     rig.step(s, t, dt, rig.fast);
     box.style.transform = `translate(${pos.x - size / 2}px,${pos.y - size * FEET}px) scale(${tpK})`;
   }
   let fallFloor = 0, landT = 0;
+  async function goHome() { const r = await walkTo(homeSpot()); if (r === 'ok' && !job) atHome = true; }
 
   // ---------- без работы ----------
   let idleQuirk = null;
@@ -853,7 +916,7 @@ const Tolik = (() => {
   }
   document.addEventListener('pointermove', e => {
     if (off || dead) return;
-    pointer = {x: e.clientX, y: e.clientY};
+    const o = layer.getBoundingClientRect(); pointer = {x: e.clientX - o.left, y: e.clientY - o.top};
     lastMove = performance.now();
     if (mode === 'sleep') { mode = 'idle'; flashEmo('Удивлён', .5); }
     if (drag) dragMove(e);
@@ -866,14 +929,14 @@ const Tolik = (() => {
     if (!drag) return;
     if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 6) {
       if (busy) { drag = null; flashEmo(pick(['Раздражён', 'Косится', 'Скептичен']), .9); return; }
-      drag.moved = true; stopAct(); walk = null; mode = 'drag'; box.classList.add('drag');
+      drag.moved = true; stopAct(); walk = null; mode = 'drag'; atHome = false; box.classList.add('drag');
     }
-    if (drag.moved) { pos.x = cl(e.clientX, 30, VW() - 30); pos.y = cl(e.clientY + size * .35, size, VH() - 4); }
+    if (drag.moved) { const o = layer.getBoundingClientRect(), v = view(); pos.x = cl(e.clientX - o.left, v.x0 + 30, v.x1 - 30); pos.y = cl(e.clientY - o.top + size * .35, v.y0 + size, v.y1 - 4); }
   }
   box.addEventListener('pointerup', () => {
     if (!drag) return;
     const d = drag; drag = null; box.classList.remove('drag');
-    if (d.moved) { landEmo = pick(['Страх', 'Глаза в кучу', 'Смущение', 'Злость', 'Удивлён']); mode = 'fall'; vel.y = 0; fallFloor = VH() - 4; return; }
+    if (d.moved) { landEmo = pick(['Страх', 'Глаза в кучу', 'Смущение', 'Злость', 'Удивлён']); mode = 'fall'; vel.y = 0; fallFloor = floorBelow(pos.x, pos.y); return; }
     // тык: машет; три тыка подряд — злится
     const t = now(); pokes = pokes.filter(p => t - p < 3); pokes.push(t);
     if (busy) { flashEmo(pick(['Раздражён', 'Смущение', 'Удивлён', 'Косится']), .8); return; }
@@ -901,7 +964,7 @@ const Tolik = (() => {
   }
   const pushInfo = {on: false, slid: false};
   const pull = {pushAt: 0, on: false, beat: null, bt0: 0, nextBeat: 0, lastEnd: null, stall: 0, selfDone: false, pushDone: false, slidDone: false, ph: 0};
-  function barGeom() { const f = rect(fill), b = rect(bar); return {end: f.x + f.w, top: b.y, floor: b.y + b.h, x0: b.x, x1: b.x + b.w}; }
+  function barGeom() { if (!shown(bar)) mountBar(); const f = rect(fill), b = rect(bar); return {end: f.x + f.w, top: b.y, floor: b.y + b.h, x0: b.x, x1: b.x + b.w}; }
   const grabSpot = () => ({x: barGeom().end + 30 * size / 120, y: barGeom().floor});
   function clipSpot() {
     const g = barGeom(), spots = [];
@@ -1005,7 +1068,7 @@ const Tolik = (() => {
   function cutWalk() { if (walk) { const w = walk; walk = null; w.res('cut'); } tpK = 1; }
   function stepStart() {
     if (job) return;
-    mode = 'work'; flashEmo('Восторг', .7);
+    mode = 'work'; atHome = false; goHomeAt = 0; flashEmo('Восторг', .7);
     workLoop(job = {});
   }
   function stepDone() {
@@ -1027,34 +1090,37 @@ const Tolik = (() => {
     pull.pushDone = true; pull.nextBeat = now() + 99;
     for (let i = 0; i < 15 && barGeom().end < barGeom().x1 - 3; i++) await sleep(100);
     pull.beat = 'fall'; pull.bt0 = now(); await sleep(1400);
-    pull.on = false; progEnd();
+    pull.on = false;
     if (ok === n) { await emo('Радость', 2.2); await emo('Восторг', 1.0); await emo('Взгляд в камеру', 1.3); }
     else if (ok) { await emo('Смущение', 1.6); await emo('Взгляд в камеру', 1.3); }
     else await emo('Грусть', 2.4);
     mode = 'idle'; quirkAt = now() + 7;
-    await walkTo(homeSpot());
+    await goHome();
+    progEnd();                                                // полосу убирает, когда сам ушёл с неё домой
   }
+  // перешли на другую вкладку — без работы перебирается в угол её карточки
+  function tabChanged() { if (busy || mode === 'drag' || mode === 'fall') return; if (mode === 'sleep') mode = 'idle'; stopAct(); atHome = false; goHome(); }
   function notice(btn) {
     if (mode !== 'idle' || act || walk) return;
     const r = rect(btn); flash = {t0: now(), dur: 1.2, e: {f: s => { s.lookX = cl((r.x + r.w / 2 - pos.x) / 120, -1, 1); s.lookY = cl((r.y - pos.y + size * .4) / 120, -1, 1); s.lidT = .12; s.lidB = .2; }}};
   }
   function oops() { if (mode === 'idle' && !act && !walk) flashEmo(pick(['Смущение', 'Удивлён', 'Косится']), 1.2); }
-  window.addEventListener('resize', () => { if ((mode === 'idle' || mode === 'sleep') && !walk && !act) { const h = homeSpot(); pos.x = h.x; pos.y = h.y; } });
   // выключили — всё бросает и прячется; включили — появляется с «пуфом» в углу
   function reset() {
     job = null; pull.on = false; pushInfo.on = false; walk = null; drag = null; flash = null; stopAct(); progEnd(); mode = 'idle';
   }
   function appear() {
     const h = homeSpot(); pos.x = h.x; pos.y = h.y; tpK = 0;
-    walk = {to: h, tp: true, t0: now() - .22, res: () => waveHand()};
+    walk = {to: h, tp: true, t0: now() - .22, res: () => { atHome = true; waveHand(); }};
     if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
   }
-  return {stepStart, stepDone, stepFail, finish, notice, oops, reset, appear, progStart};
+  function unhome() { if (homeEl) homeEl.classList.remove('tlk-home'); homeEl = null; bar.remove(); }
+  return {stepStart, stepDone, stepFail, finish, notice, oops, reset, appear, progStart, tabChanged, unhome};
 })();
 
 function kill(e) {
   dead = true;
-  try { console.warn('Толик выключен до перезагрузки страницы:', e); layer.remove(); document.body.classList.remove('tlk-on'); } catch (x) {}
+  try { console.warn('Толик выключен до перезагрузки страницы:', e); layer.remove(); document.body.classList.remove('tlk-on'); Tolik.unhome(); } catch (x) {}
 }
 function setOff(v) {
   off = v;
@@ -1062,6 +1128,7 @@ function setOff(v) {
   layer.style.display = v ? 'none' : '';
   document.body.classList.toggle('tlk-on', !v);
   Tolik.reset(); busy = false; finishing = false; req.n = 0;
+  if (v) Tolik.unhome();
   if (!v && !dead) Tolik.appear();
 }
 
@@ -1110,6 +1177,15 @@ setInterval(() => {
 document.addEventListener('pointerover', e => {
   try { const b = e.target.closest && e.target.closest('button'); if (b && b.querySelector('b') && !b.closest('.tabs') && !off && !dead) Tolik.notice(b); } catch (x) {}
 }, {passive: true});
+// вкладки переключает showTab страницы — Толик только узнаёт об этом после неё
+if (typeof window.showTab === 'function') {
+  const origShowTab = window.showTab;
+  window.showTab = function () {
+    const r = origShowTab.apply(this, arguments);
+    try { if (!off && !dead) Tolik.tabChanged(); } catch (e) { kill(e); }
+    return r;
+  };
+}
 
 // переключатель «Толик» справа в верхней строке (запоминается на этом компьютере)
 const top = document.querySelector('.top');
