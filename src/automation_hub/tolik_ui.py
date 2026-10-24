@@ -728,8 +728,10 @@ const shown = e => !!(e && e.isConnected && e.getClientRects().length);
 const activeTab = () => [...document.querySelectorAll('div[id^="tab_"]')].find(shown);
 const homeSec = () => { const t = activeTab(); return t ? [...t.querySelectorAll('section')].find(shown) : null; };
 let off = false, dead = false, busy = false, lastBtn = null;
-// кнопка работы (не вкладка и не окно входа) — только после её нажатия Толик тянет полосу
-document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b && !b.closest('.tabs,#login_box')) lastBtn = {b, t: performance.now()}; }, true);
+// главная кнопка (жирная надпись; не вкладка, не окно входа, не мелкая, не «Сохранить…») — только после её нажатия
+// Толик тянет полосу (заказчик 24.10.2026: «Проводки филиалов», «Найти», «Обновить» и т.п. — без полосы)
+const mainBtn = b => !!(b && b.querySelector('b') && !b.closest('.tabs,#login_box') && !b.classList.contains('tp-small') && !/^\s*Сохранить/.test(b.textContent));
+document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b) lastBtn = mainBtn(b) ? {b, t: performance.now()} : null; }, true);
 
 const Tolik = (() => {
   const box = $('tlk'), rig = makeRig(box.querySelector('svg'));
