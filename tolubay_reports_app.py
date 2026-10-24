@@ -360,7 +360,7 @@ def auto_update(presence: "Presence") -> None:
         try:
             # фон ПК подписи завис вне задания (17.10.2026: OU-RBO молчал с вечера, ожил только от перезапуска) — тоже перезапуск
             stalled = NBKR_ALIVE["sign"] and not NBKR_ALIVE["job"] and time.monotonic() - NBKR_ALIVE["t"] > NBKR_STALL
-            if presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked() or TOPUP_LATER or (not stalled and app_version() == presence.version):
+            if presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked() or TOPUP_LATER or TOPUP_LATER_RUN.locked() or (not stalled and app_version() == presence.version):
                 continue
         except OSError:
             continue  # сервер недоступен — попробуем позже
@@ -448,9 +448,13 @@ class MnAuto:
             else:
                 fire = {"day": base, "new": day, "opts": state.get("opts") or {}}
                 opened = [f"Переход дня {base} → {day} в {hm} — открываю страницу, создаю отчёты…", "ok"]
-                if state.get("topup"):
+                if state.get("topup") and state.get("topup_run"):  # начинали проводить, а процесс прервался (23.10.2026)
+                    fire["topup"] = {"error": "Пополнение прервалось посреди проведения (приложение перезапустилось) — "
+                                              "часть могла провестись: посмотрите «Провёл ГО» и проведите оставшееся вручную"}
+                    state = {"fire": fire, "msg": opened}
+                elif state.get("topup"):
                     pending = fire
-                    state["msg"] = [f"Переход дня {base} → {day} в {hm} — провожу пополнение…", "ok"]
+                    state.update(topup_run=1, msg=[f"Переход дня {base} → {day} в {hm} — провожу пополнение…", "ok"])
                 else:
                     state = {"fire": fire, "msg": opened}
             self.put(state)
@@ -476,6 +480,7 @@ MN_AUTO = MnAuto()
 # Пополнение «после перехода дня» (19.10.2026, просьба заказчика): суммы, подпись проверки, логин и пароль проводящего —
 # ТОЛЬКО в памяти этого процесса до проведения (на диск не пишем); пока есть — приложение не перезапускается само.
 TOPUP_LATER: dict[str, Any] = {}
+TOPUP_LATER_RUN = threading.Lock()  # проводим запомненное: TOPUP_LATER уже пуст, но перезапускаться нельзя (23.10.2026)
 
 
 def nbkr_worker(presence: "Presence") -> None:
@@ -2043,6 +2048,10 @@ class ReportService:
 
     def topup_later_run(self, base: str) -> dict[str, Any] | None:
         """Проводит запомненное пополнение ОДИН раз (пароль стирается сразу). None — запомненного нет."""
+        with TOPUP_LATER_RUN:  # пока проводим — auto_update не перезапускает (23.10.2026 перезапуск оборвал на 1-й из 8)
+            return self._topup_later_run(base)
+
+    def _topup_later_run(self, base: str) -> dict[str, Any] | None:
         if not TOPUP_LATER:
             return None
         job = dict(TOPUP_LATER)
