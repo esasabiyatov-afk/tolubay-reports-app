@@ -305,32 +305,61 @@ def unc_path(path: Path) -> Path:
     return path
 
 
-NBKR_AUTOSTART_MARK = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "Tolubay" / "autostart-2"
+NBKR_AUTOSTART_MARK = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "Tolubay" / "autostart-3"
+
+
+def nbkr_task_xml(pythonw: Path, args: str) -> str:
+    """Задание планировщика Windows «Tolubay» (24.10.2026): раз в 5 мин, пока пользователь вошёл, запускает
+    приложение без окна; уже работает — новый процесс сразу выходит (порт занят). Без ограничения времени работы
+    (по умолчанию планировщик убивает задачу через 72 ч) и без второго экземпляра."""
+    from xml.sax.saxutils import escape
+
+    user = escape(f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}")
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Enabled>true</Enabled>
+    <Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>{escape(str(pythonw))}</Command><Arguments>{escape(args)}</Arguments></Exec></Actions>
+</Task>
+"""
 
 
 def nbkr_ensure_autostart() -> bool:
     """ПК подписи: ярлык в автозагрузке Windows (по просьбе заказчика 10.10.2026). С 19.10.2026 ярлык не START.bat
     (тот при входе не находил R: — сеть ещё не поднялась — и молча не запускался, OU-RBO заводили руками), а
-    autostart.bat в папке этого ПК: до 10 мин ждёт сервер по пути \\\\сервер\\..., потом запускает приложение без
-    страницы. (Скрытый PowerShell с закодированной командой антивирус не пускает — «Отказано в доступе».)
-    Старый ярлык заменяется один раз (отметка autostart-2 в папке этого ПК). Возвращает: ярлык на месте."""
+    autostart.bat в папке этого ПК: до 60 мин ждёт сервер по пути \\\\сервер\\... (пишет autostart.log), потом
+    запускает приложение без страницы. (Скрытый PowerShell с закодированной командой антивирус не пускает.)
+    24.10.2026: после включения всё равно не запускалось (заказчик), и приложение могли закрыть днём — добавлено
+    задание планировщика «Tolubay» (nbkr_task_xml). Старое заменяется один раз (отметка autostart-3). Возвращает: ярлык на месте."""
     startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     link, app = startup / "Tolubay.lnk", unc_path(APP_DIR)
     pythonw = app.parent / "runtime" / "pythonw.exe"
+    bat = NBKR_AUTOSTART_MARK.with_name("autostart.bat")
+    try:  # что было при последнем включении — в общий app.log (сам ПК подписи с ОВО не посмотреть)
+        tail = bat.with_name("autostart.log").read_text(encoding="cp866", errors="replace").splitlines()[-3:]
+        print(f"[Нацбанк] {COMPUTER}: autostart.log: " + " | ".join(s.strip() for s in tail), flush=True)
+    except OSError:
+        pass
     if not startup.is_dir() or not pythonw.is_file():
         return link.exists()
     if link.exists() and NBKR_AUTOSTART_MARK.is_file():
         return True
     import ctypes
 
-    bat = NBKR_AUTOSTART_MARK.with_name("autostart.bat")
     bat.parent.mkdir(parents=True, exist_ok=True)
     flags = " --passive-only" if "--passive-only" in sys.argv else ""
     oem = ctypes.windll.kernel32.GetOEMCP()
     bat.write_text("\n".join([  # cmd читает .bat в OEM-кодировке (cp866) — иначе русские буквы пути испортятся
-        "@echo off", f"chcp {oem} >nul", f'set "APP={app}"', "set /a N=0", ":wait",
-        'if exist "%APP%\\tolubay_reports_app.py" goto run', "set /a N+=1", "if %N% geq 60 goto run",
+        "@echo off", f"chcp {oem} >nul", f'set "APP={app}"', 'set "LOG=%~dp0autostart.log"', "set /a N=0",
+        'echo %date% %time% start>>"%LOG%"', ":wait",
+        'if exist "%APP%\\tolubay_reports_app.py" goto run', "set /a N+=1", "if %N% geq 360 goto run",
         "ping -n 11 127.0.0.1 >nul", "goto wait", ":run",
+        'echo %date% %time% run, waited %N%x10s>>"%LOG%"',
         f'start "" "%APP%\\..\\runtime\\pythonw.exe" -X utf8 "%APP%\\tolubay_reports_app.py" --insecure{flags} --no-browser',
         ""]), encoding=f"cp{oem}")
     make = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:TB_LINK);$s.TargetPath=$env:TB_BAT;"
@@ -338,10 +367,18 @@ def nbkr_ensure_autostart() -> bool:
     subprocess.run(["powershell", "-NoProfile", "-Command", make], timeout=60, capture_output=True,
                    env={**os.environ, "TB_LINK": str(link), "TB_BAT": str(bat)},
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    xml = bat.with_name("task.xml")
+    xml.write_text(nbkr_task_xml(pythonw, f'-X utf8 "{app / "tolubay_reports_app.py"}" --insecure{flags} --no-browser'),
+                   encoding="utf-16")
+    task = subprocess.run(["schtasks", "/create", "/tn", "Tolubay", "/xml", str(xml), "/f"], timeout=60,
+                          capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    task_ok = task.returncode == 0
     if link.exists():
         NBKR_AUTOSTART_MARK.parent.mkdir(parents=True, exist_ok=True)
-        NBKR_AUTOSTART_MARK.write_text(f"{datetime.now():%d.%m.%Y %H:%M:%S} {app}", encoding="utf-8")
-    print(f"[Нацбанк] {COMPUTER}: автозагрузка — {'ярлык записан' if link.exists() else 'ярлык НЕ записан'} {link}", flush=True)
+        NBKR_AUTOSTART_MARK.write_text(f"{datetime.now():%d.%m.%Y %H:%M:%S} {app} task={task_ok}", encoding="utf-8")
+    err = "" if task_ok else " — " + (task.stdout + task.stderr).decode(f"cp{oem}", "replace").strip()
+    print(f"[Нацбанк] {COMPUTER}: автозагрузка — {'ярлык записан' if link.exists() else 'ярлык НЕ записан'} {link}; "
+          f"задание планировщика {'записано' if task_ok else 'НЕ записано' + err}", flush=True)
     return link.exists()
 
 
@@ -3252,6 +3289,13 @@ def main() -> None:
     parser.add_argument("--restarted", action="store_true", help="Перезапуск после обновления (сам, без открытия страницы)")
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/"
+    try:  # до журнала: задание планировщика ПК подписи запускает нас раз в 5 мин — уже работаем, молча выходим
+        ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
+    except OSError:  # приложение уже работает — просто открыть его страницу
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
         log_path = APP_DIR / "app.log"
         try:  # журнал больше 2 МБ откладываем в app.log.1 и начинаем заново
@@ -3263,13 +3307,6 @@ def main() -> None:
         sys.stdout = sys.stderr = log
         faulthandler.enable(file=log)  # если процесс упадёт в нативной библиотеке — след останется в app.log
         print(f"--- запуск {datetime.now():%d.%m.%Y %H:%M:%S} {COMPUTER}")
-    try:
-        ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
-    except OSError:  # приложение уже работает — просто открыть его страницу
-        if not args.no_browser:
-            webbrowser.open(url)
-        return
     load_env(APP_DIR / ".env")
     service = ReportService(insecure=args.insecure)
     service.auto_connect()
