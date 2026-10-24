@@ -58,6 +58,8 @@ class Writer:
                 self.f.write(rec)
                 self.size += len(rec)
                 return
+            except ValueError:  # файл уже закрыт (сеанс закончился)
+                return
             except OSError:
                 time.sleep(0.05)
 
@@ -88,15 +90,18 @@ def _open_wait(path, alive):
     return None
 
 
-def reader(folder, prefix, on_record, alive=lambda: True, from_end=False):
+def reader(folder, prefix, on_record, alive=lambda: True, from_end=False, start=None):
     """Читает записи, которые дописывает другая сторона, и отдаёт их on_record(канал, тип, данные).
 
-    from_end — начать с конца последнего файла (после перезапуска: старое уже обработано)."""
-    n = last_number(folder, prefix) if from_end else 0
+    from_end — начать с конца последнего файла (после перезапуска: старое уже обработано);
+    start=(номер файла, смещение) — начать с этого места."""
+    n = start[0] if start else last_number(folder, prefix) if from_end else 0
     f = _open_wait(file_name(folder, prefix, n), alive)
     if f is None:
         return
-    if from_end:
+    if start:
+        f.seek(start[1])
+    elif from_end:
         f.seek(0, 2)
     buf = b""
     idle = 0.0

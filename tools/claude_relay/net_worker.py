@@ -11,21 +11,27 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
-from net_tunnel import CHUNK, DATA, END, ERR, HELLO, KILL, OK, OPEN, Writer, reader
+from net_tunnel import CHUNK, DATA, END, ERR, HELLO, KILL, OK, OPEN, Writer, file_name, last_number, reader
 
 IDLE_CLOSE = 30 * 60  # сеанс без данных 30 мин — закрыть и убрать
 
 
 class Session:
-    def __init__(self, folder, log):
+    def __init__(self, folder, log, start=None):
         self.folder, self.log = folder, log
         self.resumed = (folder / "served").exists()
-        (folder / "served").touch()
+        self.start = start  # (номер up-файла, смещение) — продолжить с места, где сеанс уснул
+        try:
+            (folder / "served").touch()
+        except OSError:
+            pass
         self.out = Writer(folder, "down")
         self.chans = {}  # канал -> (сокет, очередь на отправку)
         self.last = time.time()
         self.alive = True
+        self.closed = False
 
     def _connect(self, chan, target, q):
         host, _, port = target.rpartition(":")
@@ -94,35 +100,68 @@ class Session:
             self.chans.pop(chan, None)
 
     def run(self):
-        self.out.send(0, HELLO)
-        threading.Thread(target=reader, args=(self.folder, "up", self.on_record, lambda: self.alive, self.resumed),
+        if self.start is None:  # проснувшийся сеанс HELLO не шлёт — иначе прокси оборвёт и то соединение, что его разбудило
+            self.out.send(0, HELLO)
+        threading.Thread(target=reader, args=(self.folder, "up", self.on_record, lambda: self.alive, self.resumed, self.start),
                          daemon=True).start()
         while time.time() - self.last < IDLE_CLOSE:
             time.sleep(5)
         self.alive = False
-        for _, q in list(self.chans.values()):
+        for chan, (_, q) in list(self.chans.items()):
+            self.out.send(chan, END)  # прокси закроет и свою сторону
             q.put(KILL)
         self.out.close()
         time.sleep(1)
         shutil.rmtree(self.folder, ignore_errors=True)
-        self.log(f"интернет: сеанс {self.folder.name} закрыт")
+        if self.folder.exists():
+            # файлы держит открытыми прокси на ПК без интернета — он жив, просто долго молчал.
+            # Запомнить, докуда дописан up: появятся новые записи — run() подхватит сеанс с конца файла
+            self.slept_at = up_size(self.folder)
+            self.log(f"интернет: сеанс {self.folder.name} уснул (прокси жив)")
+        else:
+            self.log(f"интернет: сеанс {self.folder.name} закрыт")
+        self.closed = True
+
+
+def up_size(folder):
+    """(номер, размер) последнего up-N.dat — открытием файла: размер в списке папки на сетевом диске
+    не обновляется, пока файл держит открытым другой ПК."""
+    n = last_number(folder, "up")
+    try:
+        with open(file_name(folder, "up", n), "rb") as f:
+            return n, f.seek(0, 2)
+    except OSError:
+        return None
 
 
 def run(share, log):
     net = Path(share) / "net"
-    served = set()
+    served = {}  # имя сеанса -> Session
     while True:
         try:
             net.mkdir(parents=True, exist_ok=True)
             for d in net.glob("s-*"):
-                if d.name in served or not (d / "up-0.dat").exists() and not (d / "served").exists():
+                old = served.get(d.name)
+                if old and not old.closed:
                     continue
-                if time.time() - max(p.stat().st_mtime for p in d.iterdir()) > IDLE_CLOSE:
-                    shutil.rmtree(d, ignore_errors=True)  # брошенный сеанс (ПК без интернета выключили)
-                    continue
-                served.add(d.name)
+                if old:  # уснул: будить, только когда прокси дописал новое
+                    now = up_size(d)
+                    if now is None or now == old.slept_at:
+                        continue
+                    (d / "served").touch()  # без точного места — хотя бы с конца файла, не с начала
+                    sess = Session(d, log, start=old.slept_at)
+                else:
+                    if not (d / "up-0.dat").exists() and not (d / "served").exists():
+                        continue
+                    if time.time() - max(p.stat().st_mtime for p in d.iterdir()) > IDLE_CLOSE:
+                        shutil.rmtree(d, ignore_errors=True)  # брошенный сеанс (ПК без интернета выключили)
+                        if d.exists():  # не удалился — прокси жив и держит файлы: ждать его новых записей
+                            served[d.name] = SimpleNamespace(closed=True, slept_at=up_size(d))
+                        continue
+                    sess = Session(d, log)
+                served[d.name] = sess
                 log(f"интернет: сеанс {d.name}")
-                threading.Thread(target=Session(d, log).run, daemon=True).start()
+                threading.Thread(target=sess.run, daemon=True).start()
         except Exception as e:
             log(f"интернет: {e}")
         time.sleep(1)
