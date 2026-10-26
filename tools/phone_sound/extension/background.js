@@ -3,17 +3,26 @@
 // дойдёт до сервера (+ половина обычного времени ответа), телефон сам находит разницу часов по приходу сообщений.
 const PAGE = 'https://esasabiyatov-afk.github.io/phone-sound/';
 
-async function box() {
-  let { box } = await chrome.storage.local.get('box');
-  if (!box) {
-    const r = await fetch('https://www.npoint.io/documents', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: {}, original_contents: '{}' })
-    });
-    box = (await r.json()).token;
-    await chrome.storage.local.set({ box });
+// один ящик на всё время: пока он создаётся (на 03 это бывает долго), остальные вызовы ждут его же,
+// а не создают свои — иначе QR-код показывает один ящик, а состояние пишется в другой
+let boxPromise = null;
+function box() {
+  if (!boxPromise) {
+    boxPromise = (async () => {
+      let { box } = await chrome.storage.local.get('box');
+      if (!box) {
+        const r = await fetch('https://www.npoint.io/documents', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: {}, original_contents: '{}' })
+        });
+        box = (await r.json()).token;
+        await chrome.storage.local.set({ box });
+      }
+      return box;
+    })();
+    boxPromise.catch(() => { boxPromise = null; });
   }
-  return box;
+  return boxPromise;
 }
 
 const rtts = [];
