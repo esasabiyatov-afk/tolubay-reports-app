@@ -29,4 +29,13 @@ if (-not $chrome) {
     [System.Windows.Forms.MessageBox]::Show('Не найден Google Chrome на этом компьютере.') | Out-Null
     return
 }
-Start-Process -FilePath $chrome -ArgumentList '--proxy-server=127.0.0.1:8080', "--user-data-dir=`"$env:LOCALAPPDATA\ChromeInternetR`""
+$chromeArgs = @('--proxy-server=127.0.0.1:8080', "--user-data-dir=`"$env:LOCALAPPDATA\ChromeInternetR`"")
+# дополнение «Звук на телефон» (кнопка 📱 на YouTube): копия с R: на этот ПК
+$ext = Join-Path $root 'phone_sound_ext'
+if (Test-Path $ext) {
+    $local = Join-Path $env:LOCALAPPDATA 'TolubayPhoneSound'
+    New-Item -ItemType Directory -Force $local | Out-Null
+    Copy-Item (Join-Path $ext '*') $local -Force
+    $chromeArgs += "--load-extension=`"$local`""
+}
+Start-Process -FilePath $chrome -ArgumentList $chromeArgs
