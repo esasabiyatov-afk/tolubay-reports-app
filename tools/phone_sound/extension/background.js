@@ -25,6 +25,17 @@ function box() {
   return boxPromise;
 }
 
+// Другие сайты (кино): видео идёт потоком m3u8 через свой плеер, адреса у video нет (blob:). Запоминаем по вкладке
+// первый плейлист после паузы в запросах — это общий плейлист фильма (следом сразу грузятся плейлисты качеств).
+const streams = {};  // tabId -> { url, at }
+chrome.webRequest.onBeforeRequest.addListener(d => {
+  if (d.tabId < 0 || !/\.m3u8?(\?|#|$)/i.test(new URL(d.url).pathname + '?')) return;
+  const s = streams[d.tabId];
+  if (!s || Date.now() - s.at > 5000) streams[d.tabId] = { url: d.url, at: Date.now() };
+  else s.at = Date.now();
+}, { urls: ['<all_urls>'] });
+chrome.tabs.onRemoved.addListener(id => { delete streams[id]; });
+
 const rtts = [];
 let seq = 0, pending = null, writing = false, lastResult = { ok: false };
 
@@ -42,7 +53,7 @@ async function writeLoop() {
     pending = null;
     const now = Date.now(), h = halfRtt();
     const body = JSON.stringify({
-      v: m.v, s: m.s, r: m.r, n: ++seq,
+      v: m.v, u: m.u, t: m.t, s: m.s, r: m.r, n: ++seq,
       p: m.s ? m.p + (now - m.local + h) / 1000 * m.r : m.p,
       c: Math.round(now + h)
     });
@@ -76,6 +87,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     } else if (msg.type === 'state') {
       const { enabled = true } = await chrome.storage.local.get('enabled');
       if (!enabled) return reply({ ok: false, off: true });
+      if (!msg.v) {  // не YouTube: адрес файла видео или пойманный плейлист этой вкладки
+        const tab = sender.tab || {};
+        msg.u = msg.src && /^https?:/.test(msg.src) ? msg.src : (streams[tab.id] || {}).url;
+        msg.t = tab.title || '';
+        if (!msg.u) return reply({ ok: false, nosrc: true });
+      }
       pending = msg;
       await writeLoop();
       reply(lastResult);

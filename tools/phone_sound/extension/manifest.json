@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Звук на телефон",
-  "version": "1.0",
-  "description": "Видео YouTube на компьютере, звук — на телефоне (синхронно).",
-  "permissions": ["storage"],
-  "host_permissions": ["https://www.npoint.io/*", "https://api.npoint.io/*"],
+  "version": "1.1",
+  "description": "Видео на компьютере (YouTube, сайты кино), звук — на телефоне (синхронно).",
+  "permissions": ["storage", "webRequest"],
+  "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [{
-    "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
+    "matches": ["<all_urls>"],
+    "all_frames": true,
     "js": ["qrcode.js", "content.js"],
     "run_at": "document_idle"
   }]
