@@ -2344,6 +2344,7 @@ class ReportService:
         abs_hits = client.parallel([lambda c, p=p: self._gsfr_abs_person(c, p) for p in people])
         old_hits: list[Any] = [None] * len(people)
         old_error = ""
+        warnings: list[str] = []
         if old:
             login, password = os.environ.get("OD_LOGIN", ""), os.environ.get("OD_PASSWORD", "")
             if not (login and password):
