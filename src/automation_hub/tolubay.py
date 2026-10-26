@@ -529,6 +529,7 @@ class TolubayClient:
         headers: dict[str, str] | None = None,
         field_names: tuple[str, ...] = (),
         approval: ActionApproval | None = None,
+        timeout: float | None = None,
     ) -> tuple[bytes, Message, str]:
         url = self._policy.validate(method, path, field_names=field_names, approval=approval)
         # Ответ АБС иногда обрывается — повторяем чтение и формирование отчётов (вход тоже можно повторить).
@@ -537,7 +538,7 @@ class TolubayClient:
         for attempt in range(1, attempts + 1):
             request = Request(url, data=data, headers=headers or {}, method=method.upper())
             try:
-                with self._opener.open(request, timeout=self.config.timeout_seconds) as response:
+                with self._opener.open(request, timeout=timeout or self.config.timeout_seconds) as response:
                     body = response.read()
                     final_url = response.geturl()
                     response_headers = response.headers
@@ -573,6 +574,7 @@ class TolubayClient:
         fields: dict[str, Any],
         *,
         headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> tuple[bytes, Message, str]:
         normalized = {
             key: "" if value is None else str(value).lower() if isinstance(value, bool) else str(value)
@@ -590,6 +592,7 @@ class TolubayClient:
             data=encoded,
             headers=request_headers,
             field_names=tuple(fields),
+            timeout=timeout,
         )
 
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1512,7 +1515,8 @@ class TolubayClient:
         if normalized_path not in REPORT_EXECUTE_PATHS:
             raise PermissionError(f"Report route is not in the read-only allowlist: {normalized_path}")
 
-        body, headers, final_url = self._post_form(normalized_path, dict(fields))
+        # АБС формирует отчёт, пока держит запрос: 4.9 за неделю — 110 с (26.10.2026), 30 с не хватало
+        body, headers, final_url = self._post_form(normalized_path, dict(fields), timeout=300)
         content_type = headers.get_content_type()
         destination_dir = Path(output_dir).expanduser().resolve()
         if content_type != "text/html":
