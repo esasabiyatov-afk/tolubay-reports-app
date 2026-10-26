@@ -14,6 +14,7 @@ import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 
@@ -147,6 +148,254 @@ def fix_15(path: Path) -> int:
 
 
 FIXES = {"4.9": fix_4_9, "15": fix_15}
+
+
+# ---------- значения формул перед подписью ----------
+# АБС пишет формулы (4.9 — среднее, 15 — сумма) без готовых значений. Excel считает их при открытии, книга
+# «меняется» — и подпись Excel показывает недействительной (26.10.2026, недели 18.10 и 25.10). Вписываем значения
+# заранее, как сделал бы сам Excel при сохранении. Незнакомая формула — лист не трогаем.
+
+class _Unsupported(Exception):
+    pass
+
+
+class _Err(str):
+    pass
+
+
+_TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?)(?![\w(])"
+                    r"|([A-Z][A-Z0-9.]*)\s*\(|(<=|>=|<>|[-+*/=<>(),]))", re.I)
+
+
+def _formula_value(text: str, cell):
+    """Простые формулы Excel: числа, ссылки, диапазоны, + - * /, сравнения, SUM, AVERAGE, IF."""
+    tokens, pos = [], 0
+    text = text.strip()
+    while pos < len(text):
+        m = _TOKEN.match(text, pos)
+        if not m or m.end() == pos:
+            raise _Unsupported(text)
+        num, ref, func, op = m.groups()
+        tokens.append(("num", float(num)) if num else ("ref", ref.replace("$", "").upper()) if ref
+                      else ("func", func.upper()) if func else ("op", op))
+        pos = m.end()
+    i = 0
+
+    def peek():
+        return tokens[i] if i < len(tokens) else (None, None)
+
+    def take(kind=None, value=None):
+        nonlocal i
+        t = peek()
+        if (kind and t[0] != kind) or (value and t[1] != value):
+            raise _Unsupported(text)
+        i += 1
+        return t
+
+    def number(v):
+        if isinstance(v, _Err):
+            return v
+        if v is None:
+            return 0.0
+        if isinstance(v, bool):
+            return float(v)
+        if isinstance(v, str):
+            try:
+                return float(v)
+            except ValueError:
+                return _Err("#VALUE!")
+        return v
+
+    def cells(ref):
+        if ":" not in ref:
+            return [cell(ref)]
+        (c1, r1), (c2, r2) = (_cell_ref(x) for x in ref.split(":"))
+        out = []
+        for r in range(min(r1, r2), max(r1, r2) + 1):
+            for c in range(min(c1, c2), max(c1, c2) + 1):
+                name = ""
+                while c:
+                    c, rest = divmod(c - 1, 26)
+                    name = chr(65 + rest) + name
+                out.append(cell(f"{name}{r}"))
+        return out
+
+    def primary():
+        kind, value = peek()
+        if kind == "num":
+            take()
+            return value
+        if kind == "ref":
+            take()
+            if ":" in value:
+                raise _Unsupported(text)
+            return cell(value)
+        if kind == "op" and value == "(":
+            take()
+            v = compare()
+            take("op", ")")
+            return v
+        if kind == "op" and value in "+-":
+            take()
+            v = number(primary())
+            return v if isinstance(v, _Err) else (-v if value == "-" else v)
+        if kind == "func":
+            take()
+            args = []
+            while peek() != ("op", ")"):
+                if peek()[0] == "ref" and ":" in peek()[1]:
+                    args.append(cells(take()[1]))
+                else:
+                    args.append(compare())
+                if peek() == ("op", ","):
+                    take()
+            take("op", ")")
+            if value in ("SUM", "AVERAGE"):
+                nums = []
+                for a in args:
+                    for v in (a if isinstance(a, list) else [number(a)]):
+                        if isinstance(v, _Err):
+                            return v
+                        if isinstance(v, float):
+                            nums.append(v)
+                if value == "SUM":
+                    return float(sum(nums))
+                return sum(nums) / len(nums) if nums else _Err("#DIV/0!")
+            if value == "IF" and len(args) in (2, 3) and not any(isinstance(a, list) for a in args):
+                cond = number(args[0])
+                if isinstance(cond, _Err):
+                    return cond
+                return args[1] if cond else (args[2] if len(args) == 3 else False)
+        raise _Unsupported(text)
+
+    def term():
+        v = primary()
+        while peek()[0] == "op" and peek()[1] in "*/":
+            op = take()[1]
+            a, b = number(v), number(primary())
+            v = a if isinstance(a, _Err) else b if isinstance(b, _Err) else (
+                a * b if op == "*" else _Err("#DIV/0!") if b == 0 else a / b)
+        return v
+
+    def additive():
+        v = term()
+        while peek()[0] == "op" and peek()[1] in "+-":
+            op = take()[1]
+            a, b = number(v), number(term())
+            v = a if isinstance(a, _Err) else b if isinstance(b, _Err) else (a + b if op == "+" else a - b)
+        return v
+
+    def compare():
+        v = additive()
+        if peek()[0] == "op" and peek()[1] in ("=", "<>", "<", ">", "<=", ">="):
+            op = take()[1]
+            a, b = number(v), number(additive())
+            if isinstance(a, _Err) or isinstance(b, _Err):
+                return a if isinstance(a, _Err) else b
+            v = {"=": a == b, "<>": a != b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[op]
+        return v
+
+    result = compare()
+    if i != len(tokens) or isinstance(result, list):
+        raise _Unsupported(text)
+    return result
+
+
+_CELL = re.compile(rb'<((?:\w+:)?)c r="([A-Z]+\d+)"([^>]*?)(?:/>|>(.*?)</(?:\w+:)?c>)', re.S)
+
+
+def _unxml(b: bytes) -> str:
+    return b.decode("utf-8").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
+
+
+def _fill_sheet(data: bytes, texts: list[str]) -> bytes | None:
+    values, formulas = {}, {}
+    for m in _CELL.finditer(data):
+        ref, attrs, inner = m.group(2).decode(), m.group(3), m.group(4) or b""
+        t = (re.search(rb'\st="(\w+)"', attrs) or [b"", b"n"])[1]
+        f = re.search(rb"<(?:\w+:)?f(\s[^>]*)?(?:/>|>(.*?)</(?:\w+:)?f>)", inner, re.S)
+        v = re.search(rb"<(?:\w+:)?v>(.*?)</(?:\w+:)?v>", inner, re.S)
+        if f and not v:
+            if f.group(1) and re.search(rb'\st="(shared|array)"', f.group(1)) or f.group(2) is None:
+                return None
+            formulas[ref] = (m, _unxml(f.group(2)))
+        elif v:
+            raw = _unxml(v.group(1))
+            if t == b"s":
+                values[ref] = texts[int(raw)] if raw.isdigit() and int(raw) < len(texts) else ""
+            elif t in (b"str", b"inlineStr"):
+                values[ref] = raw
+            elif t == b"b":
+                values[ref] = raw == "1"
+            elif t == b"e":
+                values[ref] = _Err(raw)
+            else:
+                values[ref] = float(raw)
+        elif t == b"inlineStr":
+            values[ref] = _unxml(re.sub(rb"<[^>]+>", b"", inner))
+    if not formulas:
+        return None
+    busy = set()
+
+    def cell(ref):
+        if ref in values:
+            return values[ref]
+        if ref not in formulas:
+            return None
+        if ref in busy:
+            raise _Unsupported(ref)  # циклическая ссылка
+        busy.add(ref)
+        values[ref] = _formula_value(formulas[ref][1], cell)
+        return values[ref]
+
+    try:
+        for ref in formulas:
+            cell(ref)
+    except (_Unsupported, ValueError, IndexError):
+        return None
+    out, last = [], 0
+    for ref, (m, _) in sorted(formulas.items(), key=lambda x: x[1][0].start()):
+        val = values[ref]
+        pfx, attrs, inner = m.group(1), re.sub(rb'\st="\w+"', b"", m.group(3)), m.group(4)
+        if isinstance(val, _Err):
+            t, text = b' t="e"', str(val)
+        elif isinstance(val, bool):
+            t, text = b' t="b"', "1" if val else "0"
+        elif isinstance(val, str):
+            t, text = b' t="str"', escape(val)
+        else:
+            t, text = b"", str(int(val)) if val == int(val) and abs(val) < 1e15 else repr(val)
+        fend = re.search(rb"</(?:\w+:)?f>", inner).end()
+        cell_xml = (b"<" + pfx + b"c r=\"" + ref.encode() + b"\"" + attrs + t + b">" + inner[:fend]
+                    + b"<" + pfx + b"v>" + text.encode("utf-8") + b"</" + pfx + b"v>" + inner[fend:] + b"</" + pfx + b"c>")
+        out += [data[last:m.start()], cell_xml]
+        last = m.end()
+    return b"".join(out) + data[last:]
+
+
+def fill_formula_values(path: Path) -> int:
+    """Вписать значения формулам без значений (перед подписью). Возвращает число изменённых листов."""
+    sheets = 0
+
+    def edit(parts: dict[str, bytes]) -> dict[str, bytes]:
+        nonlocal sheets
+        strings = re.findall(rb"<(?:\w+:)?si>(.*?)</(?:\w+:)?si>", parts.get("xl/sharedStrings.xml", b""), re.S)
+        texts = [_unxml(re.sub(rb"<[^>]+>", b"", s)) for s in strings]
+        out = {}
+        for name, data in parts.items():
+            if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name):
+                new = _fill_sheet(data, texts)
+                if new is not None:
+                    out[name] = new
+        sheets = len(out)
+        return out
+
+    with zipfile.ZipFile(path) as z:
+        if not any(re.search(rb"<(?:\w+:)?f[\s>]", z.read(n)) for n in z.namelist()
+                   if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)):
+            return 0
+    _rewrite(path, edit)
+    return sheets
 
 
 # ---------- план дат ----------

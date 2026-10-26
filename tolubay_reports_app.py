@@ -951,7 +951,8 @@ def nbkr_send(names: list[Any], force: bool = False) -> dict[str, Any]:
 
 
 def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
-    from automation_hub.nbkr_sign import sign_files
+    from automation_hub.nbkr_reports import fill_formula_values
+    from automation_hub.nbkr_sign import is_signed, sign_files
 
     path = nbkr_folder(folder)
     chosen = []
@@ -965,6 +966,12 @@ def nbkr_sign_files(folder: str, names: list[Any]) -> dict[str, Any]:
     if not NBKR_LOCK.acquire(blocking=False):
         raise ValueError("Подпись уже идёт — дождитесь окончания")
     try:
+        for f in chosen:  # формулы без значений Excel пересчитает при открытии — и назовёт подпись недействительной
+            try:
+                if not is_signed(f):
+                    fill_formula_values(f)
+            except Exception as exc:  # noqa: BLE001 — не мешаем подписи, подпишем как есть
+                print(f"[Нацбанк] значения формул {f.name}: {exc}", flush=True)
         with tempfile.TemporaryDirectory() as work:
             results = sign_files(chosen, NBKR_SIGNED_DIR, Path(work))
     finally:
