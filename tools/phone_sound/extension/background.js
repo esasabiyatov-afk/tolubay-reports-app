@@ -19,10 +19,9 @@ async function box() {
 const rtts = [];
 let seq = 0, pending = null, writing = false, lastResult = { ok: false };
 
+// половина самого быстрого ответа: запись почти никогда не доходит раньше — телефон не убежит вперёд
 function halfRtt() {
-  if (!rtts.length) return 300;
-  const s = [...rtts].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)] / 2;
+  return rtts.length ? Math.min(...rtts) / 2 : 150;
 }
 
 // пишем только самое свежее состояние и строго по одному — чтобы старое не затёрло новое
@@ -42,8 +41,8 @@ async function writeLoop() {
       const r = await fetch('https://api.npoint.io/' + (await box()), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body
       });
-      rtts.push(Date.now() - now);
-      if (rtts.length > 15) rtts.shift();
+      if (r.ok) rtts.push(Date.now() - now);
+      if (rtts.length > 30) rtts.shift();
       lastResult = { ok: r.ok, status: r.status };
     } catch (e) {
       lastResult = { ok: false, error: String(e) };
