@@ -551,6 +551,11 @@ class TolubayClient:
                 break
             except HTTPError as exc:
                 payload = exc.read(1024).decode("utf-8", errors="replace")
+                if exc.code == 401 and approval is None and path != SIGN_IN:
+                    # поиск клиента и др. AJAX при истёкшей сессии отвечают 401, а не переходом на вход —
+                    # это тоже «вход истёк»: with_relogin/parallel войдут заново и повторят (только чтение)
+                    self._authenticated = False
+                    raise AuthenticationError("Tolubay session expired or authentication is required") from exc
                 raise ProtocolError(f"HTTP {exc.code} for {url}: {payload[:300]}") from exc
             except (OSError, zlib.error) as exc:
                 if attempt < attempts:
