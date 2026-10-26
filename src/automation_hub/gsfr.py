@@ -137,15 +137,31 @@ def parse_request(path: str | Path) -> dict[str, Any]:
         if k == "счёт" and name:
             k = "юр" if ORG.search(name) else "физ"
         birth = "%02d.%02d.%s" % (int(dob.group(1)), int(dob.group(2)), dob.group(3)) if dob else ""
+        other = ""
+        if k != "юр" and re.search(r"\d", name):  # в ФИО цифр не бывает — разбираем, что это
+            name, b2, i2, other = split_person(name)
+            birth = birth or b2
+            if i2 and not inns:
+                inns = [i2]
+        elif k == "юр":  # налоговый номер иностранной фирмы после названия: «ООО «Турвам» 6686134817»
+            m = re.search(r"[\s,\-–]+(\d[\d.\s]{7,16}\d)\s*$", name)
+            if m and len(re.sub(r"\D", "", m.group(1))) >= 9 and re.search(r"[A-Za-zА-Яа-я]{3}", name[:m.start()]):
+                name = name[:m.start()].strip(" ,-–")
+                if inns:
+                    other = m.group(1)
+                else:
+                    inns = [re.sub(r"\D", "", m.group(1))]
+        if not (name or inns or accs or birth or other):
+            continue
         if not birth and inns and k == "физ":
             birth = birth_from_inn(inns[0])
-        if not name and not accs and items and not items[-1]["birth"] and not items[-1]["inn"]:
+        if not name and not accs and not other and items and not items[-1]["birth"] and not items[-1]["inn"]:
             items[-1].update(birth=birth, inn=inns[0] if inns else "")  # дата/ИНН перенесены на следующую строку
             continue
         items.append({"kind": k, "name": name, "inn": inns[0] if inns else "", "birth": birth,
-                      "account": accs[0] if accs else ""})
+                      "account": accs[0] if accs else "", "other": other})
         for extra in accs[1:]:
-            items.append({"kind": "счёт", "name": "", "inn": "", "birth": "", "account": extra})
+            items.append({"kind": "счёт", "name": "", "inn": "", "birth": "", "account": extra, "other": ""})
     no, when = request_no(path.name)
     return {"path": str(path), "name": path.name, "no": no, "date": when, "period": period,
             "period_start": ps.strftime("%d.%m.%Y") if ps else "",
@@ -163,10 +179,81 @@ def birth_from_inn(inn: str) -> str:
         return ""
 
 
+OCR_DIGITS = str.maketrans("IlОOоoСCсЗ", "1100000003")  # «I960», «01.С5.1967» — буквы вместо цифр в датах
+DOB_LOOSE = re.compile(r"(?<!\d)(\d{1,2})\s*[./,\-\s]\s*(\d{1,2})\s*[./,\-\s]\s*((?:19|20)\d\d)(?!\d)")
+YEAR = re.compile(r"(?<!\d)((?:19|20)\d\d)(?!\d)")
+INN_SPACED = re.compile(r"(?<!\d)([12](?:\s?\d){13})(?!\d)")  # ИНН с лишним пробелом: «2010919740073 4»
+NUMBER = re.compile(r"\+?\d[\d\s\-.()]*\d|\d")
+
+
+def split_person(name: str) -> tuple[str, str, str, str]:
+    """ФИО физлица — только буквы. Из цифр в строке: дата рождения (или год), ИНН с пробелом, остальное
+    (телефоны, карты, паспорта) — в «прочее». Возвращает (ФИО, дата, ИНН, прочее)."""
+    other: list[str] = []
+
+    def keep(m: re.Match) -> str:
+        other.append(" ".join(m.group(0).strip("() ,").split()))
+        return " "
+
+    s = re.sub(r"\([^()]*\d[^()]*\)?", keep, name)  # скобки с цифрами (паспорта, карты, ОКПО)
+    s = re.sub(r"\S*\d\S*", lambda m: m.group(0).translate(OCR_DIGITS), s)
+    birth, inn = "", ""
+    m = DOB_LOOSE.search(s)
+    if m and 1 <= int(m.group(1)) <= 31 and 1 <= int(m.group(2)) <= 12:
+        birth = "%02d.%02d.%s" % (int(m.group(1)), int(m.group(2)), m.group(3))
+        s = s[:m.start()] + " " + s[m.end():]
+    m = INN_SPACED.search(s)
+    if m:
+        inn = re.sub(r"\D", "", m.group(1))
+        s = s[:m.start()] + " " + s[m.end():]
+    m = None if birth else YEAR.search(s)
+    if m:
+        birth = m.group(1)  # только год рождения
+        s = s[:m.start()] + " " + s[m.end():]
+    if not inn:  # ИНН с опечаткой (13/15 цифр) — в графу ИНН, человек поправит
+        m = re.search(r"(?<![\d.])([12][\d.\s]{11,16}\d)(?![\d.])", s)
+        if m and 13 <= len(re.sub(r"\D", "", m.group(1))) <= 15:
+            inn = re.sub(r"\D", "", m.group(1))
+            s = s[:m.start()] + " " + s[m.end():]
+    s = NUMBER.sub(keep, s)
+    s = re.sub(r"(?i)(?<![А-Яа-яA-Za-z])(д|г)\.?\s*[рpо]\b\.?|\b(ИНН|ПИН|паспорт[а-я]*|выдан[а-я]*)\b[:.]?|№|\*+|(?<!\S)(г\.?|[Il])(?!\S)", " ", s)
+    s = " ".join(s.replace("|", " ").replace("/", " ").split()).strip(" ,.-–—;:()")
+    return s, birth, inn, ", ".join(o for o in other if o)
+
+
 def name_parts(name: str) -> list[str]:
     """ФИО без скобок/латиницы: [фамилия, имя, отчество…]."""
     clean = re.sub(r"\(.*?\)|/.*$", " ", name)
     return [w for w in re.split(r"[\s,]+", clean) if re.match(r"^[А-Яа-яЁёӨөҮүҢң\-]+$", w)]
+
+
+PARTICLES = {"уулу", "уулы", "улуу", "улы", "кызы", "кизи", "гызы", "угли", "оглы", "оглу"}
+
+
+def fio_key(name: str) -> tuple[str, str]:
+    """(фамилия, имя) для поиска. Кыргызские «Жунус уулу Алтынбек»: в АБС «уулу/кызы» то в фамилии, то в имени,
+    то нет вовсе — поэтому ищем по первому слову фамилии («Жунус») и имени («Алтынбек»), частицу пропускаем.
+    Порядок «Алтынбек Жунус уулу» тоже понимаем."""
+    parts = name_parts(name)
+    low = [w.lower() for w in parts]
+    i = next((k for k, w in enumerate(low) if w in PARTICLES), -1)
+    if i >= 1:
+        if i + 1 < len(parts):
+            return parts[0], parts[i + 1]
+        return (parts[i - 1], parts[0]) if i >= 2 else (parts[0], "")
+    return (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
+
+
+KG_PLAIN = str.maketrans("ӨөҮүҢң", "ОоУуНн")
+
+
+def plain_kg(text: str) -> str:
+    """ө/ү/ң → о/у/н: в АБС «Суйунали», в запросе «Суйүнали»; в старой АБС кыргызских букв нет вовсе."""
+    return text.translate(KG_PLAIN)
+
+
+def has_particle(name: str) -> bool:
+    return any(w.lower() in PARTICLES for w in name_parts(name))
 
 
 def org_core(name: str) -> str:
@@ -181,8 +268,9 @@ def old_abs_search(people: list[dict[str, Any]], login: str, password: str) -> t
     """Ищет лиц в старой АБС (только чтение, через gsfr_old_abs.ps1): найденное по каждому лицу и какие базы не ответили."""
     query = []
     for p in people:
-        parts = name_parts(p.get("name", "")) if p.get("kind") != "юр" else []
-        fio = " ".join(parts[:2]) + "%" if len(parts) >= 2 else ""
+        sur, given = map(plain_kg, fio_key(p.get("name", ""))) if p.get("kind") != "юр" else ("", "")
+        # обычное ФИО — «Фамилия Имя%»; с уулу/кызы — «Жунус %Алтынбек%» (частица где угодно или её нет)
+        fio = "" if not (sur and given) else f"{sur} %{given}%" if has_particle(p.get("name", "")) else f"{sur} {given}%"
         org = "%" + org_core(p.get("name", "")) + "%" if p.get("kind") == "юр" and org_core(p.get("name", "")) else ""
         query.append({"inn": re.sub(r"\D", "", p.get("inn", "")) if len(re.sub(r"\D", "", p.get("inn", ""))) >= 12 else "",
                       "fio": fio, "org": org})
