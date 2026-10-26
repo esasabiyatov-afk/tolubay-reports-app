@@ -1,4 +1,4 @@
-﻿# Старая АБС (ОДБ, MS SQL 192.168.0.50, данные 2000 - апрель 2014): поиск лиц для запросов ГСФР. ТОЛЬКО ЧТЕНИЕ.
+﻿# Старая АБС (ОДБ, MS SQL 192.168.0.50, данные 2000 - сентябрь 2019): поиск лиц для запросов ГСФР. ТОЛЬКО ЧТЕНИЕ.
 # Вход: -In <json> {"people":[{"inn","fio","org"}]}, логин/пароль — в переменных окружения OD_LOGIN/OD_PASSWORD.
 # Выход: -Out <json> {"people":[{"hits":[...]}]}. Учётка старой АБС — с правами администратора, поэтому здесь только
 # заранее написанные SELECT с параметрами, каждый внутри транзакции, которая всегда откатывается.
@@ -19,8 +19,10 @@ function D($v) { if ($v -is [DateTime]) { if ($v.Year -le 1900) { return '' } re
 
 Add-Type -AssemblyName System.Web.Extensions
 $data = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject([IO.File]::ReadAllText($In, $enc))
-# база, подпись, вид, клиенты, счета, документы, плательщики без счёта. Опердень — до апреля 2014, вклады — до 2019.
+# база, подпись, вид, клиенты, счета, документы, плательщики без счёта. bank_new_tol1 — общая база всех филиалов
+# 2000…02.09.2019 (ОДБ работала до сентября 2019); остальные опердни — копии по филиалам до апреля 2014, вклады — до 09.2019.
 $DBS = @(
+  @('bank_new_tol1', 'общая база 2000–09.2019', 'od', 'bankadm.klient', 'bankadm.dbmaslc', 'bankadm.dokod', 'klient_plat_fio'),
   @('od', 'ГО', 'od', 'bankadm.klient1', 'bankadm.dbmaslc1', 'bankadm.dokod1', 'klient_plat_fio'),
   @('bfod', 'БФ', 'od', 'bankadm.klient1', 'bankadm.dbmaslc1', 'bankadm.dokod1', 'klient_plat_fio'),
   @('bfod1', 'БФ', 'od', 'bankadm.klient1', 'bankadm.dbmaslc1', 'bankadm.dokod1', 'klient_plat_fio'),
@@ -113,8 +115,9 @@ foreach ($k in $accByDb.Keys) {
   foreach ($a in $list) { $n = "@a$i"; $names += $n; $prm[$n] = $a.account; $i++ }
   $in = $names -join ','
   if ($kind -eq 'vkl') { $sql = "SELECT VO_LC, COUNT(*), MIN(VO_DATE), MAX(VO_DATE) FROM $db.$doc WHERE VO_LC IN ($in) GROUP BY VO_LC" }
-  else { $sql = "SELECT lc, COUNT(*), MIN(dt), MAX(dt) FROM (SELECT DO_LC1 lc, DO_DATE dt FROM $db.$doc WHERE DO_LC1 IN ($in) " +
-    "UNION ALL SELECT DO_LC2, DO_DATE FROM $db.$doc WHERE DO_LC2 IN ($in)) x GROUP BY lc" }
+  else {  # один проход по таблице (в общей базе ~10 млн документов, индекса по счетам нет)
+    $sql = "SELECT v.lc, COUNT(*), MIN(d.DO_DATE), MAX(d.DO_DATE) FROM $db.$doc d CROSS APPLY (SELECT d.DO_LC1 UNION ALL SELECT d.DO_LC2) v(lc) " +
+      "WHERE (d.DO_LC1 IN ($in) OR d.DO_LC2 IN ($in)) AND v.lc IN ($in) GROUP BY v.lc" }
   try { $rows = Q $sql $prm } catch { [void]$warn.Add("$db`: " + $_.Exception.Message); continue }
   foreach ($r in $rows) { foreach ($a in $list) { if ($a.account -eq (D $r[0])) { $a.docs = [int]$r[1]; $a.first = (D $r[2]); $a.last = (D $r[3]) } } }
 }
