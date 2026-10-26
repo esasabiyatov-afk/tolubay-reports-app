@@ -11,6 +11,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 GSFR_ROOT = Path(r"R:\Банк\Управление бухгалтерского учета и отчетности\Операционный отдел\Запросы\ГСФР")
+INBOX = Path(r"R:\ALL\СКК")  # сюда СКК кладёт новые запросы; ответ делаем в архиве GSFR_ROOT (запрос копируем туда)
+MONTHS = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 OLD_ABS_END = date(2019, 9, 30)  # старая АБС (ОДБ): данные со 2000 г. по сентябрь 2019 г.
 OLD_ABS_PS1 = Path(__file__).with_name("gsfr_old_abs.ps1")
 
@@ -27,6 +30,7 @@ ACC = re.compile(r"(?<!\d)(\d{16})(?!\d)")
 DOB = re.compile(r"(\d{1,2})\s*[./,]\s*(\d{1,2})\s*[./,]\s*(\d{4})\s*(?:г\.?\s*р\.?|года рождения)?", re.I)
 SECTION = re.compile(r"^(физическ|юридическ|индивидуальн|номер[а]? сч[её]т|сч[её]та?\b)", re.I)
 ORG = re.compile(r"\b(ОсОО|ОАО|ЗАО|ООО|ТОО|ОО|ИП|LLC|LTD|LLP|Ltd|A\.S|GmbH|Inc|кооператив|фонд|компания)\b|«|\"", re.I)
+PHONE = re.compile(r"(?:\+?996|0)[\s\-()]*\d{3}[\s\-()]*\d{2,3}[\s\-]*\d{2,3}[\s\-]*\d{0,3}")  # «0700 544 512», «+996 552 520297»
 FILE_NO = re.compile(r"№\s*([\d\-]+)\s*от\s*(\d{1,2})\.(\d{1,2})\.(\d{2,4})")
 
 
@@ -35,12 +39,10 @@ def year_dir(year: int | None = None) -> Path:
 
 
 def list_requests(year: int | None = None, limit: int = 60) -> list[dict[str, Any]]:
-    """Запросы года, новые сверху; answered — рядом уже есть «Ответ ГСФР №N»."""
+    """Сверху — новые из R:\\ALL\\СКК (inbox), дальше архив года, новые сверху; answered — рядом уже есть «Ответ ГСФР №N»."""
     root = year_dir(year)
-    if not root.exists():
-        return []
     items = []
-    for p in root.rglob("*.docx"):
+    for p in root.rglob("*.docx") if root.exists() else []:
         if p.name.startswith("~$") or not re.match(r"(?i)запрос", p.name):
             continue
         no, when = request_no(p.name)
@@ -49,7 +51,44 @@ def list_requests(year: int | None = None, limit: int = 60) -> list[dict[str, An
         items.append({"path": str(p), "name": p.name, "folder": p.parent.name, "no": no, "date": when,
                       "answered": answered, "mtime": p.stat().st_mtime})
     items.sort(key=lambda x: x["mtime"], reverse=True)
-    return items[:limit]
+    archived = {i["name"].lower(): i for i in items}
+    inbox = []
+    try:
+        new = [p for p in INBOX.glob("*.docx") if not p.name.startswith("~$")]
+    except OSError:
+        new = []
+    for p in sorted(new, key=lambda p: p.stat().st_mtime, reverse=True):
+        no, when = request_no(p.name)
+        if p.name.lower() in archived:
+            continue  # уже скопирован в архив — показываем архивный
+        inbox.append({"path": str(p), "name": p.name, "folder": "новый, в ALL\\СКК", "no": no, "date": when,
+                      "answered": False, "inbox": True, "mtime": p.stat().st_mtime})
+    return inbox + items[:limit]
+
+
+def month_dir(req_date: str) -> Path:
+    """Папка архива месяца запроса: «Запросы 2026\\Запросы октябрь 2026» (есть — берём как есть, «Март»/двойные пробелы тоже)."""
+    d = datetime.strptime(req_date, "%d.%m.%Y") if req_date else datetime.now()
+    year = year_dir(d.year)
+    want = f"запросы {MONTHS[d.month - 1]} {d.year}"
+    if year.exists():
+        for p in year.iterdir():
+            if p.is_dir() and " ".join(p.name.lower().split()) == want:
+                return p
+    return year / f"Запросы {MONTHS[d.month - 1]} {d.year}"
+
+
+def archive_request(path: Path) -> Path:
+    """Запрос из R:\\ALL\\СКК — копия в папку месяца архива (там же ляжет ответ). Уже есть — берём архивный. Из ALL не удаляем."""
+    if INBOX.resolve() not in path.resolve().parents:
+        return path
+    target = month_dir(request_no(path.name)[1]) / path.name
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name("~tmp-" + target.name)
+        shutil.copy2(path, tmp)
+        os.replace(tmp, target)
+    return target
 
 
 def request_no(name: str) -> tuple[str, str]:
@@ -109,6 +148,10 @@ def parse_request(path: str | Path) -> dict[str, Any]:
     period = " ".join(m.group(1).split()).strip(" ,") if m else ""
     ps = period_start(period) if period else None
     items, kind = [], ""
+    no, when = request_no(path.name)
+    if re.search(r"ключев\w*\s+слов", full, re.I):  # мониторинг сообщений по ключевым словам — лиц в запросе нет
+        return {"path": str(path), "name": path.name, "no": no, "date": when, "period": period, "period_start": "",
+                "old_abs": False, "items": [], "keywords": True}
     for line in lines[start + 1:]:
         low = line.lower().strip(" |")
         if re.match(r"^(сведения\s+)?(предостав|представ)", low):
@@ -122,7 +165,7 @@ def parse_request(path: str | Path) -> dict[str, Any]:
             continue
         if low.startswith("№") or (("фио" in low or "наименование" in low) and len(line) < 80):
             continue  # шапка таблицы
-        t = line if DOB.match(line.strip(" |")) else re.sub(r"^\s*\|?\s*\d{1,3}\s*[.)]?\s*\|?\s*", "", line)  # номер п/п
+        t = line if DOB.match(line.strip(" |")) else re.sub(r"^\s*\|?\s*\d{1,3}(?!\d)\s*[.)]?\s*\|?\s*", "", line)  # номер п/п
         inns, accs, dob = [a or b for a, b in INN.findall(t)], ACC.findall(t), DOB.search(t)
         name = INN.sub(" ", ACC.sub(" ", DOB.sub(" ", t)))
         name = re.sub(r"(?i)\b(ИНН|ПИН)\b[:.№]?|(?<![А-Яа-я])г\.?\s*р(?:\.(?![А-Яа-я])|(?![А-Яа-я.]))", " ", name)
@@ -153,6 +196,9 @@ def parse_request(path: str | Path) -> dict[str, Any]:
                     inns = [re.sub(r"\D", "", m.group(1))]
         if not (name or inns or accs or birth or other):
             continue
+        if not (name or inns or accs or birth) and PHONE.fullmatch(other.strip()) and len(re.sub(r"\D", "", other)) >= 10 \
+                and not re.search(r"(?i)паспорт|выдан", t):  # запрос по номерам телефонов
+            k, name, other = "тел", other.strip(), ""
         if not birth and inns and k == "физ":
             birth = birth_from_inn(inns[0])
         if not name and not accs and not other and items and not items[-1]["birth"] and not items[-1]["inn"]:
@@ -162,7 +208,6 @@ def parse_request(path: str | Path) -> dict[str, Any]:
                       "account": accs[0] if accs else "", "other": other})
         for extra in accs[1:]:
             items.append({"kind": "счёт", "name": "", "inn": "", "birth": "", "account": extra, "other": ""})
-    no, when = request_no(path.name)
     return {"path": str(path), "name": path.name, "no": no, "date": when, "period": period,
             "period_start": ps.strftime("%d.%m.%Y") if ps else "",
             "old_abs": ps is None or ps <= OLD_ABS_END, "items": items}
@@ -268,7 +313,7 @@ def old_abs_search(people: list[dict[str, Any]], login: str, password: str) -> t
     """Ищет лиц в старой АБС (только чтение, через gsfr_old_abs.ps1): найденное по каждому лицу и какие базы не ответили."""
     query = []
     for p in people:
-        sur, given = map(plain_kg, fio_key(p.get("name", ""))) if p.get("kind") != "юр" else ("", "")
+        sur, given = map(plain_kg, fio_key(p.get("name", ""))) if p.get("kind") not in ("юр", "тел") else ("", "")
         # обычное ФИО — «Фамилия Имя%»; с уулу/кызы — «Жунус %Алтынбек%» (частица где угодно или её нет)
         fio = "" if not (sur and given) else f"{sur} %{given}%" if has_particle(p.get("name", "")) else f"{sur} {given}%"
         org = "%" + org_core(p.get("name", "")) + "%" if p.get("kind") == "юр" and org_core(p.get("name", "")) else ""
@@ -293,10 +338,51 @@ def old_abs_search(people: list[dict[str, Any]], login: str, password: str) -> t
 # --- ответ: служебная записка в СКК по образцу последнего ответа ------------------------------------------------
 
 def answer_template(request_path: Path) -> Path | None:
-    """Последний по времени «Ответ ГСФР*.docx» этого года (там нужные подписи)."""
+    """Последний по времени «Ответ ГСФР*.docx» этого года (там нужные подписи); в январе, пока ответов нет, — прошлого."""
     root = request_path.parent.parent
     answers = [p for p in root.rglob("*твет*ГСФР*.docx") if not p.name.startswith("~$")]
-    return max(answers, key=lambda p: p.stat().st_mtime) if answers else None
+    m = re.search(r"(20\d\d)$", root.name)
+    if not answers and m and (GSFR_ROOT / f"Запросы {int(m.group(1)) - 1}").exists():
+        answers = [p for p in (GSFR_ROOT / f"Запросы {int(m.group(1)) - 1}").rglob("*твет*ГСФР*.docx")
+                   if not p.name.startswith("~$")]
+    answers.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in answers[:30]:  # в 2025 г. бывали ответы на несколько запросов в одном файле — такой образцом не берём
+        try:
+            if _para_text(zipfile.ZipFile(p).read("word/document.xml").decode("utf8")).count("Настоящим") == 1:
+                return p
+        except (OSError, KeyError, zipfile.BadZipFile):
+            continue
+    return answers[0] if answers else None
+
+
+def word_exe() -> Path | None:
+    """WINWORD.EXE, если Word установлен (на 03 — Office15; .docx там открывает OpenOffice)."""
+    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramFiles(x86)", "")):
+        for p in sorted(Path(base, "Microsoft Office").glob("*/WINWORD.EXE"), reverse=True) if base else []:
+            return p
+    return None
+
+
+def open_doc(path: Path) -> None:
+    """Открыть ворд в Word; нет Word — программой по умолчанию."""
+    exe = word_exe()
+    if exe:
+        subprocess.Popen([str(exe), str(path)])  # noqa: S603
+    else:
+        os.startfile(path)  # noqa: S606
+
+
+def print_doc(path: Path) -> None:
+    """Напечатать на принтер по умолчанию: через Word (gsfr_print.ps1), нет Word — командой «печать» Windows."""
+    if word_exe() is None:
+        os.startfile(path, "print")  # noqa: S606
+        return
+    run = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                          str(Path(__file__).with_name("gsfr_print.ps1")), "-Path", str(path)],
+                         capture_output=True, timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if run.returncode:
+        err = (run.stderr or b"").decode("cp866", errors="replace").strip()
+        raise RuntimeError("Word не напечатал: " + (err.splitlines()[0] if err else f"код {run.returncode}"))
 
 
 def answer_path(request_path: Path, no: str) -> Path:
