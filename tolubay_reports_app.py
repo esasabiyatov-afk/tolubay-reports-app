@@ -25,7 +25,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, commissions, payments, payments_book, progress  # noqa: E402
+from automation_hub import branch_topup, commissions, gsfr, payments, payments_book, progress  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -1411,6 +1411,10 @@ class NeedLogin(RuntimeError):
     """Нужно (заново) войти в АБС: страница покажет окно входа."""
 
 
+class NeedOldLogin(RuntimeError):
+    """«Запросы ГСФР»: нужен логин/пароль старой АБС (ОДБ) — страница покажет своё окно входа."""
+
+
 def save_env(path: Path, updates: dict[str, str]) -> None:
     """Обновляет КЛЮЧ=значение в .env, остальные строки оставляет как есть."""
     lines = path.read_text(encoding="utf-8-sig").splitlines() if path.is_file() else []
@@ -1436,7 +1440,7 @@ def today_text() -> str:
     return date.today().strftime("%d.%m.%Y")
 
 
-def pick_path(kind: str, initial: str = "") -> str:
+def pick_path(kind: str, initial: str = "", filter: str = "Excel|*.xlsx;*.xls|Все файлы|*.*") -> str:
     """Окно Windows «Выбрать папку/файл» на этом ПК (через PowerShell). Пустая строка — пользователь отменил."""
     import base64
     import subprocess
@@ -1444,7 +1448,7 @@ def pick_path(kind: str, initial: str = "") -> str:
     start = initial.replace("'", "''")
     if kind == "file":
         body = (
-            "$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter='Excel|*.xlsx;*.xls|Все файлы|*.*';"
+            f"$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter='{filter}';"
             f"$p='{start}';if(Test-Path -LiteralPath $p -PathType Leaf){{$d.InitialDirectory=Split-Path -LiteralPath $p;$d.FileName=Split-Path -Leaf $p}}"
             "elseif(Test-Path -LiteralPath $p){$d.InitialDirectory=$p};$ok=$d.ShowDialog($o);$r=$d.FileName"
         )
@@ -2265,6 +2269,109 @@ class ReportService:
         finally:
             self.komis_lock.release()
 
+    # --- «Запросы ГСФР»: только чтение (АБС и старая АБС); пишем лишь новый ворд ответа рядом с запросом ---------
+    @staticmethod
+    def _gsfr_request(path: str) -> Path:
+        p = Path(path)
+        if p.suffix.lower() != ".docx" or not p.is_file() or gsfr.GSFR_ROOT.resolve() not in p.resolve().parents:
+            raise ValueError("Выберите ворд запроса из папки ГСФР")
+        return p
+
+    def gsfr_list(self) -> dict[str, Any]:
+        return {"requests": gsfr.list_requests(), "root": str(gsfr.year_dir()),
+                "old_login": bool(os.environ.get("OD_LOGIN") and os.environ.get("OD_PASSWORD"))}
+
+    def gsfr_parse(self, path: str) -> dict[str, Any]:
+        return gsfr.parse_request(self._gsfr_request(path))
+
+    @staticmethod
+    def _abs_date(value: Any) -> str:
+        text = str(value or "")
+        m = re.search(r"/Date\((-?\d+)", text)
+        if m:
+            when = datetime.fromtimestamp(int(m.group(1)) / 1000)
+            return "" if when.year < 1950 else when.strftime("%d.%m.%Y")
+        m = re.match(r"(\d{4})-(\d\d)-(\d\d)", text)
+        return f"{m.group(3)}.{m.group(2)}.{m.group(1)}" if m and m.group(1) > "1950" else ""
+
+    def _gsfr_abs_person(self, client: TolubayClient, person: dict[str, Any]) -> list[dict[str, Any]]:
+        """Новая АБС: по ИНН, по счёту, затем по ФИО (фамилия + имя) или названию фирмы. До 10 клиентов со счетами."""
+        inn = re.sub(r"\D", "", str(person.get("inn") or ""))
+        acc = re.sub(r"\D", "", str(person.get("account") or ""))
+        name, kind = str(person.get("name") or ""), str(person.get("kind") or "")
+        found: dict[str, Any] = {}
+        tries: list[tuple[str, dict[str, str]]] = []
+        if len(inn) >= 12:
+            tries.append(("ИНН", {"SearchIdentificationNo": inn}))
+        if len(acc) == 16:
+            tries.append(("счёт", {"SearchAccountNo": acc}))
+        parts = gsfr.name_parts(name)
+        if kind == "юр" and gsfr.org_core(name):
+            tries.append(("название", {"SearchCompanyName": gsfr.org_core(name)}))
+        elif kind != "юр" and len(parts) >= 2:
+            tries.append(("ФИО", {"SearchSurname": parts[0], "SearchCustomerName": parts[1]}))
+        for how, criteria in tries:
+            for c in client.search_customers(criteria, page_size=20):
+                found.setdefault(c.customer_id, (how, c))
+        hits = []
+        for how, c in list(found.values())[:10]:
+            accounts = []
+            for a in client.get_accounts(c.customer_id, include_closed=True):
+                d = a.data
+                accounts.append({"account": a.account_no, "currency": str(d.get("CurrencySymbol") or a.currency_id or ""),
+                                 "opened": self._abs_date(d.get("OpenDate")), "closed": self._abs_date(d.get("CloseDate")),
+                                 "name": str(d.get("AccountName") or "").strip(), "is_closed": a.is_closed,
+                                 "balance": d.get("MainBalance")})
+            hits.append({"code": c.customer_id, "name": " ".join(c.name.split()), "inn": c.identity.strip(" /"),
+                         "birth": c.birth_date.strip(), "how": how, "accounts": accounts})
+        return hits
+
+    def gsfr_check(self, people: list[dict[str, Any]], old: bool) -> dict[str, Any]:
+        """По каждому лицу — что нашлось в АБС и (если надо по периоду) в старой АБС. Ничего не пишет."""
+        people = [p for p in people if any(str(p.get(k) or "").strip() for k in ("name", "inn", "account"))]
+        if not people:
+            raise ValueError("Список лиц пуст")
+        if len(people) > 300:
+            raise ValueError("Больше 300 строк — разбейте запрос")
+        client = self.require_client()
+        abs_hits = client.parallel([lambda c, p=p: self._gsfr_abs_person(c, p) for p in people])
+        old_hits: list[Any] = [None] * len(people)
+        old_error = ""
+        if old:
+            login, password = os.environ.get("OD_LOGIN", ""), os.environ.get("OD_PASSWORD", "")
+            if not (login and password):
+                raise NeedOldLogin("Нужен вход в старую АБС")
+            try:
+                old_hits, warnings = gsfr.old_abs_search(people, login, password)
+            except RuntimeError as exc:
+                if "Login failed" in str(exc) or "Ошибка входа" in str(exc):
+                    raise NeedOldLogin("Старая АБС не приняла логин/пароль — введите заново") from exc
+                old_error = str(exc)
+        return {"people": [{**p, "abs": a, "old": o} for p, a, o in zip(people, abs_hits, old_hits)], "old_error": old_error,
+                "warnings": warnings}
+
+    def gsfr_old_login(self, login: str, password: str) -> dict[str, Any]:
+        if not login.strip() or not password:
+            raise ValueError("Введите логин и пароль старой АБС")
+        try:
+            gsfr.old_abs_search([], login.strip(), password)
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        save_env(APP_DIR / ".env", {"OD_LOGIN": login.strip(), "OD_PASSWORD": password})
+        os.environ["OD_LOGIN"], os.environ["OD_PASSWORD"] = login.strip(), password
+        return {"ok": True}
+
+    def gsfr_answer(self, path: str, lines: list[str], open_doc: bool) -> dict[str, Any]:
+        request = self._gsfr_request(path)
+        no, when = gsfr.request_no(request.name)
+        out = gsfr.make_answer(request, no, when, [str(x) for x in lines])
+        if open_doc:
+            try:
+                os.startfile(out)  # noqa: S606 — открыть готовый ответ в Word
+            except OSError:
+                pass
+        return {"path": str(out), "name": out.name}
+
     def require_client(self) -> TolubayClient:
         with self.lock:
             if self.client is None:
@@ -2575,7 +2682,8 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
-<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button></div>
+<div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
+<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button></div>
 <div id="tab_payments" class="hidden"><section class="run"><h2>Проплаты: исходящий клиринг</h2>
 <div class="note">Журнал «Клиринг/гросс» АБС: филиал ЗАО АКБ Толубай, исполнитель — все, тип — Клиринг, вид — Исходящие. Платёжки с БИК из перечня ниже выделены и по умолчанию не отмечены — решаете сами. Печать — от старых к новым, по две на лист (верхняя копия), как платёжки в «Выписках».</div>
 <div class="row" style="margin-top:6px"><label>За день<input id="pm_date" style="width:110px"></label><label>Принтер<select id="pm_printer" style="min-width:200px"></select></label><button onclick="pmLoad()" style="padding:8px 18px;font-size:14px"><b>Показать платежи</b></button><span id="pm_info" class="note"></span></div></section>
@@ -2618,6 +2726,17 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <div id="km_info" class="note"></div><div id="km_result"></div>
 <p class="note">Сначала «Проверить» — затем появится кнопка «Провести». Проводки уходят по одной под вашей учёткой АБС; после каждой — сверка с опердневником.</p></section></div>
 <div id="km_login_box" class="modal hidden"><form onsubmit="kmPostWithLogin(event)" autocomplete="off"><h2>Вход для проведения</h2><p id="km_login_msg" class="note"></p><label>Ваш логин АБС<input id="km_lg" autocomplete="off"></label><label>Пароль<input id="km_pw" type="password" autocomplete="new-password"></label><button><b>Войти и провести</b></button> <button type="button" onclick="kmLoginCancel()">Отмена</button></form></div>
+<div id="tab_gsfr" class="hidden"><section class="run"><h2>Запрос ГСФР</h2>
+<div class="row"><label style="flex:1">Запрос (новые сверху; «✓» — ответ уже есть)<select id="gf_req" onchange="gfParse(this.value)"></select></label><button type="button" onclick="gfPick()">Другой файл…</button><button type="button" onclick="gfOpen()">Открыть ворд</button></div>
+<div id="gf_head" class="note"></div>
+<table class="tp" id="gf_rows"><tr><th>Вид</th><th>ФИО / наименование</th><th>ИНН</th><th>Дата рожд.</th><th>Счёт</th><th></th></tr></table>
+<div class="row" style="margin-top:6px"><button type="button" onclick="gfRow({kind:'физ'})">+ строка</button><label title="Старая АБС (ОДБ) хранит данные с 2000 г. по апрель 2014 г. Галочка ставится сама, если период запроса начинается до мая 2014 г. или не указан"><input type="checkbox" id="gf_old" style="width:auto"> искать и в старой АБС (2000–2014)</label><button onclick="gfCheck()" style="padding:8px 18px;font-size:14px"><b>Проверить в АБС</b></button></div>
+<div id="gf_info" class="note"></div><div id="gf_result"></div>
+<p class="note">Список вытаскивается из ворда сам — проверьте его глазами (в запросах бывают опечатки в ИНН и датах), поправьте и нажмите «Проверить». В АБС только поиск, ничего не меняется.</p></section>
+<section class="run hidden" id="gf_ans_box"><h2>Ответ в СКК</h2><div class="note">Текст собирается из отмеченных галочкой «в ответ» — можно править. Шапка и подписи — как в последнем ответе, дата — сегодня. Файл «Ответ ГСФР №…» ляжет рядом с запросом (существующий не перезаписывается).</div>
+<textarea id="gf_ans" style="height:170px;width:100%"></textarea>
+<div class="row"><button onclick="gfAnswer()"><b>Сохранить ответ в ворд</b></button><span id="gf_ans_info" class="note"></span></div></section></div>
+<div id="gf_login_box" class="modal hidden"><form onsubmit="gfOldLogin(event)" autocomplete="off"><h2>Вход в старую АБС</h2><p id="gf_login_msg" class="note">Логин и пароль старой АБС (ОДБ) — как при входе в программу. Запомню для следующих проверок.</p><label>Имя<input id="gf_lg" autocomplete="off"></label><label>Пароль<input id="gf_pw" type="password" autocomplete="new-password"></label><button><b>Войти и проверить</b></button> <button type="button" onclick="document.getElementById('gf_login_box').classList.add('hidden')">Отмена</button></form></div>
 <div id="tab_topup" class="hidden"><section class="run"><div class="tp-day">Опердень АБС: <span id="tp_day">…</span></div><div class="row"><div id="tp_kind_box" class="tp-kind"><b>Операция:</b><select id="tp_kind" onchange="tpKindChanged()"><option value="ok">Пополнение о/к — ВЫДАЧА из кассы ГО</option><option value="ks">Пополнение к/с — ПРИЁМ в кассу ГО</option></select></div><button class="tp-small" onclick="tpBranch()" title="Что филиалы и ГО уже провели за опердень">Проводки филиалов</button></div>
 <div id="tp_branches"></div>
 <div class="row tp-own" style="margin-top:6px"><button onclick="tpPreview()"><b>Проверить</b></button></div>
@@ -2917,7 +3036,27 @@ async function pmLoad(){try{pmInfo('Загружаю журнал из АБС…
 async function pmSaveBiks(){let e=document.getElementById('pm_biks_info');try{let x=await api('/api/payments-biks-save',{text:v('pm_biks')});e.className='ok';e.textContent='Сохранено: '+Object.keys(x.biks).length+' БИК';if(pmRows.length)pmLoad()}catch(er){e.className='error';e.textContent=er.message}}
 async function pmRun(preview){let ids=pmIds();if(!ids.length){pmInfo('Ничего не отмечено','error');return}let p=v('pm_printer');try{localStorage.setItem('st_printer',p)}catch(e){}let w=preview?window.open('about:blank'):null;try{pmInfo(preview?'Собираю…':'Собираю и печатаю…');let x=await api('/api/payments-print',{date:v('pm_date'),ids,printer:p,preview});if(w)w.location='/statements-preview.pdf?'+Date.now();if(!preview){try{localStorage.setItem('pm_printed_'+v('pm_date'),JSON.stringify([...new Set([...pmPrinted(),...ids])]))}catch(e){}pmRender()}pmInfo((preview?'Собрано':'Отправлено на печать')+': платёжек '+x.payments+', листов '+x.pages+(x.own?', не печатались (приносят сами): '+x.own:'')+(x.notes.length?'. Не получилось: '+x.notes.join('; '):''),x.notes.length?'error':'ok')}catch(e){if(w)w.close();pmInfo(e.message,'error')}}
 async function pmBook(overwrite){let ids=pmIds();try{pmInfo('Записываю в книгу «Проплаты»…');let x=await api('/api/payments-book',{date:v('pm_date'),ids,overwrite});if(x.filled){if(confirm('Лист '+x.sheet+' в книге «Проплаты» уже заполнен. Заменить его данные?'))return pmBook(true);pmInfo('Не записано: лист уже заполнен');return}let b=Object.entries(x.branches).map(([n,s])=>n+' '+s.count+' шт.').join(', ');pmInfo('Записано в лист '+x.sheet+(x.created?' (лист создан)':'')+': клиентов '+x.clients+', платёжек '+x.payments+'; '+b+(x.open_error?'. Книга не открылась сама: '+x.open_error:'. Книга открыта в Excel.'),'ok')}catch(e){pmInfo(e.message,'error')}}
-function showTab(n){if(n==='passive')psInit();if(n==='payments'){if(!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','komis','daydocs']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+// «Запросы ГСФР»
+let GF={req:null,res:null};
+async function gfApi(p,d){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});let x=await r.json();if(r.status===401)showLogin(x.error);if(!r.ok){let e=Error(x.error||'Ошибка');e.old=!!x.need_old_login;throw e}return x}
+function gfInfo(t,c){let e=document.getElementById('gf_info');e.textContent=t||'';e.className='note'+(c?' '+c:'')}
+async function gfInit(){if(window.__gfInit)return;window.__gfInit=1;try{let x=await api('/api/gsfr-list'),s=document.getElementById('gf_req');s.innerHTML=x.requests.map(r=>'<option value="'+esc(r.path)+'">'+(r.answered?'✓ ':'')+esc(r.name.replace(/\.docx$/i,''))+' — '+esc(r.folder)+'</option>').join('');if(!x.requests.length)gfInfo('В папке '+x.root+' запросов не нашёл','error');else gfParse(s.value)}catch(e){window.__gfInit=0;gfInfo(e.message,'error')}}
+async function gfPick(){try{let x=await api('/api/gsfr-pick');if(x.path)gfParse(x.path)}catch(e){gfInfo(e.message,'error')}}
+async function gfOpen(){if(GF.req)try{await api('/api/gsfr-open',{path:GF.req.path})}catch(e){gfInfo(e.message,'error')}}
+function gfRow(p){let t=document.getElementById('gf_rows'),tr=t.insertRow(-1);tr.innerHTML='<td><select class="gf_k" style="width:70px">'+['физ','юр','ИП','счёт'].map(k=>'<option'+(k===p.kind?' selected':'')+'>'+k+'</option>').join('')+'</select></td><td><input class="gf_n" style="width:340px"></td><td><input class="gf_i" style="width:130px"></td><td><input class="gf_b" style="width:90px"></td><td><input class="gf_a" style="width:140px"></td><td><button type="button" title="Убрать строку" onclick="this.closest(\'tr\').remove()">✕</button></td>';tr.querySelector('.gf_n').value=p.name||'';tr.querySelector('.gf_i').value=p.inn||'';tr.querySelector('.gf_b').value=p.birth||'';tr.querySelector('.gf_a').value=p.account||''}
+async function gfParse(path){document.getElementById('gf_result').innerHTML='';document.getElementById('gf_ans_box').classList.add('hidden');gfInfo('Читаю запрос…');try{let x=await api('/api/gsfr-parse',{path});GF.req=x;GF.res=null;let s=document.getElementById('gf_req');if(![...s.options].some(o=>o.value===path)){let o=document.createElement('option');o.value=path;o.textContent=x.name;s.prepend(o)}s.value=path;document.getElementById('gf_head').innerHTML='<b>№'+esc(x.no||'?')+' от '+esc(x.date||'?')+'</b> · период: '+esc(x.period||'не указан (все сведения)')+' · лиц: '+x.items.length;document.getElementById('gf_old').checked=!!x.old_abs;let t=document.getElementById('gf_rows');while(t.rows.length>1)t.deleteRow(1);x.items.forEach(gfRow);if(!x.items.length)gfRow({kind:'физ'});gfInfo(x.items.length?'':'Лиц в ворде не нашёл — впишите вручную','warn')}catch(e){gfInfo(e.message,'error')}}
+function gfPeople(){return [...document.querySelectorAll('#gf_rows tr')].slice(1).map(tr=>({kind:tr.querySelector('.gf_k').value,name:tr.querySelector('.gf_n').value.trim(),inn:tr.querySelector('.gf_i').value.replace(/\D/g,''),birth:tr.querySelector('.gf_b').value.trim(),account:tr.querySelector('.gf_a').value.replace(/\D/g,'')})).filter(p=>p.name||p.inn||p.account)}
+function gfNorm(s){return String(s||'').toLowerCase().replace(/ё/g,'е').replace(/\(.*?\)/g,' ').replace(/[^a-zа-яөүң0-9 ]/g,' ').split(/\s+/).filter(Boolean)}
+const GF_CUR={'417':'KGS','840':'USD','643':'RUB','978':'EUR','398':'KZT','156':'CNY','860':'UZS','949':'TRY','826':'GBP','756':'CHF'};function gfCur(c){c=String(c||'').trim();return GF_CUR[c]||c}
+function gfBirthInn(inn){inn=String(inn||'').replace(/\D/g,'');return inn.length===14&&'12'.includes(inn[0])?inn.slice(1,3)+'.'+inn.slice(3,5)+'.'+inn.slice(5,9):''}
+function gfStrong(p,h){let pi=String(p.inn||''),hi=String(h.inn||'').replace(/\D/g,'');if(pi.length>=12&&pi===hi)return 'ИНН совпал';if(p.account&&(h.accounts||[]).some(a=>a.account===p.account))return 'счёт совпал';let pn=gfNorm(p.name),hn=gfNorm(h.name),pb=p.birth||gfBirthInn(pi),hb=h.birth||gfBirthInn(hi);let same=pn.length>=2&&hn.length>=2&&pn[0]===hn[0]&&pn[1]===hn[1];if(same&&pb&&hb&&(pb===hb||(hb.length===4&&pb.slice(-4)===hb)))return hb.length===4?'ФИО и год рождения совпали':'ФИО и дата рождения совпали';if(p.kind==='юр'&&pn.join(' ')&&hn.join(' ').includes(pn.filter(w=>!['осоо','ооо','оао','зао','тоо'].includes(w)).join(' ')))return '';return ''}
+function gfAccText(h,old){let a=h.accounts||[];if(h.payer)return 'плательщик без счёта: '+h.docs+' док. с '+h.first+' по '+h.last;if(!a.length)return 'счетов нет';let by={};a.forEach(x=>{let k=x.account;(by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,docs:0,first:x.first||'',last:x.last||''});let cu=gfCur(x.currency);if(cu&&!by[k].cur.includes(cu))by[k].cur.push(cu);if(old){by[k].docs+=x.docs||0;if(x.last>by[k].last)by[k].last=x.last}});return Object.values(by).map(x=>'№ '+x.account+(x.cur.length?' ('+x.cur.join(', ')+')':'')+(x.opened?' откр. '+x.opened:'')+(x.closed?', закр. '+x.closed:'')+(old?(x.docs?', документов '+x.docs+', последний '+x.last:', движений нет'):'')).join('; ')}
+async function gfCheck(){let people=gfPeople();if(!people.length)return gfInfo('Список пуст','error');let old=document.getElementById('gf_old').checked;gfInfo('Ищу '+people.length+' в АБС'+(old?' и в старой АБС':'')+'…');document.getElementById('gf_result').innerHTML='';try{let x=await gfApi('/api/gsfr-check',{people,old});GF.res=x;gfShow()}catch(e){if(e.old){document.getElementById('gf_login_msg').textContent=e.message;document.getElementById('gf_login_box').classList.remove('hidden');document.getElementById('gf_lg').focus();gfInfo('')}else gfInfo(e.message,'error')}}
+async function gfOldLogin(ev){ev.preventDefault();let pw=document.getElementById('gf_pw'),login=v('gf_lg'),password=pw.value;pw.value='';document.getElementById('gf_login_box').classList.add('hidden');gfInfo('Вход в старую АБС…');try{await api('/api/gsfr-old-login',{login,password});gfCheck()}catch(e){gfInfo(e.message,'error')}}
+function gfShow(){let x=GF.res,found=0,h='<table class="tp"><tr><th>#</th><th>Из запроса</th><th>Где</th><th>Найдено</th><th>Счета</th><th>в ответ</th></tr>';x.people.forEach((p,i)=>{let hits=[...(p.abs||[]).map(a=>({...a,src:'АБС'})),...(p.old||[]).map(a=>({...a,src:'старая АБС '+a.branch}))];let who='<b>'+esc(p.name||'—')+'</b><br><span class="note">'+esc([p.kind,p.inn&&'ИНН '+p.inn,p.birth&&p.birth+' г.р.',p.account&&'счёт '+p.account].filter(Boolean).join(', '))+'</span>';if(!hits.length){h+='<tr><td>'+(i+1)+'</td><td>'+who+'</td><td colspan="4"><span class="ok">не найден</span>'+(p.old===null?' <span class="note">(старую АБС не смотрел)</span>':'')+'</td></tr>';return}found++;hits.forEach((a,j)=>{let s=gfStrong(p,a);h+='<tr'+(s?'':' class="rep" title="Совпало только частично — проверьте, тот ли это человек"')+'>'+(j?'':'<td rowspan="'+hits.length+'">'+(i+1)+'</td><td rowspan="'+hits.length+'">'+who+'</td>')+'<td>'+esc(a.src)+'</td><td>'+esc(a.name)+'<br><span class="note">'+esc([a.code&&'код '+a.code,a.inn&&'ИНН '+a.inn,(a.birth||gfBirthInn(a.inn))&&(a.birth||gfBirthInn(a.inn))+(String(a.birth).length===4?' г. рожд.':' г.р.'),s||'похож'].filter(Boolean).join(', '))+'</span></td><td>'+esc(gfAccText(a,a.src!=='АБС'))+'</td><td><input type="checkbox" class="gf_use" data-p="'+i+'" data-h="'+j+'" style="width:auto"'+(s?' checked':'')+' onchange="gfText()"></td></tr>'})});h+='</table>';if(x.old_error)h+='<p class="error">'+esc(x.old_error)+'</p>';if((x.warnings||[]).length)h+='<p class="note">Старая АБС, не все базы ответили: '+esc(x.warnings.join('; '))+'</p>';document.getElementById('gf_result').innerHTML=h;gfInfo('Готово: найдено по '+found+' из '+x.people.length+'. Жёлтые строки — совпало только частично (фамилия и имя), проверьте.','ok');document.getElementById('gf_ans_box').classList.remove('hidden');gfText()}
+function gfText(){let x=GF.res,r=GF.req||{},lines=[];x.people.forEach((p,i)=>{let hits=[...(p.abs||[]).map(a=>({...a,src:'АБС'})),...(p.old||[]).map(a=>({...a,src:'старая АБС '+a.branch}))];let use=[...document.querySelectorAll('.gf_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length)return;let a0=use[0],b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||String(a0.inn||'').replace(/\D/g,'');let t=(p.name||a0.name)+(b&&p.kind!=='юр'?', '+b+' г.р.':'')+(inn?' (ИНН '+inn+')':'')+'. '+use.map(a=>(a.src==='АБС'?'':'В старой АБС ('+(a.branch||'ОДБ')+'): ')+(a.payer?'проходит плательщиком: '+a.docs+' док. с '+a.first+' по '+a.last:(a.accounts||[]).length?'счёт '+gfAccText(a,a.src!=='АБС'):'есть в системе, счетов нет')).join('. ')+'.';lines.push(t.replace(/\.\./g,'.'))});let head='Настоящим на запрос ГСФР №'+(r.no||'')+' от '+(r.date||'')+'г., сообщаем, что относительно лиц, указанных в данном запросе ';document.getElementById('gf_ans').value=lines.length?head+'сведения имеются:\n'+lines.join('\n'):head+'никаких сведений не имеется.'}
+async function gfAnswer(){let r=GF.req,inf=document.getElementById('gf_ans_info');if(!r)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/gsfr-answer',{path:r.path,lines:document.getElementById('gf_ans').value.split('\n').map(s=>s.trim()).filter(Boolean),open:true});inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
+function showTab(n){if(n==='passive')psInit();if(n==='payments'){if(!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','komis','daydocs','gsfr']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -3225,6 +3364,24 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                                                      bool(data.get("repeat", False)))
                     except AuthenticationError as exc:
                         raise ValueError("Сессия АБС оборвалась во время проведения — проверьте опердневник, что успело провестись") from exc
+                elif path == "/api/gsfr-list":  # «Запросы ГСФР»
+                    payload = service.gsfr_list()
+                elif path == "/api/gsfr-parse":
+                    payload = service.gsfr_parse(str(data.get("path", "")))
+                elif path == "/api/gsfr-pick":
+                    payload = {"path": pick_path("file", str(gsfr.year_dir()), "Word|*.docx|Все файлы|*.*")}
+                elif path == "/api/gsfr-check":
+                    payload = service.with_relogin(lambda: service.gsfr_check(list(data.get("people") or []),
+                                                                              bool(data.get("old", False))))
+                elif path == "/api/gsfr-old-login":
+                    payload = service.gsfr_old_login(str(data.get("login", "")), str(data.get("password", "")))
+                elif path == "/api/gsfr-answer":
+                    payload = service.gsfr_answer(str(data.get("path", "")), [str(x) for x in data.get("lines") or []],
+                                                  bool(data.get("open", True)))
+                elif path == "/api/gsfr-open":
+                    target = service._gsfr_request(str(data.get("path", "")))
+                    os.startfile(target)  # noqa: S606 — открыть ворд запроса/ответа в Word
+                    payload = {"ok": True}
                 elif path == "/api/topup-print":
                     payload = service.with_relogin(lambda: service.topup_print(
                         str(data.get("day", "")), list(data.get("positions") or []), str(data.get("kind", "")),
@@ -3266,6 +3423,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     self._json(HTTPStatus.NOT_FOUND, {"error": "Маршрут не найден"})
                     return
                 self._json(HTTPStatus.OK, payload)
+            except NeedOldLogin as exc:  # «Запросы ГСФР»: окно входа в старую АБС (не путать с входом в АБС)
+                self._json(HTTPStatus.CONFLICT, {"error": str(exc), "need_old_login": True})
             except (NeedLogin, AuthenticationError) as exc:
                 message = str(exc) if isinstance(exc, NeedLogin) else "Сессия АБС закончилась, войдите заново"
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": message, "need_login": True})
