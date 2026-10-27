@@ -7,6 +7,7 @@
 )
 # Лист «Пассив» без окна: область печати, поля, ориентация и «вписать на 1 страницу» берутся из листа.
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8  # тексты ошибок по-русски, Python читает UTF-8
 $excel = $null
 $workbook = $null
 try {
@@ -43,8 +44,9 @@ try {
     }
     'OK'
 } finally {
-    if ($null -ne $workbook) { $workbook.Close($false) }
-    if ($null -ne $excel) { $excel.Quit() }
+    # Неактивированный Office (27.10.2026, OPO_04): Excel рвёт связь, Close падает и прячет настоящую ошибку
+    try { if ($null -ne $workbook) { $workbook.Close($false) } } catch { }
+    try { if ($null -ne $excel) { $excel.Quit() } } catch { }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }

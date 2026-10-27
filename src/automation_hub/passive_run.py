@@ -113,11 +113,13 @@ def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
         copy = work / "book.xlsx"
         shutil.copy2(book, copy)
         try:
-            done, _ = run_excel([str(PDF_SCRIPT), "-Book", str(copy), "-Sheet", sheet, "-Printer", printer], PDF_TIMEOUT)
+            done, closed = run_excel([str(PDF_SCRIPT), "-Book", str(copy), "-Sheet", sheet, "-Printer", printer],
+                                     PDF_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с") from exc
         if done.returncode or "OK" not in done.stdout:
-            raise ValueError(f"Excel не напечатал лист: {(done.stderr or done.stdout).strip()[:300]}")
+            office = f" Office показывал окно «{'», «'.join(closed)}» — похоже, Office не активирован." if closed else ""
+            raise ValueError(f"Excel не напечатал лист: {(done.stderr or done.stdout).strip()[:300]}{office}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
