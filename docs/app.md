@@ -1,6 +1,8 @@
 # Приложение: сборка, выкладка, общее поведение
 
 ## Сборка и выкладка
+- Порт 8765 занят чужой программой (приложение «Письма ГНС», репозиторий gns-letter-automation, тоже 8765) —
+  берём следующий свободный до 8774. Свой уже запущенный экземпляр узнаём по GET /tolik.js = 200 (27.10.2026).
 - `powershell -ExecutionPolicy Bypass -File tools\build_release.ps1` → `release\Tolubay-Passive\` (+zip). Внутри:
   Python 3.11.9 embed x86, openpyxl/xlrd/et_xmlfile, PyMuPDF 1.28 win32 (из build-cache), запасная PyMuPDF 1.22.5
   в runtime\Lib\pdf-legacy, msvcp140.dll + vcruntime140.dll (x86 из SysWOW64), vc_redist.x86 (ставится сам, если
