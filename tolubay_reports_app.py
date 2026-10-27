@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import webbrowser
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -3622,13 +3623,28 @@ def main() -> None:
     parser.add_argument("--nb-forms-only", action="store_true", help="Отдельное приложение: только «Формы Нацбанка»")
     parser.add_argument("--restarted", action="store_true", help="Перезапуск после обновления (сам, без открытия страницы)")
     args = parser.parse_args()
-    url = f"http://127.0.0.1:{args.port}/"
-    try:  # до журнала: задание планировщика ПК подписи запускает нас раз в 5 мин — уже работаем, молча выходим
-        ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
-    except OSError:  # приложение уже работает — просто открыть его страницу
-        if not args.no_browser:
-            webbrowser.open(url)
+    # До журнала: задание планировщика ПК подписи запускает нас раз в 5 мин — уже работаем, молча выходим.
+    # Порт может быть занят чужой программой (у приложения «Письма ГНС» тоже 8765) — тогда берём следующий.
+    ThreadingHTTPServer.allow_reuse_address = False  # иначе Windows даёт второму экземпляру занять тот же порт
+    server = None
+    for port in range(args.port, args.port + 10):
+        url = f"http://127.0.0.1:{port}/"
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", port), None)
+            break
+        except OSError:
+            pass
+        try:  # порт занят: если это мы — просто открыть страницу
+            with urllib.request.urlopen(url + "tolik.js", timeout=3) as resp:
+                ours = resp.status == 200
+        except Exception:
+            ours = False
+        if ours:
+            if not args.no_browser:
+                webbrowser.open(url)
+            return
+    if server is None:
+        print(f"Порты {args.port}–{args.port + 9} заняты другими программами", flush=True)
         return
     if sys.stdout is None or sys.stderr is None:  # запуск без окна (pythonw): сообщения и ошибки — в app.log
         log_path = APP_DIR / "app.log"
