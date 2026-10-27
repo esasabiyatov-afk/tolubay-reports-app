@@ -342,6 +342,11 @@ def _worker_main(argv: list[str]) -> None:
     elif command == "title":  # титульный лист «Документов дня»: дата, файл
         from automation_hub.day_docs import title_pdf
         result = title_pdf(rest[0], rest[1])
+    elif command == "texts":  # «Запросы ПССИ»: текстовый слой PDF по страницам (сканы распознаны сканером)
+        result = {}
+        for pdf in json.loads(Path(rest[0]).read_text(encoding="utf-8")):
+            doc = fitz.open(pdf)
+            result[pdf] = [page.get_text() for page in doc]
     elif command == "render":  # страницы → PNG 300 dpi для печати
         result = []
         doc = fitz.open(rest[0])

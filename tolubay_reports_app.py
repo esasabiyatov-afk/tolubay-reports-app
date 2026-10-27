@@ -25,7 +25,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, commissions, gsfr, payments, payments_book, progress  # noqa: E402
+from automation_hub import branch_topup, commissions, gsfr, payments, payments_book, progress, pssi  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -2341,6 +2341,10 @@ class ReportService:
             for c in client.search_customers({"SearchSurname": gsfr.plain_kg(sur)}, page_size=100):
                 if want in gsfr.plain_kg(c.name).lower().replace("ё", "е").split():
                     found.setdefault(c.customer_id, ("ФИО", c))
+        return self._abs_hits(client, found)
+
+    def _abs_hits(self, client: TolubayClient, found: dict[str, Any]) -> list[dict[str, Any]]:
+        """Найденные клиенты (до 10) со всеми счетами, и закрытыми: {код: (как нашли, клиент)} → строки для страницы."""
         hits = []
         for how, c in list(found.values())[:10]:
             accounts = []
@@ -2420,6 +2424,76 @@ class ReportService:
             raise FileNotFoundError(f"Ответа {out.name} ещё нет — сначала сохраните")
         gsfr.print_doc(out)
         return {"path": str(out)}
+
+    # --- «Запросы ПССИ»: только чтение (PDF на R:, поиск в АБС); пишем лишь новый «ОТВЕТ ПССИ.docx» в папку партии ---
+    @staticmethod
+    def _pssi_folder(path: str) -> Path:
+        p = Path(path)
+        if not p.is_dir() or pssi.PSSI_ROOT.resolve() not in p.resolve().parents:
+            raise ValueError("Выберите папку партии из R:\\...\\Запросы\\ПССИ")
+        return p
+
+    def pssi_list(self) -> dict[str, Any]:
+        return {"batches": pssi.list_batches(), "root": str(pssi.year_dir())}
+
+    def pssi_parse(self, path: str) -> dict[str, Any]:
+        folder = self._pssi_folder(path)
+        out = pssi.parse_batch(folder)
+        out["head"] = pssi.answer_head(out["numbers"], out["date"]).strip()
+        return out
+
+    def _pssi_abs_person(self, client: TolubayClient, person: dict[str, Any]) -> list[dict[str, Any]]:
+        """Как в ГСФР (ИНН, ФИО, название фирмы), плюс «Акматов А.К.» — по фамилии, имя/отчество сверяем по первым буквам;
+        узбекское «Канаев Илесбек Сотволди угли» — по фамилии и имени."""
+        words = str(person.get("name") or "").split()
+        if person.get("kind") != "юр" and len(words) == 4 and words[-1].lower() in pssi.PARTICLES:
+            person = {**person, "name": " ".join(words[:2])}
+        initials = re.findall(r"[А-ЯЁӨҮҢ]", words[-1]) if len(words) >= 2 and re.fullmatch(r"(?:[А-ЯЁӨҮҢ]\.?){1,2}", words[-1]) else []
+        if not initials or person.get("kind") == "юр" or len(re.sub(r"\D", "", str(person.get("inn") or ""))) >= 12:
+            return self._gsfr_abs_person(client, person)
+        found: dict[str, Any] = {}
+        # фамилия ищется по началу: без падежного окончания «Исманкулова» найдёт и «Исманкулов», и «Исманкулова»
+        stem = re.sub(r"(?:ой|ым|ом|ому|ого|а|у|е|ы)$", "", words[0]) if len(words[0]) > 5 else words[0]
+        for sur in dict.fromkeys([stem, gsfr.plain_kg(stem)]):
+            for c in client.search_customers({"SearchSurname": sur}, page_size=200):
+                parts = [w for w in gsfr.plain_kg(c.name).split() if w.lower() not in gsfr.PARTICLES]
+                if len(parts) > 1 and all(len(parts) <= k + 1 or parts[k + 1][:1].upper() == gsfr.plain_kg(ch)
+                                          for k, ch in enumerate(initials)):
+                    found.setdefault(c.customer_id, ("фамилия и инициалы", c))
+        return self._abs_hits(client, found)
+
+    def pssi_check(self, people: list[dict[str, Any]]) -> dict[str, Any]:
+        """Лица партии в новой АБС (только поиск). Страница шлёт кусками — видно, сколько проверено."""
+        people = [p for p in people if str(p.get("name") or "").strip() or str(p.get("inn") or "").strip()]
+        if len(people) > 80:
+            raise ValueError("Больше 80 лиц за раз — страница шлёт их кусками")
+        client = self.require_client()
+        hits = client.parallel([lambda c, p=p: self._pssi_abs_person(c, p) for p in people])
+        return {"people": [{**p, "abs": h} for p, h in zip(people, hits)]}
+
+    def pssi_answer(self, path: str, names: list[str], extra: list[str], open_doc: bool) -> dict[str, Any]:
+        folder = self._pssi_folder(path)
+        nos = [pssi.letter_no(p.name) for p in pssi.letters(folder)]
+        head = pssi.answer_head(pssi.numbers_text(nos), pssi.folder_date(folder.name))
+        out = pssi.make_answer(folder, head, names, extra)
+        if open_doc:
+            try:
+                gsfr.open_doc(out)
+            except OSError:
+                pass
+        return {"path": str(out), "name": out.name}
+
+    def pssi_open(self, path: str, file: str = "") -> dict[str, Any]:
+        """Открыть письмо (PDF) или готовый ответ партии — только из папки ПССИ."""
+        folder = self._pssi_folder(path)
+        target = folder / Path(file).name if file else folder / pssi.ANSWER_NAME
+        if not target.is_file():
+            raise FileNotFoundError(f"Нет файла {target.name}")
+        if target.suffix.lower() == ".docx":
+            gsfr.open_doc(target)
+        else:
+            os.startfile(target)  # noqa: S606
+        return {"ok": True}
 
     def require_client(self) -> TolubayClient:
         with self.lock:
@@ -2732,7 +2806,19 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
-<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button></div>
+<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button></div>
+<div id="tab_pssi" class="hidden"><section class="run"><h2>Запросы ПССИ</h2>
+<div class="row"><label style="flex:1">Партия писем — папка в ...\Запросы\ПССИ («✓» — ответ уже лежит)<select id="pq_batch" onchange="pqParse(this.value)"></select></label><button type="button" onclick="pqOpenAns()">Открыть ответ</button></div>
+<div id="pq_head" class="note"></div><div id="pq_info" class="note"></div>
+<div id="pq_table" style="max-height:60vh;overflow:auto"></div>
+<div class="row" style="margin-top:6px"><button type="button" onclick="pqAdd()">+ строка</button><button onclick="pqCheck()" style="padding:8px 18px;font-size:14px"><b>Проверить в АБС</b></button><span id="pq_count" class="note"></span></div>
+<p class="note">Должников программа берёт из PDF сама (определения, постановления, приказы). Проверьте список глазами: лишним снимите галочку, пропущенных впишите («+ строка»). Наведите мышь на номер письма в «Откуда» — покажет кусок текста; нажмите — откроет письмо. Снятие ареста — без галочки, в ответ не берём. В АБС только поиск, ничего не меняется.</p></section>
+<section class="run hidden" id="pq_found_box"><h2>Найдено в АБС</h2><div id="pq_found"></div></section>
+<section class="run hidden" id="pq_ans_box"><h2>Ответ (служебная записка)</h2><div class="note" id="pq_ans_head"></div>
+<label>Не располагаем сведениями — по строке на лицо<textarea id="pq_names" style="height:200px;width:100%"></textarea></label>
+<label>Кроме: — у кого есть или были счета (по строке на лицо; пусто — блока «Кроме» не будет)<textarea id="pq_extra" style="height:110px;width:100%"></textarea></label>
+<div class="row"><button onclick="pqAnswer()"><b>Сохранить ответ и открыть в Word</b></button><span id="pq_ans_info" class="note"></span></div>
+<p class="note">«ОТВЕТ ПССИ.docx» ложится в папку партии: шапка и подписи — как в последнем ответе, дата — сегодня, списки нумеруются сами. Готовый ответ не перезаписывается.</p></section></div>
 <div id="tab_payments" class="hidden"><section class="run"><h2>Проплаты: исходящий клиринг</h2>
 <div class="note">Журнал «Клиринг/гросс» АБС: филиал ЗАО АКБ Толубай, исполнитель — все, тип — Клиринг, вид — Исходящие. Платёжки с БИК из перечня ниже выделены и по умолчанию не отмечены — решаете сами. Печать — от старых к новым, по две на лист (верхняя копия), как платёжки в «Выписках».</div>
 <div class="row" style="margin-top:6px"><label>За день<input id="pm_date" style="width:110px"></label><label>Принтер<select id="pm_printer" style="min-width:200px"></select></label><button onclick="pmLoad()" style="padding:8px 18px;font-size:14px"><b>Показать платежи</b></button><span id="pm_info" class="note"></span></div></section>
@@ -3113,7 +3199,25 @@ function gfYmd(d){d=String(d||'');return d.slice(6)+d.slice(3,5)+d.slice(0,2)}
 function gfText(){let x=GF.res,r=GF.req||{},blocks=[],found=0;x.people.forEach((p,i)=>{let hits=gfHits(p);let use=[...document.querySelectorAll('.gf_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length)return;found++;let a0=use[0],b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let who=p.kind==='тел'?'Номер телефона '+p.name+' указан у клиента '+a0.name+(a0.birth?', '+a0.birth+' г.р.':'')+(gfInn(a0.inn)?', ИНН '+gfInn(a0.inn):''):(p.name||a0.name)+(b&&p.kind!=='юр'?', '+b+' г.р.':'')+(inn?', ИНН '+inn:'');let acc=[];use.forEach(a=>{let old=a.src!=='АБС',ph=gfAnsAcc(a,old);let pre=old?'В старой АБС (ОДБ'+(a.branch?', '+a.branch:'')+'): ':'';if(!ph.length)acc.push(pre+(old?'есть в системе, однако данных по счетам нет.':'есть в системе, счетов нет.'));else ph.forEach((s,k)=>acc.push((k?'':pre)+s))});if(acc.length===1)blocks.push(who+': '+acc[0].charAt(0).toLowerCase()+acc[0].slice(1));else blocks.push(who+':',...acc)});let head='Настоящим на запрос ГСФР №'+(r.no||'')+' от '+(r.date||'')+'г., сообщаем, что относительно лиц, указанных в данном запросе ';document.getElementById('gf_ans').value=!found?head+'никаких сведений не имеется.':found===x.people.length?head+'сведения имеются:\n'+blocks.join('\n'):head+'никаких сведений не имеется, кроме:\n'+blocks.join('\n')}
 async function gfAnswer(pr){let r=GF.req,inf=document.getElementById('gf_ans_info');if(!r)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/gsfr-answer',{path:r.path,lines:document.getElementById('gf_ans').value.split('\n').map(s=>s.trim()).filter(Boolean),open:!pr,print:!!pr});if(x.request&&x.request!==r.path){r.path=x.request;gfInit()}inf.className='note ok';inf.textContent='Сохранено в архив: '+x.path+(pr?(x.printed?' — отправлено на печать':' — напечатать не удалось ('+x.print_error+'), откройте и напечатайте сами'):' — открываю в Word')}catch(e){inf.className='note error';inf.textContent=e.message}}
 async function gfReprint(){let r=GF.req,inf=document.getElementById('gf_ans_info');if(!r)return;try{let x=await api('/api/gsfr-print',{path:r.path});inf.className='note ok';inf.textContent='Отправлено на печать: '+x.path}catch(e){inf.className='note error';inf.textContent=e.message}}
-function showTab(n){if(n==='passive')psInit();if(n==='payments'){if(!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','komis','daydocs','gsfr']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+// «Запросы ПССИ»: партия писем (папка PDF) → должники → новая АБС → «ОТВЕТ ПССИ.docx»
+let PQ={b:null,rows:[],res:null};
+const PQ_ORG=/^(ОсОО|ОАО|ЗАО|ООО|ОО|КХ|ЧП|ОДО)(\s|«|$)/;
+function pqInfo(t,c){let e=document.getElementById('pq_info');e.textContent=t||'';e.className='note'+(c?' '+c:'')}
+async function pqInit(){try{let x=await api('/api/pssi-list'),s=document.getElementById('pq_batch'),keep=PQ.b&&PQ.b.path;s.innerHTML=x.batches.map(b=>'<option value="'+esc(b.path)+'">'+(b.answered.length?'✓ ':'')+esc(b.name)+' — писем '+b.letters+(b.numbers?' (№'+esc(b.numbers)+')':'')+'</option>').join('');if(keep&&[...s.options].some(o=>o.value===keep)){s.value=keep;return}if(!x.batches.length)return pqInfo('В папке '+x.root+' партий не нашёл','error');if(!x.batches[0].answered.length)pqParse(x.batches[0].path);else{s.selectedIndex=-1;pqInfo('Выберите партию — у последней ('+x.batches[0].name+') ответ уже есть.')}}catch(e){pqInfo(e.message,'error')}}
+async function pqParse(path){PQ.res=null;PQ.rows=[];['pq_found_box','pq_ans_box'].forEach(i=>document.getElementById(i).classList.add('hidden'));document.getElementById('pq_table').innerHTML='';document.getElementById('pq_head').textContent='';pqInfo('Читаю письма (PDF) и ищу должников… до минуты');try{let x=await api('/api/pssi-parse',{path});PQ.b=x;document.getElementById('pq_batch').value=path;PQ.rows=x.people.map(p=>({...p,use:!p.lift_only}));let lift=PQ.rows.filter(p=>p.lift_only).length;document.getElementById('pq_head').innerHTML='<b>Письма №'+esc(x.numbers||'?')+' от '+esc(x.date||'?')+'</b> · писем '+x.letters.length+' · документов '+x.letters.reduce((a,l)=>a+l.docs.length,0)+' · лиц '+(PQ.rows.length-lift)+(lift?' (и '+lift+' только по снятию ареста — без галочки)':'')+(x.answered.length?' · <span class="ok">ответ уже есть: '+esc(x.answered.join(', '))+'</span>':'');pqTable();pqInfo(PQ.rows.length?'Проверьте список и нажмите «Проверить в АБС».':'Должников в письмах не нашёл — впишите вручную («+ строка»).',PQ.rows.length?'':'warn')}catch(e){pqInfo(e.message,'error')}}
+function pqTable(){let h='<table class="tp"><tr><th>#</th><th title="Брать в ответ">в ответ</th><th>ФИО / наименование</th><th>Дата рожд.</th><th>ИНН</th><th title="Письмо и страница; наведите — кусок текста, нажмите — открыть письмо">Откуда</th><th>Документ</th><th></th></tr>';PQ.rows.forEach((p,i)=>{let src=(p.sources||[]).map(s=>'<a href="#" data-f="'+esc(s.file)+'" onclick="pqOpen(this.dataset.f);return false" title="'+esc(s.snippet||'')+'">'+esc(s.letter)+' с.'+s.page+'</a>').join(', ');let kinds=[...new Set((p.sources||[]).map(s=>s.kind))].join(', ');h+='<tr'+(p.lift_only?' class="rep" title="Только снятие ареста — в ответ не берём"':'')+'><td>'+(i+1)+'</td><td><input type="checkbox" style="width:auto"'+(p.use?' checked':'')+' onchange="PQ.rows['+i+'].use=this.checked;pqCount()"></td><td><input class="pq_n" style="width:300px" value="'+esc(p.name)+'" onchange="PQ.rows['+i+'].name=this.value"></td><td><input style="width:90px" value="'+esc(p.birth||'')+'" onchange="PQ.rows['+i+'].birth=this.value.trim()"></td><td><input style="width:130px" value="'+esc(p.inn||'')+'" onchange="PQ.rows['+i+'].inn=this.value.replace(/\\D/g,\'\')"></td><td>'+src+'</td><td class="note">'+esc(kinds)+'</td><td><button type="button" title="Убрать строку" onclick="PQ.rows.splice('+i+',1);pqTable()">✕</button></td></tr>'});document.getElementById('pq_table').innerHTML=h+'</table>';pqCount()}
+function pqCount(){document.getElementById('pq_count').textContent='в ответ: '+PQ.rows.filter(p=>p.use).length+' из '+PQ.rows.length}
+function pqAdd(){PQ.rows.push({name:'',birth:'',inn:'',use:true,sources:[]});pqTable();let t=document.querySelectorAll('#pq_table .pq_n');t[t.length-1].focus()}
+async function pqOpen(file){try{await api('/api/pssi-open',{path:PQ.b.path,file})}catch(e){pqInfo(e.message,'error')}}
+async function pqOpenAns(){let s=document.getElementById('pq_batch').value;if(s)try{await api('/api/pssi-open',{path:s})}catch(e){pqInfo(e.message,'error')}}
+async function pqCheck(){let rows=PQ.rows.filter(p=>p.use&&(p.name.trim()||p.inn));if(!rows.length)return pqInfo('Список пуст','error');let res=[];document.getElementById('pq_found_box').classList.add('hidden');try{for(let k=0;k<rows.length;k+=40){pqInfo('Ищу в АБС: проверено '+k+' из '+rows.length+'…');let part=rows.slice(k,k+40).map(p=>({name:p.name.trim(),birth:p.birth||'',inn:String(p.inn||'').replace(/\D/g,''),kind:PQ_ORG.test(p.name.trim())?'юр':'физ'}));let x=await api('/api/pssi-check',{people:part});res=res.concat(x.people)}PQ.res=res;pqShow()}catch(e){pqInfo(e.message,'error')}}
+function pqMatch(p,a){/* как в ГСФР; «Акматов А.К.» — фамилия целиком и инициалы; другое отчество — скорее тёзка */let pn=gfNorm(p.name),hn=gfNorm(a.name),m=gfMatch(p,a);if(m.ok||p.kind==='юр')return m;if(pn.length>=2&&pn[1].length===1){if(pn[0]!==hn[0])return {r:8,ok:0,t:'фамилия другая'};let ini=pn.slice(1).every((c,k)=>!hn[k+1]||hn[k+1][0]===c);return ini?{r:5,ok:0,t:'совпали фамилия и инициалы'}:{r:8,ok:0,t:'инициалы другие'}}if(pn.length>=3&&hn.length>=3&&pn[2].slice(0,5)!==hn[2].slice(0,5)&&m.r>=4)return {r:7,ok:0,t:'отчество другое — скорее тёзка'};return m}
+function pqShow(){let x=PQ.res,rows=[],idle=[];x.forEach((p,i)=>{(p.abs||[]).forEach(a=>{if(/^01\.01\.1900/.test(a.birth||''))a.birth=''});let hits=(p.abs||[]).map((a,k)=>({a,k,m:pqMatch(p,a)})).sort((u,w)=>u.m.r-w.m.r||u.k-w.k);if(!hits.length)return;if(hits.some(y=>(y.a.accounts||[]).length))rows.push({p,i,hits});else idle.push(p.name+' → '+hits.map(y=>y.a.name+' ('+y.m.t+')').join('; '))});rows.sort((u,w)=>u.hits[0].m.r-w.hits[0].m.r);let h='<table class="tp"><tr><th>Из писем</th><th>Найдено в АБС</th><th>Счета</th><th>в «Кроме»</th></tr>';rows.forEach(({p,i,hits})=>hits.forEach((y,j)=>{let a=y.a,mm=y.m,bd=a.birth||gfBirthInn(a.inn);h+='<tr'+(mm.ok?'':' class="rep" title="Совпало только частично — проверьте, тот ли это человек"')+'>'+(j?'':'<td rowspan="'+hits.length+'"><b>'+esc(p.name)+'</b><br><span class="note">'+esc([p.birth&&p.birth+' г.р.',p.inn&&'ИНН '+p.inn].filter(Boolean).join(', '))+'</span></td>')+'<td>'+esc(a.name)+'<br><span class="note">'+esc([a.code&&'код '+a.code,a.inn&&'ИНН '+a.inn,bd&&bd+' г.р.',mm.t].filter(Boolean).join(', '))+'</span></td><td>'+esc(gfAccText(a,false))+'</td><td><input type="checkbox" class="pq_use" data-p="'+i+'" data-h="'+y.k+'" style="width:auto"'+(mm.ok&&(a.accounts||[]).length?' checked':'')+' onchange="pqText()"></td></tr>'}));h=rows.length?h+'</table>':'<p class="ok">Ни у кого из списка счетов в АБС нет — блока «Кроме» не будет.</p>';if(idle.length)h+='<details><summary>Есть в АБС, но без счетов: '+idle.length+' (идут в «не располагаем»)</summary><div class="note">'+idle.map(esc).join('<br>')+'</div></details>';document.getElementById('pq_found').innerHTML=h;document.getElementById('pq_found_box').classList.remove('hidden');document.getElementById('pq_ans_box').classList.remove('hidden');pqInfo('Готово: проверено '+x.length+', со счетами в АБС — '+rows.length+'. Галочка «в Кроме» стоит сама, если совпали ФИО и дата рождения (или ИНН); жёлтые — совпало только частично (тёзки?), решайте сами.','ok');pqText()}
+const PQ_MON=['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
+function pqDob(d){let m=String(d||'').match(/^(\d\d)\.(\d\d)\.(\d{4})$/);return m?(+m[1])+' '+PQ_MON[+m[2]-1]+' '+m[3]+' года рождения':d?d+' г.р.':''}
+function pqAcc(h){/* как в ответах отдела: есть открытые счета — пишем их; все закрыты — закрытые */let by={};(h.accounts||[]).forEach(x=>{let k=x.account;let b=by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,kind:gfKind(x,h)};let cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu);if(x.opened&&(!b.opened||gfYmd(x.opened)<gfYmd(b.opened)))b.opened=x.opened});let all=Object.values(by),open=all.filter(b=>!b.closed);return (open.length?open:all).map(b=>(b.closed?'был открыт счет':'имеет счет')+' «'+b.kind+'»'+(b.cur.length?' ('+b.cur.join(', ')+')':'')+' за №'+b.account+(b.opened?(b.closed?' '+b.opened+'г.':', открыт '+b.opened+'г.'):'')+(b.closed?' и закрыт '+b.closed+'г.':''))}
+function pqText(){/* «не располагаем» — все лица из писем (как у отдела, и те, кто в «Кроме»); «Кроме» — отмеченные со счетами */let x=PQ.res||[],extra=[];x.forEach((p,i)=>{let hits=p.abs||[],use=[...document.querySelectorAll('.pq_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length)return;let a0=use[0],org=p.kind==='юр',b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let acc=[];use.forEach(a=>acc.push(...pqAcc(a)));let s=(p.name||a0.name)+(!org&&b?', '+pqDob(b):'')+(org&&inn?', ИНН '+inn:'')+', '+(acc.length?acc.join('; '):'клиент банка, счетов нет');extra.push(/\.$/.test(s)?s:s+'.')});document.getElementById('pq_names').value=x.map(p=>p.name).join('\n');document.getElementById('pq_extra').value=extra.join('\n');document.getElementById('pq_ans_head').textContent=(PQ.b&&PQ.b.head)||''}async function pqAnswer(){let inf=document.getElementById('pq_ans_info'),lines=id=>document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);if(!PQ.b)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/pssi-answer',{path:PQ.b.path,names:lines('pq_names'),extra:lines('pq_extra'),open:true});inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
+function showTab(n){if(n==='passive')psInit();if(n==='payments'){if(!document.getElementById('pm_date').value)document.getElementById('pm_date').value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','komis','daydocs','gsfr','pssi']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -3441,6 +3545,17 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     target = service._gsfr_request(str(data.get("path", "")))
                     gsfr.open_doc(target)  # в Word (на 03 .docx по умолчанию открывает OpenOffice)
                     payload = {"ok": True}
+                elif path == "/api/pssi-list":  # «Запросы ПССИ»
+                    payload = service.pssi_list()
+                elif path == "/api/pssi-parse":
+                    payload = service.pssi_parse(str(data.get("path", "")))
+                elif path == "/api/pssi-check":
+                    payload = service.with_relogin(lambda: service.pssi_check(list(data.get("people") or [])))
+                elif path == "/api/pssi-answer":
+                    payload = service.pssi_answer(str(data.get("path", "")), [str(x) for x in data.get("names") or []],
+                                                  [str(x) for x in data.get("extra") or []], bool(data.get("open", True)))
+                elif path == "/api/pssi-open":
+                    payload = service.pssi_open(str(data.get("path", "")), str(data.get("file", "")))
                 elif path == "/api/topup-print":
                     payload = service.with_relogin(lambda: service.topup_print(
                         str(data.get("day", "")), list(data.get("positions") or []), str(data.get("kind", "")),
