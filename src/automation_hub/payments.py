@@ -1,8 +1,8 @@
-"""Вкладка «Проплаты»: исходящие клиринговые платежи ЗАО АКБ Толубай из журнала «Клиринг/гросс» с проверкой БИК.
+"""Вкладки «Проплаты» и «Гросс/исходящие»: исходящие платежи ЗАО АКБ Толубай из журнала «Клиринг/гросс» с проверкой БИК.
 
-Журнал берётся за день (все исполнители), оставляем офис «ЗАО АКБ Толубай», тип «Клиринг», вид «Исходящий».
+Журнал берётся за день (все исполнители), оставляем офис «ЗАО АКБ Толубай», тип «Клиринг» (или «Гросс»), вид «Исходящий».
 БИК банков из перечня (не принимают платежи или есть проблемы) подсвечиваются — печатать ли такую платёжку,
-решает человек. Перечень правит заказчик (payments-bik.json); по умолчанию — филиалы ОАО «Оптима Банк»."""
+решает человек. Перечень один на обе вкладки, правит заказчик (payments-bik.json); по умолчанию — филиалы ОАО «Оптима Банк»."""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,8 @@ OFFICE = "ЗАО АКБ Толубай"
 PAYMENT_TYPE = "Клиринг"
 DIRECTION = "Исходящий"  # DirectionType в журнале: «Исходящий платеж»
 STATUSES = ("создан", "подтвержд")  # показываем и печатаем только «Создан» и «Подтверждён»
+# «Гросс/исходящие» (заказчик 28.10.2026): всё как у клиринга, только тип «Гросс» и «Отправлен» тоже считается
+KINDS = {"clearing": (PAYMENT_TYPE, STATUSES), "gross": ("Гросс", STATUSES + ("отправлен",))}
 
 # Реквизиты ОАО «Оптима Банк» (rekvisit_optima_bank_soms.pdf, приложение №1): БИК → филиал.
 DEFAULT_BIKS = {
@@ -71,15 +73,18 @@ def save_biks(path: Path, text: str) -> dict[str, str]:
     return biks
 
 
-def outgoing_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Фильтры журнала: филиал ЗАО АКБ Толубай, тип Клиринг, вид Исходящие; порядок — от старых к новым.
+def outgoing(items: list[dict[str, Any]], kind: str = "clearing") -> list[dict[str, Any]]:
+    """Фильтры журнала: филиал ЗАО АКБ Толубай, тип Клиринг (или Гросс), вид Исходящие; порядок — от старых к новым.
 
     Порядок по PaymentID (растёт с каждой новой платёжкой): время OperationDate после отправки у всей пачки одно."""
+    if kind not in KINDS:
+        raise ValueError(f"Неизвестный вид платежей: {kind}")
+    payment_type, statuses = KINDS[kind]
     rows = [t for t in items
             if str(t.get("OfficeName") or "").strip() == OFFICE
-            and str(t.get("PaymentType") or "").strip() == PAYMENT_TYPE
+            and str(t.get("PaymentType") or "").strip() == payment_type
             and str(t.get("DirectionType") or "").strip().casefold().startswith(DIRECTION.casefold())
-            and str(t.get("OperationStatus") or "").strip().casefold().startswith(STATUSES)]
+            and str(t.get("OperationStatus") or "").strip().casefold().startswith(statuses)]
     return sorted(rows, key=lambda t: int(t.get("PaymentID") or 0))
 
 
@@ -125,27 +130,28 @@ def branch_clearing(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda t: int(t.get("PaymentID") or 0))
 
 
-def list_payments(client: Any, day_text: str, biks: dict[str, str]) -> dict[str, list[dict[str, Any]]]:
-    """Платёжки ГО (для печати) и филиалов (только проверка БИК и подтверждения) — из одного журнала."""
+def list_payments(client: Any, day_text: str, biks: dict[str, str], kind: str = "clearing") -> dict[str, list[dict[str, Any]]]:
+    """Платёжки ГО (для печати) и филиалов (только проверка БИК и подтверждения; у гросса — нет) — из одного журнала."""
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     items = client.list_clearing_gross(day)
     branches = []
-    for t in branch_clearing(items):
+    for t in branch_clearing(items) if kind == "clearing" else []:
         row = describe(t, biks)
         office = str(t.get("OfficeName") or "")
         row["office"] = "Бишкекский" if "бишкек" in office.casefold() else "Толубай-Запад" if "запад" in office.casefold() else office
         row["unconfirmed"] = row["status"].casefold().startswith("создан")
         branches.append(row)
-    return {"rows": [describe(t, biks) for t in outgoing_clearing(items)], "branches": branches}
+    return {"rows": [describe(t, biks) for t in outgoing(items, kind)], "branches": branches}
 
 
-def print_payments(client: Any, day_text: str, ids: list[int], printer: str, preview: Path | None = None) -> dict[str, Any]:
+def print_payments(client: Any, day_text: str, ids: list[int], printer: str, preview: Path | None = None,
+                   kind: str = "clearing") -> dict[str, Any]:
     """Печать выбранных платёжек от старых к новым: верхняя копия, по две на лист (как в «Выписках»);
     платёжки самого банка — целиком."""
     _worker("check", timeout=120)
     day = datetime.strptime(day_text, "%d.%m.%Y").date()
     wanted = {int(i) for i in ids}
-    rows = [t for t in outgoing_clearing(client.list_clearing_gross(day)) if int(t["PaymentID"]) in wanted]
+    rows = [t for t in outgoing(client.list_clearing_gross(day), kind) if int(t["PaymentID"]) in wanted]
     own = [t for t in rows if brings_own(t)]
     rows = [t for t in rows if not brings_own(t)]
     if not rows:
@@ -172,7 +178,7 @@ def print_payments(client: Any, day_text: str, ids: list[int], printer: str, pre
             raise ValueError("Печатные формы не получены: " + "; ".join(notes))
         job_file = work / "job.json"
         job_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
-        combined = work / f"Проплаты {day_text}.pdf"
+        combined = work / f"{'Гросс' if kind == 'gross' else 'Проплаты'} {day_text}.pdf"
         pages = _worker("compose", str(job_file), str(combined))
         if preview is not None:
             shutil.copyfile(combined, preview)
