@@ -392,16 +392,27 @@ def app_version() -> float:
 
 def auto_update(presence: "Presence") -> None:
     """На всех ПК: выложена новая версия — перезапуск сам, когда ничего не выполняется (решение заказчика 13.10.2026).
-    Новый процесс стартует через 3 с с --restarted; открытая страница перезагрузится сама (версия в ответе на ping)."""
+    Новый процесс стартует через 3 с с --restarted; открытая страница перезагрузится сама (версия в ответе на ping).
+    Ждёт дольше минуты — один раз пишет в app.log, чем занят (28.10.2026: 03 сам не перезапустился, причины не видно)."""
+    waiting, told = 0.0, False  # с какого времени новая версия ждёт; уже написали в app.log
     while True:
         time.sleep(20)
         try:
             # фон ПК подписи завис вне задания (17.10.2026: OU-RBO молчал с вечера, ожил только от перезапуска) — тоже перезапуск
             stalled = NBKR_ALIVE["sign"] and not NBKR_ALIVE["job"] and time.monotonic() - NBKR_ALIVE["t"] > NBKR_STALL
-            if presence.busy or NBKR_LOCK.locked() or NBF_LOCK.locked() or TOPUP_LATER or TOPUP_LATER_RUN.locked() or (not stalled and app_version() == presence.version):
+            if not stalled and app_version() == presence.version:
                 continue
         except OSError:
             continue  # сервер недоступен — попробуем позже
+        busy = [f"{j['route']} {j['elapsed']:.0f} с" for j in progress.snapshot()] if presence.busy else []
+        busy += [name for name, on in (("Нацбанк", NBKR_LOCK.locked()), ("Формы Нацбанка", NBF_LOCK.locked()),
+                                       ("пополнение после перехода дня", bool(TOPUP_LATER) or TOPUP_LATER_RUN.locked())) if on]
+        if presence.busy or busy:
+            waiting = waiting or time.monotonic()
+            if not told and time.monotonic() - waiting > 60:
+                told = True
+                print(f"--- новая версия ждёт: {', '.join(busy) or 'запрос'} {datetime.now():%d.%m.%Y %H:%M:%S} {COMPUTER}", flush=True)
+            continue
         print(f"--- {'фон ПК подписи завис' if stalled else 'новая версия'}, перезапуск {datetime.now():%d.%m.%Y %H:%M:%S} {COMPUTER}", flush=True)
         utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
         argv = [a for a in sys.argv if a not in ("--no-browser", "--restarted")]
