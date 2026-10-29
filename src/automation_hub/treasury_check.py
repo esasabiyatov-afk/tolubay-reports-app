@@ -97,15 +97,17 @@ INCOME_ACCOUNTS = ("1166060100016193", "1166060100016294", "1166060200000258", "
 EXPENSE_ACCOUNTS = ("1168010300000168", "1168010400000195", "1168010300000673")
 
 
-RUB_ACCOUNT = "1166060200000258"  # решение заказчика 14.10.2026: рублёвые комиссии — только проводки с корреспондентом RUB_CORR
-RUB_CORR = "1161151900000534"
+OBNAL_ACCOUNT = "1166060200000258"  # комиссия за обналичивание: только валютная (все валюты, кроме сома)
+# 14.10.2026 брали только корреспондент 1161151900000534 (рубли); заказчик 28.10.2026: «все кроме сома, по балансовым
+# группам» — комиссия в валюте идёт через позицию 11519 (рубли …0534, доллары …0231 и т.д.), в сомах — прямо с р/с клиента
+OBNAL_CORR_GROUP = "11519"
 
 
 def statement_turnover(statement_xls: Path, account: str = "") -> float:
-    """Обороты за период из выписки по счёту. Для RUB_ACCOUNT берём только проводки с корреспондентом RUB_CORR
-    (в нац. валюте: кредит минус дебет), у остальных счетов — «Итого оборотов за период»."""
+    """Обороты за период из выписки по счёту. Для OBNAL_ACCOUNT берём только проводки, где корреспондент — счёт
+    бал. группы OBNAL_CORR_GROUP (в нац. валюте: кредит минус дебет), у остальных счетов — «Итого оборотов за период»."""
     sheet = xlrd.open_workbook(str(statement_xls)).sheet_by_index(0)
-    if account == RUB_ACCOUNT:
+    if account == OBNAL_ACCOUNT:
         corr = deb = cred = None
         total = 0.0
         for i in range(sheet.nrows):
@@ -114,7 +116,7 @@ def statement_turnover(statement_xls: Path, account: str = "") -> float:
                 corr = row.index("Корреспондент")
                 nat = [j for j, x in enumerate(row) if x == "В нац. валюте"]
                 deb, cred = nat[0], nat[1]
-            elif corr is not None and row[corr] == RUB_CORR:
+            elif corr is not None and re.fullmatch(r"\d{3}" + OBNAL_CORR_GROUP + r"\d{8}", row[corr]):  # счёт: 116 + группа + 8 цифр
                 total += _num(row[cred]) - _num(row[deb])
         return total
     total = 0.0
