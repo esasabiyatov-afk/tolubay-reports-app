@@ -10,8 +10,9 @@
   «Пополнение филиалов»; мемориальный ордер скрыт), STOP.bat. .bat — только латиница (кириллица ломает cmd).
 - `powershell -ExecutionPolicy Bypass -File tools\deploy.ps1` → `R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive`
   (robocopy /E без удаления; .env, *settings*.json, *templates*.json, app.log, passive-work, passive-test,
-  ready-reports не трогает). Код ≥8 — файл занят (приложение открыто) → попросить закрыть. После выкладки приложения
-  перезапускаются сами (auto_update, см. «Общее поведение»).
+  ready-reports не трогает). Код ≥8 — файл занят: никого не просить закрыть (правило в CLAUDE.md) — найти файл,
+  перезапустить приложение самому (restart_app.ps1) и повторить. После выкладки приложения перезапускаются сами
+  (auto_update, см. «Общее поведение»).
 - GitHub-релиз (по просьбе): ветка `release-passive` (содержимое release\Tolubay-Passive, через git worktree +
   robocopy /MIR /XD .git /XF .git), тег `vX.Y-passive`, страница релиза — через Chrome (releases/new?tag=...).
   Последний: v1.4-passive.
