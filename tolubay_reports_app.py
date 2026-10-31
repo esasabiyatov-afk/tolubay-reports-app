@@ -417,8 +417,13 @@ def auto_update(presence: "Presence") -> None:
         utf8 = ["-X", "utf8"] if sys.flags.utf8_mode else []
         argv = [a for a in sys.argv if a not in ("--no-browser", "--restarted")]
         args = " ".join(f'"{a}"' for a in [sys.executable, *utf8, *argv] if a)
-        subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & start "" {args} --no-browser --restarted',
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            subprocess.Popen(f'cmd /c ping -n 4 127.0.0.1 >nul & start "" {args} --no-browser --restarted',
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as exc:  # 31.10.2026 OPO_04: WinError 5 — фон умирал, ПК оставался на старой версии; ждём и снова
+            print(f"--- перезапуск не удался ({exc}), повтор через минуту {COMPUTER}", flush=True)
+            time.sleep(40)
+            continue
         os._exit(0)
 
 
