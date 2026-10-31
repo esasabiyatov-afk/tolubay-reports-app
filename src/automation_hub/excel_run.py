@@ -60,6 +60,58 @@ def close_dialogs(pids: set[int]) -> list[str]:
     return closed
 
 
+ACTIVATION_TITLES = ("Мастер активации Microsoft Office", "Microsoft Office Activation Wizard")
+BM_CLICK = 0x00F5
+WM_COMMAND = 0x0111
+
+
+def _close_button(hwnd: int) -> int:
+    """Кнопка «Закрыть» внутри окна (0 — нет такой)."""
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(child, _):
+        cls = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(child, cls, 256)
+        text = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(child, text, 256)
+        if "button" in cls.value.lower() and text.value.replace("&", "").strip() in ("Закрыть", "Close"):
+            found.append(child)
+        return True
+
+    user32.EnumChildWindows(hwnd, each, 0)
+    return found[0] if found else 0
+
+
+def watch_activation(log=print) -> None:
+    """Фон на всё время работы приложения: окно «Мастер активации Microsoft Office» (неактивированный Office 2013,
+    выскакивает при открытии Word/Excel — и наших отчётов, и любых файлов) закрываем кнопкой «Закрыть», как человек
+    (заказчик 31.10.2026: «во многих компах это проблема»). Активацию это не меняет — только убирает окно."""
+    user32 = ctypes.windll.user32
+    done: set[int] = set()
+    while True:
+        time.sleep(1.5)
+        try:
+            for hwnd, _pid, _cls, title in _windows():
+                if title not in ACTIVATION_TITLES:
+                    continue
+                button = _close_button(hwnd)
+                if button:  # нажатие кнопки = WM_COMMAND окну с её номером (BM_CLICK не срабатывает в неактивном окне)
+                    ctrl = user32.GetDlgCtrlID(button)
+                    if ctrl:
+                        user32.PostMessageW(hwnd, WM_COMMAND, ctrl & 0xFFFF, button)  # старшее слово 0 = BN_CLICKED
+                    else:
+                        user32.PostMessageW(button, BM_CLICK, 0, 0)
+                else:
+                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                if hwnd not in done:
+                    done.add(hwnd)
+                    log(f"закрыл окно «{title}» ({'кнопка Закрыть' if button else 'WM_CLOSE'})")
+        except Exception:  # noqa: BLE001 — фон не должен падать
+            pass
+
+
 def run_excel(args: list[str], timeout: float | None) -> tuple[subprocess.CompletedProcess, list[str]]:
     """powershell.exe -File <скрипт> ...: результат и заголовки закрытых окон Office. Не уложился в timeout —
     снимаем только запущенный нами Excel и бросаем subprocess.TimeoutExpired."""

@@ -26,7 +26,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, commissions, gsfr, payments, payments_book, progress, pssi  # noqa: E402
+from automation_hub import branch_topup, commissions, excel_run, gsfr, payments, payments_book, progress, pssi  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -3688,6 +3688,9 @@ def main() -> None:
                                               "only" if args.nb_forms_only else args.nb_forms)
     threading.Thread(target=presence.watch, args=(server,), daemon=True).start()
     threading.Thread(target=nbkr_worker, args=(presence,), daemon=True).start()  # на ПК подписи — задания Нацбанка
+    if os.name == "nt":  # окно «Мастер активации Microsoft Office» — закрываем сами
+        threading.Thread(target=excel_run.watch_activation, args=(lambda m: print(f"{datetime.now():%d.%m.%Y %H:%M:%S} {m} {COMPUTER}"),),
+                         daemon=True).start()
     if not args.nb_forms_only:  # «После перехода дня» — только у основного приложения (у «Форм Нацбанка» свой порт)
         MN_AUTO.enabled = True
         threading.Thread(target=MN_AUTO.worker, args=(service, presence, url), daemon=True).start()
