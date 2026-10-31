@@ -222,8 +222,18 @@ function FileHtml($path) {
     $save = "<a class=`"save`" href=`"http://save/$i`">сохранить к себе…</a>"
     if (@('.png', '.jpg', '.jpeg', '.gif', '.bmp') -contains $ext -and (Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length -lt 8MB) {
         $mime = if ($ext -eq '.png') { 'image/png' } elseif ($ext -eq '.gif') { 'image/gif' } elseif ($ext -eq '.bmp') { 'image/bmp' } else { 'image/jpeg' }
-        $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
-        return "<div class=`"file`"><a href=`"http://open/$i`" title=`"$name — открыть целиком`"><img src=`"data:$mime;base64,$b64`"></a>$save</div>"
+        # картинку ещё дописывают/копируют (файл занят) — пара повторов, иначе просто ссылка, без окна ошибки
+        $bytes = $null
+        for ($try = 0; $try -lt 5 -and -not $bytes; $try++) {
+            try {
+                $fs = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                try { $ms = New-Object IO.MemoryStream; $fs.CopyTo($ms); $bytes = $ms.ToArray() } finally { $fs.Dispose() }
+            } catch { $bytes = $null; Start-Sleep -Milliseconds 400 }
+        }
+        if ($bytes) {
+            $b64 = [Convert]::ToBase64String($bytes)
+            return "<div class=`"file`"><a href=`"http://open/$i`" title=`"$name — открыть целиком`"><img src=`"data:$mime;base64,$b64`"></a>$save</div>"
+        }
     }
     return "<div class=`"file`">&#128206; <a href=`"http://open/$i`">$name</a>$save</div>"
 }
