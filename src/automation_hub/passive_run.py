@@ -269,12 +269,13 @@ def run_passive(
     data["requests"] = top_requests(blocks["incoming"], rules["requests_top"], rules.get("requests_exclude", []))  # клиент снимет завтра
     cash_in, cash_out = cash_lines(cash_in_xls, rules), cash_lines(cash_out_xls, rules)
     rko_names = [person["name"] for person in settings["rko"]]
-    # назначение без «Пополнение счета …» — название клиента берём по номеру счёта (как поиск клиента в АБС)
-    unnamed = list(dict.fromkeys(line["account"] for line in cash_in + cash_out if not line["named"] and line["employee"] in rko_names))
-    if unnamed:
-        owners = dict(zip(unnamed, client.parallel([lambda c, a=a: c.account_owner(a) for a in unnamed])))
+    # 31.10.2026 заказчик: название — всегда владелец счёта (как поиск клиента в АБС), не из назначения;
+    # назначение — только если АБС владельца не нашла
+    accounts = list(dict.fromkeys(line["account"] for line in cash_in + cash_out if line["employee"] in rko_names))
+    if accounts:
+        owners = dict(zip(accounts, client.parallel([lambda c, a=a: c.account_owner(a) for a in accounts])))
         for line in cash_in + cash_out:
-            if not line["named"] and owners.get(line["account"]):
+            if owners.get(line["account"]):
                 line["name"] = owners[line["account"]][1]
     data["cash_in"], data["cash_out"] = cash_block(cash_in, rko_names, rules), cash_block(cash_out, rko_names, rules)
     rko = rko_counts(items, cash_in + cash_out, rko_names, rules)

@@ -238,11 +238,8 @@ def cash_lines(path: str, rules: dict[str, Any] | None = None) -> list[dict[str,
         if any(str(value).startswith("Сотрудник:") for value in row):
             employee = next(str(v) for v in row if v and not str(v).startswith("Сотрудник")).strip()
         elif employee and str(row[2]).strip() in rules["client_groups"] and isinstance(row[3], float):
-            comment = " ".join(str(row[4]).split())
-            lines.append({"name": _client_name(comment), "amount": row[3], "employee": employee, "group": str(row[2]).strip(),
-                          "account": str(row[1]).strip(),
-                          # 31.10.2026: в назначении бывает текст платежа без клиента («За оборудование … по договору …»)
-                          "named": comment.startswith(("Пополнение счета", "Выдача со счета"))})
+            lines.append({"name": _client_name(row[4]), "amount": row[3], "employee": employee, "group": str(row[2]).strip(),
+                          "account": str(row[1]).strip()})  # по счёту passive_run подставит владельца
     return lines
 
 
