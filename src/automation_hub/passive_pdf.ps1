@@ -46,7 +46,7 @@ try {
 } finally {
     # Неактивированный Office (27.10.2026, OPO_04): Excel рвёт связь, Close падает и прячет настоящую ошибку
     try { if ($null -ne $workbook) { $workbook.Close($false) } } catch { }
-    try { if ($null -ne $excel) { $excel.Quit() } } catch { }
+    if ($null -ne $excel) { foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } } }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }

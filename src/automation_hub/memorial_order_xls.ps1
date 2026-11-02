@@ -149,8 +149,9 @@ try {
         $workbook.PrintOut()
     }
 } finally {
-    if ($null -ne $workbook) { $workbook.Close($false) }
-    if ($null -ne $excel) { $excel.Quit() }
+    try { if ($null -ne $workbook) { $workbook.Close($false) } } catch { }
+    # Excel занят окном активации Office (0x800AC472) — ждём, ордер уже сохранён
+    if ($null -ne $excel) { foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } } }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }

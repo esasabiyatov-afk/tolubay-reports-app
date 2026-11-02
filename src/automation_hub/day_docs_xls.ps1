@@ -337,13 +337,15 @@ try {
         } catch {
             $info = @{ src = $item.src; ok = $false; error = $_.Exception.Message + " (строка " + $_.InvocationInfo.ScriptLineNumber + ")" }
         } finally {
-            if ($null -ne $book) { $book.Close($false) }
+            try { if ($null -ne $book) { $book.Close($false) } } catch { }
         }
         $info.id = $item.id
         'JSON ' + (ConvertTo-Json $info -Compress)
     }
 } finally {
-    if ($null -ne $excel) { $excel.Quit() }
+    # 02.11.2026 (03): «Исключение при вызове Quit … 0x800AC472» — Excel занят окном (активация Office), а отчёты уже
+    # готовы; ждём, пока окно закроется, и не считаем это ошибкой
+    if ($null -ne $excel) { foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } } }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }

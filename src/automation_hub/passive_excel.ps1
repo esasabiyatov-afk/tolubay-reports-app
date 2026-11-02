@@ -53,9 +53,10 @@ try {
     Write-Output "OK $($ws.Name)"
 }
 finally {
-    if ($null -ne $wb) { $wb.Close($false) }
+    try { if ($null -ne $wb) { $wb.Close($false) } } catch { }
     if ($null -ne $excel) {
-        $excel.Quit()
+        # Excel занят окном активации Office (0x800AC472) — ждём, книга уже сохранена
+        foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } }
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
     }
     [GC]::Collect()
