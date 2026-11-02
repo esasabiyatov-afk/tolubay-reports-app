@@ -164,7 +164,7 @@ def read_texts(paths: list[Path]) -> dict[str, list[str]]:
     return out
 
 
-LAT2CYR = str.maketrans("AaBCcEeHKMOoPpTXxy", "АаВСсЕеНКМОоРрТХху")
+LAT2CYR = str.maketrans("AaBCcEeHKMOoPpTXxyY", "АаВСсЕеНКМОоРрТХхуУ")
 CYR = "А-Яа-яЁёӨөҮүҢң"
 
 
@@ -176,6 +176,16 @@ def clean(text: str) -> str:
     text = re.sub(r"(?<![А-ЯЁA-Za-zа-яё])(?:[А-ЯЁ] ){3,}[А-ЯЁ](?![А-ЯЁA-Za-zа-яё])", lambda m: m.group(0).replace(" ", ""), text)
     # инициалы латиницей после русской фамилии: «Юсупову P.P.» → «Р.Р.»
     text = re.sub(rf"(?<=[{CYR}] )((?:[ABCEHKMOPTX]\.\s?){{1,2}})", lambda m: m.group(1).translate(LAT2CYR), text)
+    # «судья о п р е д е л и л :», «Постановил:» (1550/2026) — заголовок решения как «ОПРЕДЕЛИЛ»
+    text = re.sub(r"(?<![А-Яа-яЁё])(?:[а-яё] ){4,}[а-яё](?![А-Яа-яЁё])", lambda m: m.group(0).replace(" ", ""), text)
+    text = re.sub(r"(?<![А-Яа-яЁё])(определил|постановил|установил|Определил|Постановил|Установил)(?=\s*:)",
+                  lambda m: m.group(1).upper(), text)
+    # «САФА'РОВа» — апостроф внутри слова от OCR; «AKMATOB НУРГАЗЫ» — фамилия латиницей перед русскими заглавными
+    text = re.sub(rf"(?<=[{CYR}])['’`](?=[{CYR}])", "", text)
+    text = re.sub(r"(?<![A-Za-z])[ABCEHKMOPTXY]{3,}(?= [А-ЯЁ]{3,})", lambda m: m.group(0).translate(LAT2CYR), text)
+    # длинные списки ПССИ (1560/2026): «с ТУЙГУНОВа РУСЛАНа МЫЙМАНБАЕВИЧа» — заглавные с окончанием строчными → «Туйгунова»
+    text = re.sub(rf"(?<![{CYR}A-Za-z])([А-ЯЁӨҮҢ])([А-ЯЁӨҮҢ]+[а-яёөүң]{{1,3}})(?![{CYR}A-Za-z])",
+                  lambda m: m.group(1) + m.group(2).lower(), text)
     return re.sub(rf"[A-Za-z{CYR}]+", lambda m: m.group(0).translate(LAT2CYR)
                   if re.search(rf"[{CYR}]", m.group(0)) and re.search(r"[A-Za-z]", m.group(0)) else m.group(0), text)
 
@@ -256,7 +266,7 @@ NOT_NAME = re.compile(
     r"гнс|угнс|при|по|на|от|для|ул|мкр|кв|дом|тел|факс|исх|вх|пр|село|айыл|ак|кроме|также|однако|таким|всего|итого|"
     r"акт|лист|долг|дело|счет|счета|счёт|арест|ареста|ош|талас|баткен|нарын|чуй|кара|срок|ушул|верно|настоящее|"
     r"определил|установил|постановил|копия|адрес|улица|проспект|приложение|основание|исполнению|сведению|"
-    r"кыргызской|республики|жогорку|кеңеш|кенеш|уюм|оон|ссi|мфк|мфо|оф|ао|тоо|кх|чп|ооо|г|гр|им|ли|менен|кол)$)",
+    r"кыргызской|республики|жогорку|кеңеш|кенеш|уюм|оон|ссi|мфк|мфо|оф|ао|тоо|кх|чп|ооо|г|гр|им|ли|менен|кол|инн|пин)$)",
     re.I)
 ANCHOR = re.compile(r"(принадлежащ\w*|должник\w*|ответчик\w*|в\s+отношении|взыскани\w*\s+с|взыскать\s+с|с\s+должник\w*|"
                     r"на\s+имя|гражданин\w*|гражданк\w*|сч[её]т\w*|средств\w*|имуществ\w*|туулган|ИП|предпринимател\w*|"
@@ -273,6 +283,8 @@ DOB_AFTER = re.compile(rf"{LEAD}(?:\d{{1,2}}[\s.,/\-]+(?:\d{{1,2}}|{MONTH_RE})[\
 DOB_ANY = re.compile(rf"(\d{{1,2}})[\s.,/\-]+(\d{{1,2}}|{MONTH_RE})[\s.,/\-]+(\d{{4}})", re.I)
 INN_AFTER = re.compile(LEAD + r"(?:[а-яё]+\s+|\d{1,2}\s+){0,2}(?:ИНН|ПИН|инн|пин|И\.Н\.Н\.?|ИНН/ПИН)\s*[:№.\-]?\s*(\d[\d\s]{11,16}\d)")
 TIESH = re.compile(r"^(?:\S+\s+){0,1}тиешел", re.I)
+# ПИН сразу после имени без слова «ПИН»: «…с Мамбеталиева Асана Сейталиевича, 21606196110027.» (1560/2026)
+INN_BARE = re.compile(r"^[\s,;:]*([12]\d{13})(?!\d)")
 
 
 def _norm(w: str) -> str:
@@ -349,7 +361,7 @@ def _anchored(text: str, start: int, end: int) -> tuple[bool, str]:
         # «представителя ответчика Лукьяновой М.В.» — представитель, не должник
         if ok and re.search(r"(?:представител|адвокат)\w*\s+$", before[:last_pos.start()], re.I):
             ok = False
-    if not ok and (DOB_AFTER.search(after) or INN_AFTER.search(after) or TIESH.search(after)):
+    if not ok and (DOB_AFTER.search(after) or INN_AFTER.search(after) or INN_BARE.search(after) or TIESH.search(after)):
         ok = not (neg and len(re.findall(r"\S+", before[neg[-1].end():])) <= 2)
     # «Судья … Назирдинова Ч.Ж., рассмотрев…» — судья/исполнитель; «по иску ИП Кычановой А.И. к ОсОО…» — истец
     if ok and re.match(r"[\s,.]*(?:рассмотрев|изучив)|[\s,]*к\s+(?:ОсОО|ОАО|ЗАО|ОО|ООО|ИП\b|[А-ЯЁ][а-яё]+\w*\s+[А-ЯЁ])", after):
@@ -461,7 +473,10 @@ def find_people(text: str) -> list[dict[str, Any]]:
                 m = re.match(r"[\s,.]*(\d{1,2}\.\d{1,2}\.\d{4})(?![\d.]*\s*(?:года?|г\.)\s*(?:№|за|вынес|выдан))", after)
                 b = _dob(m.group(1)) if m else ""
                 item["birth"] = b if b and int(b[6:]) <= date.today().year - 18 else ""
-            m = INN_AFTER.search(after)
+            m = INN_AFTER.search(after) or INN_BARE.search(after)
+            if not m:  # «…, 26 июля 1996 года рождения, ПИН 12607199600149» — ПИН после даты рождения
+                d = DOB_AFTER.search(after)
+                m = d and INN_AFTER.search(text[end + d.end():end + d.end() + 50])
             item["inn"] = re.sub(r"\D", "", m.group(1)) if m and len(re.sub(r"\D", "", m.group(1))) == 14 else ""
             item["birth"] = item["birth"] or birth_from_inn(item["inn"])
             item.update(case=case, pos=start, end=end)
@@ -475,16 +490,20 @@ def find_people(text: str) -> list[dict[str, Any]]:
 
 ORG = re.compile(r"(Обществ\w*\s+с\s+ограниченной\s+ответственностью|Открыт\w*\s+акционерн\w*\s+обществ\w*|"
                  r"Закрыт\w*\s+акционерн\w*\s+обществ\w*|Общественн\w*\s+объединени\w*|Обществ\w*\s+с\s+дополнительной\s+"
-                 r"ответственностью|Крестьянск\w*\s+(?:фермерск\w*\s+)?хозяйств\w*|ОсОО|ОАО|ЗАО|ООО|ОДО|ОО|КХ|ЧП)\s*"
-                 r"[«\"“„”']+\s*([^«»\"“”„]{2,60}?)\s*[»\"”“']")
-ORG_SHORT = (("обществ", "ОсОО"), ("открыт", "ОАО"), ("закрыт", "ЗАО"), ("общественн", "ОО"), ("крестьянск", "КХ"))
+                 r"ответственностью|Крестьянск\w*\s+(?:фермерск\w*\s+)?хозяйств\w*|Товариществ\w*\s+с\s+ограниченной\s+"
+                 r"ответственностью|Государственн\w*\s+предприяти\w*|ОсОО|ОАО|ЗАО|ООО|ОДО|ОО|КХ|ЧП|ТОО|ГП)\s*"
+                 # «ОсОО Строительная компания "Олимп"» (1562/2026) — до трёх слов перед кавычкой
+                 rf"((?:[{CYR}][а-яё]+\s+){{0,3}}?)[«\"“„”']+\s*([^«»\"“”„]{{2,60}}?)\s*[»\"”“']")
+ORG_SHORT = (("обществ", "ОсОО"), ("открыт", "ОАО"), ("закрыт", "ЗАО"), ("общественн", "ОО"), ("крестьянск", "КХ"),
+             ("товариществ", "ТОО"), ("государствен", "ГП"))
 
 
 def find_orgs(text: str) -> list[dict[str, Any]]:
     out = []
     for m in ORG.finditer(text):
-        name = " ".join(m.group(2).split()).strip(" ,.")
-        if not name or re.search(r"(?i)банк|bank|толубай|финанс|кредит|микро|страхов|ломбард", name):
+        name = " ".join(m.group(3).split()).strip(" ,.")
+        gap = " ".join(m.group(2).split())
+        if not name or re.search(r"(?i)банк|bank|толубай|финанс|кредит|микро|страхов|ломбард", gap + " " + name):
             continue
         ok, _ = _anchored(text, m.start(), m.end())
         if not ok:
@@ -493,7 +512,7 @@ def find_orgs(text: str) -> list[dict[str, Any]]:
         short = next((s for k, s in ORG_SHORT if form.lower().startswith(k)), form)
         after = text[m.end():m.end() + 70]
         inn = INN_AFTER.search(after)
-        out.append({"form": "org", "parts": [f"{short} «{name}»"], "case": "", "birth": "",
+        out.append({"form": "org", "parts": [f"{short} {gap + ' ' if gap else ''}«{name}»"], "case": "", "birth": "",
                     "inn": re.sub(r"\D", "", inn.group(1)) if inn and len(re.sub(r"\D", "", inn.group(1))) == 14 else "",
                     "pos": m.start(), "end": m.end()})
     return out
@@ -620,17 +639,17 @@ def person_key(name: str) -> tuple[str, str]:
     words = [w for w in re.split(r"[\s.]+", name) if w and _norm(w) not in PARTICLES]
     if not words:
         return "", ""
-    if re.match(r"^(ОсОО|ОАО|ЗАО|ООО|ОО|КХ|ЧП|ОДО)\b", name):
+    if re.match(r"^(ОсОО|ОАО|ЗАО|ООО|ОО|КХ|ЧП|ОДО|ТОО|ГП)\b", name):
         return _norm(re.sub(r"[«»\"]", "", name)), ""
     return _norm(words[0])[:5], _norm(words[1])[:3] if len(words) > 1 else ""
 
 
 # --- разбор партии ------------------------------------------------------------------------------------------------
 
-RANK = {"fio": 3, "kg": 3, "uz": 3, "org": 3, "two": 2, "init": 1}
+RANK = {"fio": 3, "kg": 3, "uz": 3, "org": 3, "two": 2, "init": 1, "inn": 0}
 
 
-ORG_NAME = re.compile(r"^(ОсОО|ОАО|ЗАО|ООО|ОО|КХ|ЧП|ОДО)\b")
+ORG_NAME = re.compile(r"^(ОсОО|ОАО|ЗАО|ООО|ОО|КХ|ЧП|ОДО|ТОО|ГП)\b")
 
 
 def _close(a: str, b: str, limit: int = 1) -> bool:
@@ -653,7 +672,8 @@ def _words(name: str) -> list[str]:
 
 
 def _org_core(name: str) -> str:
-    return re.sub(r"[^а-яa-z0-9]", "", _norm(ORG_NAME.sub("", name)))
+    q = re.search(r"«(.+)»", name)  # «ОсОО Строительная компания «Олимп»» = «ОсОО Строительная фирма «Олимп»»
+    return re.sub(r"[^а-яa-z0-9]", "", _norm(q.group(1) if q else ORG_NAME.sub("", name)))
 
 
 def same_person(a: dict[str, Any], b: dict[str, Any], loose: bool = False) -> bool:
@@ -695,6 +715,11 @@ def _join(rows: list[dict[str, Any]], row: dict[str, Any], loose: bool = False) 
                 r.update(name=row["name"], form=row["form"])
             r["birth"] = r["birth"] or row["birth"]
             r["inn"] = r["inn"] or row["inn"]
+            if "_names" in r and row is not r:  # разбор письма: какие написания ФИО встречались и сколько раз
+                r["_ends"] += row.get("_ends", [])
+                for nm, (rank, w) in row.get("_names", {}).items():
+                    r["_names"][nm] = [rank, r["_names"].get(nm, [rank, 0])[1] + w]
+                row["_names"] = {}
             for s in row.get("sources") or []:
                 if not any(x["letter"] == s["letter"] and x["page"] == s["page"] for x in r["sources"]):
                     r["sources"].append(s)
@@ -739,7 +764,10 @@ def _in_part(row: dict[str, Any], item: dict[str, Any], res_text: str) -> bool:
     """Фамилия (как в тексте, первые 5 букв) или название фирмы есть в резолютивной части. Первую букву OCR портит
     («29.0сукеевой») — тогда ищем буквы со 2-й по 6-ю. Короткие («Хэ», «Ли») — считаем, что есть."""
     w = _org_core(row["name"]) if item["form"] == "org" else _norm(item["parts"][0].split()[0])
-    return len(w) < 3 or w[:5] in res_text or len(w) >= 6 and w[1:6] in res_text
+    if len(w) < 3 or w[:5] in res_text or len(w) >= 6 and w[1:6] in res_text:
+        return True
+    # фамилию в части OCR съел, имя и отчество остались: «fea ДАНИЯРа САРЛЫКОВИЧа» (1560/2026)
+    return item["form"] == "fio" and f" {_norm(item['parts'][1])} {_norm(item['parts'][2])}" in res_text
 
 
 def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
@@ -753,25 +781,111 @@ def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
         parts = resolve_parts(d["text"])
         res_text = _norm(" ".join(d["text"][a:b] for a, b in parts))
         res_text += " " + re.sub(r"[^а-яa-z0-9]", "", res_text)  # для фирм — без пробелов и кавычек
+        src = lambda pos, end, check="": {"letter": letter_no(name), "file": name, "page": _page_of(d, pos),
+                                           "kind": d["kind"], "check": check,
+                                           "snippet": d["text"][max(0, pos - 100):end + 100]}
         rows = []
         for item in find_people(d["text"]):
-            row = {"name": nominative(item), "form": item["form"], "birth": item.get("birth") or "",
-                   "inn": item.get("inn") or "", "sources": [{
-                       "letter": letter_no(name), "file": name, "page": _page_of(d, item["pos"]), "kind": d["kind"],
-                       "snippet": d["text"][max(0, item["pos"] - 100):item["end"] + 100]}]}
+            # само упоминание стоит в резолютивной части — его ФИО, дата и ИНН главнее (заказчик 02.11.2026)
+            inside = any(a <= item["pos"] < b for a, b in parts)
+            nm = nominative(item)
+            row = {"name": nm, "form": item["form"], "birth": item.get("birth") or "", "inn": item.get("inn") or "",
+                   "sources": [src(item["pos"], item["end"])], "_ends": [item["end"]],
+                   "_names": {nm: [RANK[item["form"]], 1.5 if inside else 1.0]}}
             if person_key(row["name"])[0]:
-                rows.append((bool(parts) and _in_part(row, item, res_text), row))
-        in_res = any(res for res, _ in rows)
-        named = [r for res, r in rows if res]
+                rows.append((bool(parts) and _in_part(row, item, res_text), inside, row))
+        in_res = any(res for res, _, _ in rows)
+        named = [r for res, _, r in rows if res]
         local: list[dict[str, Any]] = []
-        for res, row in rows:
+        for res, _, row in sorted(rows, key=lambda x: not x[1]):
             # то же лицо, но в части OCR исказил фамилию («Жалаловой» вместо «Жапаловой», 1554) — тоже берём
             if res or not in_res or any(same_person(r, row, True) for r in named):
+                if parts and not in_res:  # решение есть, а лица в нём не нашёл — взяли из всего текста
+                    row["sources"][0]["check"] = "в решении никого не нашёл — взято из всего текста"
                 _join(local, row, loose=True)
+        # ПИН/ИНН должника есть, а ФИО OCR разорвал («…с Краснобородкина 21910198701453») — строка для ручной проверки
+        lost = bad = 0
+        for a, b in parts or [(0, len(d["text"]))]:
+            for m in re.finditer(r"(?<!\d)([12]\d{13})(?!\d)", d["text"][a:b]):
+                inn, pos = m.group(1), a + m.start()
+                birth = birth_from_inn(inn)
+                if not birth or any(r["inn"] == inn for r in local) or not _adult(birth):
+                    continue
+                before = d["text"][max(0, pos - 80):pos]
+                if re.search(r"(?i)истц|истец|взыскател|представител|судь|в\s+пользу|секретар", before) or not re.search(
+                        r"(?i)пин|инн|взыскани|должник|рождени|г\.\s*р|с\s+\S+\s*$", before):
+                    continue
+                # ПИН в решении, а ФИО — выше, в «УСТАНОВИЛ» (в решении строку порвал OCR) — берём то лицо
+                other = next((r for _, _, r in rows if r["inn"] == inn), None)
+                if other:
+                    _join(local, other, loose=True)
+                    continue
+                # «Асановой Арууке Толобековне, 26 июля 1996 года рождения, ПИН …» — ПИН к лицу прямо перед ним (тот же
+                # пол), иначе к единственному лицу с той же датой рождения
+                near = [(e, r) for r in local if not r["inn"] and r["form"] != "org" for e in r["_ends"]
+                        if pos - 120 <= e < pos and _gender(r["name"]) in ("", "f" if inn[0] == "1" else "m")]
+                same = [r for r in local if not r["inn"] and r["birth"] == birth and r["form"] != "org"]
+                hit = max(near, key=lambda x: x[0])[1] if near else same[0] if len(same) == 1 else None
+                if hit is not None:
+                    hit["inn"] = inn
+                    if hit["birth"] and hit["birth"] != birth:
+                        hit["sources"][0]["check"] = f"дата рождения {hit['birth']}, а по ПИН {birth} — проверьте"
+                        bad += 1
+                    hit["birth"] = hit["birth"] or birth
+                    continue
+                lost += 1
+                local.append({"name": "", "form": "inn", "birth": birth, "inn": inn, "_ends": [], "_names": {},
+                              "sources": [src(pos, pos + 14, "ФИО не распознано — есть только ПИН")]})
+        for r in local:
+            # ФИО — как чаще написано в документе (OCR портит по-разному), при равенстве — как в решении
+            if r["_names"]:
+                r["name"] = max(r["_names"].items(), key=lambda x: (x[1][0], x[1][1]))[0]
+            del r["_ends"], r["_names"]
+            pb = birth_from_inn(r["inn"])
+            if pb and r["birth"] and pb != r["birth"] and not r["sources"][0]["check"]:
+                r["sources"][0]["check"] = f"дата рождения {r['birth']}, а по ПИН {pb} — проверьте"
+                bad += 1
+        d["people"], d["lost"], d["bad"], d["res"] = len(local), lost, bad, bool(parts)
+        d["fallback"] = bool(parts) and not in_res
         people += local
     return {"file": name, "no": letter_no(name), "pages": len(pages),
-            "docs": [{"page": d["page"], "pages": len(d["pages"]), "title": d["title"], "kind": d["kind"]} for d in docs],
+            "docs": [{"page": d["page"], "pages": len(d["pages"]), "title": d["title"], "kind": d["kind"],
+                      "people": d["people"], "lost": d["lost"], "status": doc_status(d)} for d in docs],
             "people": people}
+
+
+COVER = re.compile(r"(?i)направля\w*|к\s+исполнению|reception|сопроводительн|приложени\w*\s*:")
+
+
+def doc_status(d: dict[str, Any]) -> str:
+    """Что показать человеку по документу: «лиц 3» / ручная проверка. Должник должен быть в решении («ОПРЕДЕЛИЛ»,
+    «ПОСТАНОВИЛ»); никого не нашли — «не определён (ручная проверка)» (заказчик 02.11.2026). Пустой лист-штамп или
+    сопроводительное — без проверки."""
+    n, lost = d["people"], d["lost"]
+    if not n:
+        if not d["res"] and COVER.search(d["text"]) and d["kind"] == "письмо":
+            return "сопроводительное, лиц нет"
+        return "лиц: не определён (ручная проверка)"
+    s = f"лиц {n}"
+    if lost:
+        s += f", из них {lost} — только ПИН, ФИО не распознано (ручная проверка)"
+    if d["bad"]:
+        s += f", у {d['bad']} дата рождения и ПИН разные (ручная проверка)"
+    if d["fallback"]:
+        s += " — в решении никого не нашёл, взято из всего текста (ручная проверка)"
+    elif not d["res"]:
+        s += " (решение не выделено — по всему тексту)"
+    return s
+
+
+def _gender(name: str) -> str:
+    """Пол по отчеству / «уулу», «кызы»: 'm', 'f' или '' (не понять)."""
+    n = _norm(name)
+    if re.search(r"(вна|чна)$|\bкызы\b", n):
+        return "f"
+    if re.search(r"(вич|ич)$|\bуулу\b", n):
+        return "m"
+    return ""
 
 
 def merge_people(parsed: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -784,6 +898,10 @@ def merge_people(parsed: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for row in out:
         row["kind"] = "юр" if row["form"] == "org" else "физ"
         row["lift_only"] = all(s["kind"] == "снятие ареста" for s in row["sources"])
+        # ручная проверка — если ни в одном документе лицо не нашлось нормально (в решении, с ФИО)
+        row["check"] = "ФИО не распознано — есть только ПИН" if row["form"] == "inn" else \
+            next((s["check"] for s in row["sources"] if s.get("check")), "") \
+            if all(s.get("check") for s in row["sources"]) else ""
         row["letters"] = sorted({s["letter"] for s in row["sources"]}, key=lambda x: int(x or 0))
     return out
 
