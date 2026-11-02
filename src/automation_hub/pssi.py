@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import io
 import json
@@ -16,6 +17,8 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+import time
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -164,8 +167,54 @@ def read_texts(paths: list[Path]) -> dict[str, list[str]]:
     return out
 
 
+# --- окошко письма: страница картинкой + слова с местами (заказчик 02.11.2026: «в списке лицо — на PDF строка») ---------
+
+VIEW_ROOT = Path(tempfile.gettempdir()) / "tolubay-pssi"  # на этом ПК, не на R: (там мало места)
+_VIEW_LOCK = threading.Lock()
+
+
+def _view_dir(pdf: Path) -> Path:
+    st = pdf.stat()
+    return VIEW_ROOT / hashlib.sha1(f"{pdf.resolve()}|{st.st_mtime}|{st.st_size}".encode()).hexdigest()[:16]
+
+
+def page_image(pdf: Path, page: int) -> Path:
+    """JPEG страницы (рисует отдельный процесс, сразу эту и 3 следующие; слова — всех страниц). Старше 3 дней — удаляем."""
+    folder = _view_dir(pdf)
+    image = folder / f"p{page:03}.jpg"
+    with _VIEW_LOCK:
+        if not image.is_file() or not (folder / "words.json").is_file():
+            if not folder.is_dir():
+                for old in VIEW_ROOT.glob("*") if VIEW_ROOT.is_dir() else []:
+                    if time.time() - old.stat().st_mtime > 3 * 86400:
+                        shutil.rmtree(old, ignore_errors=True)
+                folder.mkdir(parents=True, exist_ok=True)
+            from automation_hub import statements
+            statements._worker("pages", str(pdf), str(folder), ",".join(str(n) for n in range(page, page + 4)), timeout=180)
+    if not image.is_file():
+        raise FileNotFoundError(f"{pdf.name}: нет страницы {page}")
+    return image
+
+
+def page_view(pdf: Path, page: int) -> dict[str, Any]:
+    """Слова страницы: [x0, y0, x1, y1, букв] в тысячных долях ширины/высоты, по порядку текста (как в read_texts) —
+    по marks источника окошко находит, какие слова обвести."""
+    page_image(pdf, page)
+    pages = json.loads((_view_dir(pdf) / "words.json").read_text(encoding="utf-8"))
+    w, h, words = pages[page - 1]
+    return {"pages": len(pages), "landscape": w > h,
+            "words": [[round(x0 * 1000 / w), round(y0 * 1000 / h), round(x1 * 1000 / w), round(y1 * 1000 / h), len(_nc(t))]
+                      for x0, y0, x1, y1, t in words]}
+
+
 LAT2CYR = str.maketrans("AaBCcEeHKMOoPpTXxyY", "АаВСсЕеНКМОоРрТХхуУ")
 CYR = "А-Яа-яЁёӨөҮүҢң"
+
+
+def _nc(s: str) -> str:
+    """Только буквы и цифры (латиница-двойники — русскими, строчные): clean() их не добавляет и не теряет, поэтому место
+    в очищенном тексте страницы = место среди слов PDF (окошко письма обводит строку)."""
+    return "".join(ch for ch in s.translate(LAT2CYR).lower() if ch.isalnum())
 
 
 def clean(text: str) -> str:
@@ -721,8 +770,11 @@ def _join(rows: list[dict[str, Any]], row: dict[str, Any], loose: bool = False) 
                     r["_names"][nm] = [rank, r["_names"].get(nm, [rank, 0])[1] + w]
                 row["_names"] = {}
             for s in row.get("sources") or []:
-                if not any(x["letter"] == s["letter"] and x["page"] == s["page"] for x in r["sources"]):
+                x = next((x for x in r["sources"] if x["letter"] == s["letter"] and x["page"] == s["page"]), None)
+                if x is None:
                     r["sources"].append(s)
+                elif x is not s:  # то же лицо ещё раз на той же странице — подсветим и это место
+                    x.setdefault("marks", []).extend(m for m in s.get("marks") or [] if m not in x["marks"])
             return r
     rows.append(row)
     return row
@@ -781,9 +833,13 @@ def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
         parts = resolve_parts(d["text"])
         res_text = _norm(" ".join(d["text"][a:b] for a, b in parts))
         res_text += " " + re.sub(r"[^а-яa-z0-9]", "", res_text)  # для фирм — без пробелов и кавычек
-        src = lambda pos, end, check="": {"letter": letter_no(name), "file": name, "page": _page_of(d, pos),
-                                           "kind": d["kind"], "check": check, "pos": pos,
-                                           "snippet": d["text"][max(0, pos - 100):end + 100]}
+        def src(pos: int, end: int, check: str = "", d: dict[str, Any] = d) -> dict[str, Any]:
+            page = _page_of(d, pos)
+            start = d["starts"][d["pages"].index(page)]
+            # marks — место на странице в буквах (без пробелов и знаков): окошко письма обводит эти слова
+            return {"letter": letter_no(name), "file": name, "page": page, "kind": d["kind"], "check": check, "pos": pos,
+                    "snippet": d["text"][max(0, pos - 100):end + 100],
+                    "marks": [[len(_nc(d["text"][start:pos])), len(_nc(d["text"][pos:end]))]]}
         rows = []
         for item in find_people(d["text"]):
             # само упоминание стоит в резолютивной части — его ФИО, дата и ИНН главнее (заказчик 02.11.2026)
@@ -828,6 +884,10 @@ def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
                 hit = max(near, key=lambda x: x[0])[1] if near else same[0] if len(same) == 1 else None
                 if hit is not None:
                     hit["inn"] = inn
+                    s = src(pos, pos + 14)  # и ПИН обвести в окошке письма (если на той же странице)
+                    x = next((x for x in hit["sources"] if x["page"] == s["page"]), None)
+                    if x is not None:
+                        x["marks"] += s["marks"]
                     if hit["birth"] and hit["birth"] != birth:
                         hit["sources"][0]["check"] = f"дата рождения {hit['birth']}, а по ПИН {birth} — проверьте"
                         bad += 1

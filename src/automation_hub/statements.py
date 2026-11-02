@@ -347,6 +347,24 @@ def _worker_main(argv: list[str]) -> None:
         for pdf in json.loads(Path(rest[0]).read_text(encoding="utf-8")):
             doc = fitz.open(pdf)
             result[pdf] = [page.get_text() for page in doc]
+    elif command == "pages":  # «Запросы ПССИ», окошко письма: страницы JPEG 120 dpi (серые) и слова всех страниц
+        doc, out = fitz.open(rest[0]), Path(rest[1])
+        if not (out / "words.json").is_file():
+            words = []
+            for page in doc:
+                turn = page.rotation_matrix if page.rotation else None  # повёрнутый лист: места — как на картинке
+                words.append([page.rect.width, page.rect.height,
+                              [[*(fitz.Rect(w[:4]) * turn if turn else w[:4]), w[4]] for w in page.get_text("words")]])
+            (out / "words.tmp").write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+            os.replace(out / "words.tmp", out / "words.json")
+        result = []
+        for n in (int(x) for x in rest[2].split(",")):
+            image = out / f"p{n:03}.jpg"
+            if 0 < n <= len(doc) and not image.is_file():
+                data = doc[n - 1].get_pixmap(dpi=120, colorspace=fitz.csGRAY).tobytes("jpg", jpg_quality=70)
+                (out / "p.tmp").write_bytes(data)
+                os.replace(out / "p.tmp", image)
+                result.append(n)
     elif command == "render":  # страницы → PNG 300 dpi для печати
         result = []
         doc = fitz.open(rest[0])
