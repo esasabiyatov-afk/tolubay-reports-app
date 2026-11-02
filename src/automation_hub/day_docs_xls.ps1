@@ -317,7 +317,17 @@ try {
     foreach ($item in @($items)) {
         $book = $null
         try {
-            $book = $excel.Workbooks.Open($item.src, 0, $false)
+            # 02.11.2026 (GO-OKA): Open вернул пусто — Excel занят окном активации Office (его закрывает приложение)
+            # или книга в защищённом просмотре; повторяем до ~10 с, защищённый просмотр — «Разрешить редактирование»
+            foreach ($try in 1..15) {
+                try { $book = $excel.Workbooks.Open($item.src, 0, $false) } catch { if ($try -eq 15) { throw } }
+                if ($null -eq $book -and $excel.ProtectedViewWindows.Count -gt 0) {
+                    $book = $excel.ProtectedViewWindows.Item(1).Edit()
+                }
+                if ($null -ne $book) { break }
+                Start-Sleep -Milliseconds 700
+            }
+            if ($null -eq $book) { throw 'Excel не открыл книгу (занят окном Office?)' }
             $ws = $book.Worksheets.Item(1)
             switch ($item.kind) {
                 'cg' { $info = Cg $ws $item.day }
@@ -340,7 +350,8 @@ try {
             try { if ($null -ne $book) { $book.Close($false) } } catch { }
         }
         $info.id = $item.id
-        'JSON ' + (ConvertTo-Json $info -Compress)
+        # русские буквы — как \uXXXX: на GO-OKA вывод шёл в кодировке консоли, и ошибка читалась «����»
+        'JSON ' + [regex]::Replace((ConvertTo-Json $info -Compress), '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
     }
 } finally {
     # 02.11.2026 (03): «Исключение при вызове Quit … 0x800AC472» — Excel занят окном (активация Office), а отчёты уже
