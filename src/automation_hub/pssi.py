@@ -147,6 +147,7 @@ RESOLVE = re.compile(r"(?<![А-ЯЁа-яё])(ОПРЕДЕЛИЛ|ПОСТАНОВ
 LIFT = re.compile(r"сн[яи]\w*\s+(?:с\s+)?арест|сняти\w*\s+(?:с\s+)?арест|отмен\w*\s+(?:\w+\s+){0,2}(?:арест|мер\w*\s+по\s+обеспеч|"
                   r"обеспечени\w*\s+иска|мер\w*\s+обеспеч)|освобо\w+\s+(?:\w+\s+){0,4}от\s+арест|камак\w*\s+(?:алып|алуу|бошот|кайтар)",
                   re.I)
+OPENING = re.compile(r"(?:Судебный\s+исполнитель|Судья|судья)\b.{0,250}?рассмотрев")
 
 
 def split_docs(pages: list[str]) -> list[dict[str, Any]]:
@@ -156,7 +157,9 @@ def split_docs(pages: list[str]) -> list[dict[str, Any]]:
     for i, raw in enumerate(pages):
         text = clean(raw)
         m = TITLE.search(text[:700])
-        if not docs or m:
+        # постановления ПССИ без распознанного заголовка (1555/2026: 20 штук подряд слились в один «документ»):
+        # «30.09.2026 г. Бишкек Судебный исполнитель …, рассмотрев» в начале страницы — тоже начало документа
+        if not docs or m or OPENING.search(text[:400]):
             docs.append({"page": i + 1, "pages": [i + 1], "starts": [0], "title": m.group(1) if m else "", "text": text})
         else:
             docs[-1]["pages"].append(i + 1)
@@ -205,14 +208,14 @@ NOT_NAME = re.compile(
     r"октябрьск|первомайск|ленинск|свердловск|аламудунск|сокулукск|жайылск|панфиловск|московск|ысык-атинск|кеминск|"
     r"токмокск|нарынск|чуйск|ноокенск|жалал-абад|баткенск|таласск|иссык-кульск|ошск|подразделени|прокуратур|"
     r"генеральн|бишкектепло|бишкекгаз|теплосет|водоканал|северэлектро|электрическ|тазалык|руководств|рассмотрев|"
-    r"изучив|учитывая|поскольку|алимент|несовершеннолетн|содержани|заработн|госпошлин|исполнительск|приложени|"
+    r"изучив|учитывая|поскольку|алимент|электрондук|санарип|тамгасы|векитилген|документ|несовершеннолетн|содержани|заработн|госпошлин|исполнительск|приложени|"
     r"мыйзам|республикасы|кыргыз республ|соттун|аткаруучу|мамлекет|ответчик|должник|истец|истца|истцу|гражданин|"
     r"гражданк|кредитор|залог|договор|ипотек|лизинг|казначейств|центральн|налогоплательщ|"
     r"(?:суд|суда|суде|судья|судьи|иск|иска|иском|сом|сомов|банка|банку|ип|осоо|оао|зао|ооо|мп|пссп|псси|ссп|гкнб|мвд|"
     r"гнс|угнс|при|по|на|от|для|ул|мкр|кв|дом|тел|факс|исх|вх|пр|село|айыл|ак|кроме|также|однако|таким|всего|итого|"
     r"акт|лист|долг|дело|счет|счета|счёт|арест|ареста|ош|талас|баткен|нарын|чуй|кара|срок|ушул|верно|настоящее|"
     r"определил|установил|постановил|копия|адрес|улица|проспект|приложение|основание|исполнению|сведению|"
-    r"кыргызской|республики|жогорку|кеңеш|кенеш|уюм|оон|ссi|мфк|мфо|оф|ао|тоо|кх|чп|ооо|г|гр|им|ли)$)",
+    r"кыргызской|республики|жогорку|кеңеш|кенеш|уюм|оон|ссi|мфк|мфо|оф|ао|тоо|кх|чп|ооо|г|гр|им|ли|менен|кол)$)",
     re.I)
 ANCHOR = re.compile(r"(принадлежащ\w*|должник\w*|ответчик\w*|в\s+отношении|взыскани\w*\s+с|взыскать\s+с|с\s+должник\w*|"
                     r"на\s+имя|гражданин\w*|гражданк\w*|сч[её]т\w*|средств\w*|имуществ\w*|туулган|ИП|предпринимател\w*|"
@@ -222,10 +225,12 @@ NEG = re.compile(r"(судь\w*|секретар\w*|председател\w*|и
                  r"директор\w*|начальник\w*|специалист\w*|инспектор\w*|юрист\w*|кассир\w*|бухгалтер\w*|ребен\w*|детей|"
                  r"дети|детям|несовершеннолетн\w*|сын\w*|доч[ье]\w*|в\s+интересах|матер\w*|отц\w*|отец)", re.I)
 MONTH_RE = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-я]*"
-DOB_AFTER = re.compile(rf"^[\s,;:(\-–]*(?:\d{{1,2}}[\s.,/\-]+(?:\d{{1,2}}|{MONTH_RE})[\s.,/\-]+\d{{4}}|\d{{4}})\s*"
+# перед датой/ИНН бывают «.», «(Муратбекова Азамата Муратбековича),» (прежнее ФИО) — 1561/2026
+LEAD = r"^[\s,;:(\-–.]*(?:\([^()]{3,80}\)[\s,;:.]*)?"
+DOB_AFTER = re.compile(rf"{LEAD}(?:\d{{1,2}}[\s.,/\-]+(?:\d{{1,2}}|{MONTH_RE})[\s.,/\-]+\d{{4}}|\d{{4}})\s*"
                        r"(?:-?\s*(?:года?|г\.?)\s*(?:р|рожд)|г\.?\s*р|жылы|ж\.\s*т|гр\b|года\s+рождения)", re.I)
 DOB_ANY = re.compile(rf"(\d{{1,2}})[\s.,/\-]+(\d{{1,2}}|{MONTH_RE})[\s.,/\-]+(\d{{4}})", re.I)
-INN_AFTER = re.compile(r"^[\s,;:(\-–]*(?:[а-яё]+\s+){0,2}(?:ИНН|ПИН|инн|пин|И\.Н\.Н\.?|ИНН/ПИН)\s*[:№.\-]?\s*(\d[\d\s]{11,16}\d)")
+INN_AFTER = re.compile(LEAD + r"(?:[а-яё]+\s+|\d{1,2}\s+){0,2}(?:ИНН|ПИН|инн|пин|И\.Н\.Н\.?|ИНН/ПИН)\s*[:№.\-]?\s*(\d[\d\s]{11,16}\d)")
 TIESH = re.compile(r"^(?:\S+\s+){0,1}тиешел", re.I)
 
 
@@ -238,7 +243,9 @@ def _is_name(w: str) -> bool:
         return False
     if w.isupper():
         return len(w) >= 3
-    return w[0].isupper() and w[1:].replace("-", "").islower()
+    # «Джерват-Оглы», «Ибрагимов-Салих» — каждая часть с большой буквы
+    return w[0].isupper() and (w[1:].replace("-", "").islower() or all(p[:1].isupper() and p[1:].islower()
+                                                                       for p in w.split("-")))
 
 
 def _cap(w: str) -> str:
@@ -247,7 +254,9 @@ def _cap(w: str) -> str:
 
 # кыргызские окончания падежей, приклеенные к отчеству: «Турумбековнага», «Дильмуратовнадан»
 KG_SUFFIX = r"(?:га|ге|ка|ке|нын|нин|дын|дин|тын|тин|ны|ни|ды|ди|дан|ден|тан|тен|нан|нен|да|де|та|те|ла|ле|тен|дын)"
-PATR = re.compile(rf"(?:вич|ич|вн|чн)(?:а|у|ем|е|ы|ой|ою)?{KG_SUFFIX}?$")
+PATR = re.compile(rf"(?:вич|ич|вн|чн)(?:а|у|ем|е|ы|ой|ою)?(?:лар|лер)?{KG_SUFFIX}?$")
+# «Алларахмановичтен», «Курбановналардан» (1554/2026) → «Алларахманович», «Курбановна»
+KG_TAIL = re.compile(rf"(вна|чна|вич|ич)(?:лар|лер)?{KG_SUFFIX}$")
 
 
 def _is_patr(w: str) -> bool:
@@ -265,6 +274,8 @@ def _initials(toks: list[tuple[str, int, int]], i: int) -> tuple[str, int]:
 
 def _context_case(before: str) -> str:
     """Падеж по слову перед именем: «принадлежащих Иванову» — дательный, «с должника Иванова» — родительный."""
+    if re.search(r"(?<![А-Яа-яЁё])с\s*$", before):  # «взыскание 1000 сом с Суйунбек уулу Болотбека»
+        return "gen"
     m = None
     for m in ANCHOR.finditer(before):
         pass
@@ -294,8 +305,14 @@ def _anchored(text: str, start: int, end: int) -> tuple[bool, str]:
             word = last_pos.group(1).lower()
             # «счетов/средств/имущества» — только вплотную к имени (слабые якоря)
             ok = not re.match(r"сч|средств|имуществ", word) or len(re.findall(r"\S+", gap)) <= 1
+        # «представителя ответчика Лукьяновой М.В.» — представитель, не должник
+        if ok and re.search(r"(?:представител|адвокат)\w*\s+$", before[:last_pos.start()], re.I):
+            ok = False
     if not ok and (DOB_AFTER.search(after) or INN_AFTER.search(after) or TIESH.search(after)):
         ok = not (neg and len(re.findall(r"\S+", before[neg[-1].end():])) <= 2)
+    # «Судья … Назирдинова Ч.Ж., рассмотрев…» — судья/исполнитель; «по иску ИП Кычановой А.И. к ОсОО…» — истец
+    if ok and re.match(r"[\s,.]*(?:рассмотрев|изучив)|[\s,]*к\s+(?:ОсОО|ОАО|ЗАО|ОО|ООО|ИП\b|[А-ЯЁ][а-яё]+\w*\s+[А-ЯЁ])", after):
+        ok = False
     return ok, _context_case(before) if ok else ""
 
 
@@ -364,7 +381,12 @@ def find_people(text: str) -> list[dict[str, Any]]:
             ini, j = _initials(toks, i + 1) if not w.isupper() else ("", i)
             if ini and SURNAME.search(w):  # «Акматову А.К.»; «Ахмеда Г.», «Назире М.» — это имена, не фамилии
                 item = {"form": "init", "parts": [w, ini]}
-            elif nxt and _is_name(nxt[0]) and w.isupper() == nxt[0].isupper() and not (len(nxt) > 1 and _is_name(nxt[1])):
+            elif len(nxt) > 1 and _is_name(nxt[0]) and _norm(nxt[1]) == _norm(w) and not _is_patr(nxt[0]):
+                item, j = {"form": "two", "parts": [_cap(w), _cap(nxt[0])]}, i + 3  # «Алмазбекову Самату Алмазбекову»
+            elif nxt and _is_name(nxt[0]) and w.isupper() == nxt[0].isupper() and not (len(nxt) > 1 and _is_name(nxt[1])) \
+                    and not _is_patr(nxt[0]) and not (i > 0 and _is_name(toks[i - 1][0]) and not toks[i - 1][0].isupper()
+                                                      and SURNAME.search(toks[i - 1][0])):
+                # не «…дауниной Натальи Николаевны» (фамилию съело распознавание) и не хвост «Велямова Рахметжана Ахматовина»
                 # фамилия + имя без отчества: похоже на фамилию — или сразу дата рождения/ИНН («Асылан Актану, 22 июля…»)
                 close = masked[toks[i + 1][2]:toks[i + 1][2] + 60]
                 if SURNAME.search(w) and not SURNAME.search(nxt[0]) or DOB_AFTER.search(close) or INN_AFTER.search(close):
@@ -378,18 +400,24 @@ def find_people(text: str) -> list[dict[str, Any]]:
             continue
         start, end = toks[i][1], toks[j - 1][2]
         ok, case = _anchored(text, start, end)
-        if not ok and found and re.fullmatch(r"[\s,;]*(?:и|,)?[\s,;]*", text[found[-1]["end"]:start]):
-            ok, case = True, found[-1]["case"]  # перечень: «принадлежащих Догтурбекову У.Д. и Джамалкиянову Т.С.»
+        # перечень: «принадлежащих Догтурбекову У.Д. и Джамалкиянову Т.С.», кыргызское «… жана …»; прежнее ФИО в скобках
+        if not ok and found and re.fullmatch(r"[\s,;]*(?:и|,|жана|\()?[\s,;]*", text[found[-1]["end"]:start]):
+            ok, case = True, found[-1]["case"]
         if item["form"] == "two" and not ok:
             i += 1
             continue
+        if ok and not case and item["form"] != "fio" and found and start - found[-1]["end"] < 120:
+            # список «Атышева Алтынбека Намырбековича. ПИН: … Абдыжапар уулу Алишера. ПИН: …» — падеж как у соседа
+            prev = found[-1]
+            case = prev["case"] or (_gender_case(KG_TAIL.sub(r"\1", prev["parts"][2]))[1].replace("nom", "")
+                                    if prev["form"] == "fio" else "")
         if ok:
             after = text[end:end + 70]
             m = DOB_AFTER.search(after)
             before = text[max(0, start - 45):start]
             item["birth"] = _dob(m.group(0)) if m else (_dob(before) if re.search(r"туулган", before) else "")
             if not item["birth"]:  # дата сразу после имени без «г.р.»: «…Акыл Маратовича 28.04.1999 При наличии…»
-                m = re.match(r"[\s,]*(\d{1,2}\.\d{1,2}\.\d{4})(?![\d.]*\s*(?:года?|г\.)\s*(?:№|за|вынес|выдан))", after)
+                m = re.match(r"[\s,.]*(\d{1,2}\.\d{1,2}\.\d{4})(?![\d.]*\s*(?:года?|г\.)\s*(?:№|за|вынес|выдан))", after)
                 b = _dob(m.group(1)) if m else ""
                 item["birth"] = b if b and int(b[6:]) <= date.today().year - 18 else ""
             m = INN_AFTER.search(after)
@@ -483,7 +511,8 @@ def name_nom(n: str, g: str, c: str) -> str:
     rules: tuple[tuple[str, str], ...] = ()
     if g == "m":
         rules = {"gen": ((r"ия$", "ий"), (r"([ае])я$", r"\1й"), (r"ьи$", "ья"), (r"([бвгджзклмнпрстфхцчшщ])а$", r"\1")),
-                 "dat": ((r"ию$", "ий"), (r"([ае])ю$", r"\1й"), (r"ье$", "ья"), (r"([бвгджзклмнпрстфхцчшщ])у$", r"\1")),
+                 "dat": ((r"ию$", "ий"), (r"([ае])ю$", r"\1й"), (r"ье$", "ья"), (r"([бвгджзклмнпрстфхцчшщ])у$", r"\1"),
+                         (r"([бвгджзклмнпрстфхцчшщ])е$", r"\1а")),  # «Денисову Никите» → «Никита»
                  "ins": ((r"ием$", "ий"), (r"([ае])ем$", r"\1й"), (r"([бвгджзклмнпрстфхцчшщ])ом$", r"\1")),
                  "pre": ((r"ии$", "ий"), (r"([бвгджзклмнпрстфхцчшщ])е$", r"\1"))}.get(c, ())
     elif g == "f":
@@ -498,7 +527,7 @@ def name_nom(n: str, g: str, c: str) -> str:
 
 
 def patr_nom(p: str, g: str) -> str:
-    p = re.sub(r"(вна|чна|вич|ич)(га|ге|ка|ке|нын|нин|дын|дин|тын|тин|ны|ни|ды|ди)$", r"\1", p)
+    p = KG_TAIL.sub(r"\1", p)
     if g == "m":
         return re.sub(r"(вич|ич)(а|у|ем|е)$", r"\1", p)
     if g == "f":
@@ -513,9 +542,11 @@ def nominative(item: dict[str, Any]) -> str:
     if form == "org":
         return parts[0]
     if form == "fio":
-        g, c = _gender_case(re.sub(r"(вна|чна|вич|ич)(га|ге|ка|ке|нын|нин|дын|дин|тын|тин|ны|ни|ды|ди)$", r"\1", parts[2]))
+        g, c = _gender_case(KG_TAIL.sub(r"\1", parts[2]))
         if not g:
             return " ".join(parts)
+        if c == "nom" and g == "f" and re.search(r"(ов|ев|ин|ын)ой$", _norm(parts[0])):
+            c = case or "gen"  # отчество распознано без падежа: «с Мокушовой Зарины Мокушовна»
         return " ".join([surname_nom(parts[0], g, c), name_nom(parts[1], g, c), patr_nom(parts[2], g)])
     if form == "uz":
         g = "f" if _norm(parts[3]) in ("кизи", "кызы", "гызы") else "m"
@@ -535,6 +566,8 @@ def nominative(item: dict[str, Any]) -> str:
         g, c = "m", "gen"
     elif case == "dat" and form == "two" and re.search(r"[бвгджзклмнпрстфхцчшщ]у$", _norm(parts[1])):
         g, c = "m", "dat"  # «принадлежащих Асылан Актану» → «Асылан Актан»
+    elif form == "two" and re.search(r"(ов|ев|ин|ын)у$", s) and re.search(r"[бвгджзклмнпрстфхцчшщ]у$", _norm(parts[1])):
+        g, c = "m", "dat"  # «…, и Абдимажитову Абдулазизу, 04.04.2000 г.р.» — падеж по самим словам
     else:
         g, c = "", ""
     rest = parts[1] if form == "init" else name_nom(parts[1], g, c) if g else parts[1]

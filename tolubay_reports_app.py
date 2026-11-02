@@ -2506,6 +2506,8 @@ class ReportService:
         folder = self._pssi_folder(path)
         target = folder / Path(file).name if file else folder / pssi.ANSWER_NAME
         if not target.is_file():
+            if not file:  # 02.11.2026: «Открыть ответ» нажали раньше, чем сохранили
+                raise FileNotFoundError("Ответа в этой папке ещё нет — сначала нажмите внизу «Сохранить ответ и открыть в Word»")
             raise FileNotFoundError(f"Нет файла {target.name}")
         if target.suffix.lower() == ".docx":
             gsfr.open_doc(target)
