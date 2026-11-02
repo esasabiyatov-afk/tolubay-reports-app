@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from .excel_run import run_excel
@@ -25,11 +26,19 @@ def process_memorial_order_xls(path: str | Path, *, print_after_processing: bool
     if not script_path.is_file():
         raise MemorialOrderProcessingError(f"Не найден обработчик Excel: {script_path}")
 
-    # без окна консоли; окна Office («Активируйте Office» и т.п.) закрываются сами
-    completed, _ = run_excel(
-        [str(script_path), "-InputPath", str(report_path), *(["-PrintAfterProcessing"] if print_after_processing else [])],
-        None,
-    )
+    # без окна консоли; окна Office («Активируйте Office» и т.п.) закрываются сами. Неактивированный Office (GO-OKA,
+    # 02.11.2026): «Мастер активации» посреди правки ломает вызовы Excel до конца запуска — книга ещё не сохранена
+    # (нет «SAVED»), значит не тронута: запускаем заново, с новым Excel
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2)
+        completed, _ = run_excel(
+            [str(script_path), "-InputPath", str(report_path),
+             *(["-PrintAfterProcessing"] if print_after_processing else [])],
+            None,
+        )
+        if not completed.returncode or "SAVED" in completed.stdout:
+            break
     if completed.returncode:
         detail = completed.stderr.strip() or completed.stdout.strip() or "неизвестная ошибка Excel"
         raise MemorialOrderProcessingError(f"Не удалось подготовить мемориальный ордер: {detail}")

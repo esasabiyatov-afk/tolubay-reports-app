@@ -309,45 +309,61 @@ function Account($ws) {
     return @{ sign = $sign }
 }
 
+# Неактивированный Office 2013 (GO-OKA, 02.11.2026): через 3–6 с после запуска Excel выходит «Мастер активации», и пока
+# он открыт, Excel занят: Open отдаёт книгу без листов, а обычный вызов PowerShell ($excel.Workbooks.Open) после такого
+# отказа до конца запуска пишет «нет метода Open» — все отчёты пачки шли с ошибкой по ~30 с каждый. Открываем через
+# InvokeMember (его отказ не запоминается) и ждём, пока книга откроется с листами (окно закрывает приложение)
+function OpenBook([string]$path) {
+    for ($i = 1; ; $i++) {
+        try {
+            $book = M (G $excel 'Workbooks') 'Open' @($path, 0, $false)
+            if ([int](G (G $book 'Worksheets') 'Count') -gt 0) { return , $book }
+        } catch { if ($i -ge 30) { throw } }
+        if ($i -ge 30) { throw 'Excel не открыл книгу: Office занят (окно активации?)' }
+        try { foreach ($w in @(G $excel 'Workbooks')) { [void](M $w 'Close' @($false)) } } catch { }
+        Start-Sleep -Seconds 1
+    }
+}
+
+$before = @(Get-Process EXCEL -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$mine = @()
 try {
     $excel = New-Object -ComObject Excel.Application
-    $excel.Visible = $false
-    $excel.DisplayAlerts = $false
-    $excel.AutomationSecurity = 3 # msoAutomationSecurityForceDisable
+    $mine = @(Get-Process EXCEL -ErrorAction SilentlyContinue | ForEach-Object { $_.Id } | Where-Object { $before -notcontains $_ })
+    Put $excel 'Visible' $false
+    Put $excel 'DisplayAlerts' $false
+    Put $excel 'AutomationSecurity' 3 # msoAutomationSecurityForceDisable
     foreach ($item in @($items)) {
-        $book = $null
-        try {
-            # 02.11.2026 (GO-OKA): Open вернул пусто — Excel занят окном активации Office (его закрывает приложение)
-            # или книга в защищённом просмотре; повторяем до ~10 с, защищённый просмотр — «Разрешить редактирование»
-            foreach ($try in 1..15) {
-                try { $book = $excel.Workbooks.Open($item.src, 0, $false) } catch { if ($try -eq 15) { throw } }
-                if ($null -eq $book -and $excel.ProtectedViewWindows.Count -gt 0) {
-                    $book = $excel.ProtectedViewWindows.Item(1).Edit()
+        # окно активации посреди правки книги — сбой вызова; книгу ещё не сохранили — правим её заново
+        foreach ($attempt in 1..2) {
+            $book = $null
+            $saved = $false
+            try {
+                $book = OpenBook $item.src
+                $ws = GA (G $book 'Worksheets') 'Item' @(1)
+                switch ($item.kind) {
+                    'cg' { $info = Cg $ws $item.day }
+                    'swift' { $info = Swift $ws }
+                    'account' { $info = Account $ws }
+                    'reval' { $info = Reval $ws }
+                    default {  # ордер: «в высоту» оставляем, как подобрал memorial_order_xls.ps1 (подписи без лишнего листа)
+                        $zoom = G (G $ws 'PageSetup') 'Zoom'
+                        Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
+                        if ($zoom -isnot [bool]) { Put (G $ws 'PageSetup') 'Zoom' $zoom }  # ужатый ордер — масштаб числом
+                        $info = @{}
+                    }
                 }
-                if ($null -ne $book) { break }
-                Start-Sleep -Milliseconds 700
+                [void](M $book 'Save')
+                $saved = $true
+                [void](M $ws 'ExportAsFixedFormat' @(0, $item.pdf, 0, $false, $false))  # xlTypePDF, стандартное качество
+                $info.src = $item.src; $info.pages = Pages $ws; $info.ok = $true
+            } catch {
+                $info = @{ src = $item.src; ok = $false; error = $_.Exception.Message + " (строка " + $_.InvocationInfo.ScriptLineNumber + ")" }
+            } finally {
+                try { if ($null -ne $book) { [void](M $book 'Close' @($false)) } } catch { }
             }
-            if ($null -eq $book) { throw 'Excel не открыл книгу (занят окном Office?)' }
-            $ws = $book.Worksheets.Item(1)
-            switch ($item.kind) {
-                'cg' { $info = Cg $ws $item.day }
-                'swift' { $info = Swift $ws }
-                'account' { $info = Account $ws }
-                'reval' { $info = Reval $ws }
-                default {  # ордер: «в высоту» оставляем, как подобрал memorial_order_xls.ps1 (подписи без лишнего листа)
-                    $zoom = G (G $ws 'PageSetup') 'Zoom'
-                    Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
-                    if ($zoom -isnot [bool]) { Put (G $ws 'PageSetup') 'Zoom' $zoom }  # ужатый ордер — масштаб числом
-                    $info = @{}
-                }
-            }
-            $book.Save() | Out-Null
-            $ws.ExportAsFixedFormat(0, $item.pdf, 0, $false, $false)  # xlTypePDF, стандартное качество
-            $info.src = $item.src; $info.pages = Pages $ws; $info.ok = $true
-        } catch {
-            $info = @{ src = $item.src; ok = $false; error = $_.Exception.Message + " (строка " + $_.InvocationInfo.ScriptLineNumber + ")" }
-        } finally {
-            try { if ($null -ne $book) { $book.Close($false) } } catch { }
+            if ($info.ok -or $saved) { break }
+            Start-Sleep -Seconds 2
         }
         $info.id = $item.id
         # русские буквы — как \uXXXX: на GO-OKA вывод шёл в кодировке консоли, и ошибка читалась «����»
@@ -356,7 +372,12 @@ try {
 } finally {
     # 02.11.2026 (03): «Исключение при вызове Quit … 0x800AC472» — Excel занят окном (активация Office), а отчёты уже
     # готовы; ждём, пока окно закроется, и не считаем это ошибкой
-    if ($null -ne $excel) { foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } } }
+    if ($null -ne $excel) { foreach ($i in 1..10) { try { [void](M $excel 'Quit'); break } catch { Start-Sleep -Milliseconds 500 } } }
+    $excel = $null
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
+    # на GO-OKA Excel после Quit оставался висеть (за день — 5 процессов): свой, без окна, снимаем
+    $alive = { @(Get-Process EXCEL -ErrorAction SilentlyContinue | Where-Object { $mine -contains $_.Id }) }
+    foreach ($i in 1..6) { if (-not (& $alive)) { break }; Start-Sleep -Milliseconds 500 }
+    foreach ($p in (& $alive)) { if ($p.MainWindowHandle -eq 0) { try { Stop-Process -Id $p.Id -Force } catch { } } }
 }

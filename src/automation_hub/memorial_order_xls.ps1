@@ -17,12 +17,27 @@ $executorLabel = -join [char[]](0x0418, 0x0441, 0x043F, 0x043E, 0x043B, 0x043D, 
 # Executor row = 48 px, blank row between executor and controller = 60 px (less if otherwise an extra page).
 $excel = $null
 $workbook = $null
+$before = @(Get-Process EXCEL -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$mine = @()
 try {
     $excel = New-Object -ComObject Excel.Application
+    $mine = @(Get-Process EXCEL -ErrorAction SilentlyContinue | ForEach-Object { $_.Id } | Where-Object { $before -notcontains $_ })
     $excel.Visible = $false
     $excel.DisplayAlerts = $false
     $excel.AutomationSecurity = 3 # msoAutomationSecurityForceDisable
-    $workbook = $excel.Workbooks.Open($resolvedPath, 0, $false)
+    # Неактивированный Office (GO-OKA, 02.11.2026): пока открыт «Мастер активации», Excel занят, а обычный вызов
+    # Workbooks.Open после отказа до конца запуска пишет «нет метода Open» — открываем через InvokeMember и ждём
+    $CO = [System.__ComObject]; $BF = [Reflection.BindingFlags]
+    for ($i = 1; ; $i++) {
+        try {
+            $books = $CO.InvokeMember('Workbooks', $BF::GetProperty, $null, $excel, $null)
+            $workbook = $CO.InvokeMember('Open', $BF::InvokeMethod, $null, $books, @($resolvedPath, 0, $false))
+            $sheets = $CO.InvokeMember('Worksheets', $BF::GetProperty, $null, $workbook, $null)
+            if ([int]$CO.InvokeMember('Count', $BF::GetProperty, $null, $sheets, $null) -gt 0) { break }
+        } catch { if ($i -ge 30) { throw } }
+        if ($i -ge 30) { throw 'Excel did not open the workbook: Office is busy (activation window?)' }  # файл без BOM — текст ASCII
+        Start-Sleep -Seconds 1
+    }
     foreach ($sheet in @($workbook.Worksheets)) {
         $used = $sheet.UsedRange
         $firstCell = $sheet.Cells.Item($used.Row, $used.Column)
@@ -145,6 +160,7 @@ try {
         $sheet.DisplayPageBreaks = $false
     }
     $workbook.Save() | Out-Null
+    'SAVED'  # for the retry in memorial_order_xls.py: after this the file must not be processed again
     if ($PrintAfterProcessing) {
         $workbook.PrintOut()
     }
@@ -152,6 +168,11 @@ try {
     try { if ($null -ne $workbook) { $workbook.Close($false) } } catch { }
     # Excel занят окном активации Office (0x800AC472) — ждём, ордер уже сохранён
     if ($null -ne $excel) { foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } } }
+    $excel = $null
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
+    # на GO-OKA Excel после Quit оставался висеть: свой, без окна, снимаем
+    $alive = { @(Get-Process EXCEL -ErrorAction SilentlyContinue | Where-Object { $mine -contains $_.Id }) }
+    foreach ($i in 1..6) { if (-not (& $alive)) { break }; Start-Sleep -Milliseconds 500 }
+    foreach ($p in (& $alive)) { if ($p.MainWindowHandle -eq 0) { try { Stop-Process -Id $p.Id -Force } catch { } } }
 }
