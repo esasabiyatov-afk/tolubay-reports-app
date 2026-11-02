@@ -122,6 +122,7 @@ DEPOSITS_FULL_REPORT = f"{ROOT}/Deposits/DepositsFullReport"  # «Общий о�
 DEPOSITS_FULL_GENERATE = f"{DEPOSITS_FULL_REPORT}/Generate"  # запуск формирования — только отчёт, ничего не меняет
 ACCOUNT_STATEMENT = f"{ROOT}/GeneralBook/Account/StatementReport"  # «Массив лицевых счетов» → «Выписка по счету» (GET, ответ — ссылка на XLS)
 GENERAL_BOOK_VIEW = f"{GENERAL_BOOK_TRANSACTIONS}/View"  # кнопка «Просмотр» опердневника (GET, только показ)
+ACCOUNT_ARRAY = f"{ROOT}/GeneralBook/Account/GetAccounts"  # «Массив лицевых счетов» → «Сформировать» (GET, только список)
 
 # The client-lookup launcher needs only these POST endpoints.  Although the
 # legacy ABS uses POST for AJAX reads, no report/job endpoint is needed for a
@@ -1103,6 +1104,26 @@ class TolubayClient:
         if not isinstance(result, list):
             raise ProtocolError(f"АБС вернула некорректную справку по счёту {account_no}")
         return [item for item in result if isinstance(item, dict)]
+
+    def account_array(self, name: str, max_pages: int = 5) -> list[dict[str, Any]]:
+        """«Массив лицевых счетов» по наименованию счёта (все филиалы, и закрытые). Там видны счета других филиалов,
+        которых нет в карточке клиента нашего филиала. Только чтение."""
+        self._require_authenticated()
+        out: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            query = urlencode({"Page": page, "Branch.All": "True", "Office.All": "True", "Currency.All": "True",
+                               "AccountType.All": "True", "AllAccounts": "True", "AccountNumber": "",
+                               "AccountName": name, "BalanceGroup": "", "AccountGroup": ""})
+            try:
+                payload = json.loads(self._get_text(f"{ACCOUNT_ARRAY}?{query}"))
+            except json.JSONDecodeError as exc:
+                raise ProtocolError("АБС вернула некорректный массив лицевых счетов") from exc
+            if not isinstance(payload, dict) or payload.get("State") != 0:
+                raise ProtocolError(f"Массив лицевых счетов: {(payload or {}).get('Message') or 'ошибка'}")
+            out += [a for a in payload.get("Accounts") or [] if isinstance(a, dict)]
+            if not payload.get("NextPageCount"):
+                break
+        return out
 
     def _general_book_post(self, path: str, fields: dict[str, Any]) -> dict[str, Any]:
         body, _, _ = self._post_form(path, fields, headers={
