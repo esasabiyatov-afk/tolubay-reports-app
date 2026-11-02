@@ -202,7 +202,7 @@ def page_view(pdf: Path, page: int) -> dict[str, Any]:
     page_image(pdf, page)
     pages = json.loads((_view_dir(pdf) / "words.json").read_text(encoding="utf-8"))
     w, h, words = pages[page - 1]
-    return {"pages": len(pages), "landscape": w > h,
+    return {"pages": len(pages), "landscape": w > h, "ratios": [round(a / b, 4) for a, b, _ in pages],  # окошко листается подряд
             "words": [[round(x0 * 1000 / w), round(y0 * 1000 / h), round(x1 * 1000 / w), round(y1 * 1000 / h), len(_nc(t))]
                       for x0, y0, x1, y1, t in words]}
 
