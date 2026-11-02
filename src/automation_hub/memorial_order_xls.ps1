@@ -169,10 +169,11 @@ try {
     # Excel занят окном активации Office (0x800AC472) — ждём, ордер уже сохранён
     if ($null -ne $excel) { foreach ($i in 1..10) { try { $excel.Quit(); break } catch { Start-Sleep -Milliseconds 500 } } }
     $excel = $null
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    # на GO-OKA Excel после Quit оставался висеть: свой, без окна, снимаем
+    # на GO-OKA Excel после Quit оставался висеть: свой, без окна, снимаем — до сборки мусора (после окна активации
+    # WaitForPendingFinalizers ждал Excel ~100 с)
     $alive = { @(Get-Process EXCEL -ErrorAction SilentlyContinue | Where-Object { $mine -contains $_.Id }) }
     foreach ($i in 1..6) { if (-not (& $alive)) { break }; Start-Sleep -Milliseconds 500 }
     foreach ($p in (& $alive)) { if ($p.MainWindowHandle -eq 0) { try { Stop-Process -Id $p.Id -Force } catch { } } }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
 }

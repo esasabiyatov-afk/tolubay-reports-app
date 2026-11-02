@@ -334,27 +334,31 @@ try {
     Put $excel 'DisplayAlerts' $false
     Put $excel 'AutomationSecurity' 3 # msoAutomationSecurityForceDisable
     foreach ($item in @($items)) {
-        # окно активации посреди правки книги — сбой вызова; книгу ещё не сохранили — правим её заново
-        foreach ($attempt in 1..2) {
+        # окно активации посреди работы с книгой — сбой вызова: книгу открываем заново; уже сохранённую не правим
+        # второй раз, только сохраняем в PDF
+        $edited = $null
+        foreach ($attempt in 1..3) {
             $book = $null
-            $saved = $false
             try {
                 $book = OpenBook $item.src
                 $ws = GA (G $book 'Worksheets') 'Item' @(1)
-                switch ($item.kind) {
-                    'cg' { $info = Cg $ws $item.day }
-                    'swift' { $info = Swift $ws }
-                    'account' { $info = Account $ws }
-                    'reval' { $info = Reval $ws }
-                    default {  # ордер: «в высоту» оставляем, как подобрал memorial_order_xls.ps1 (подписи без лишнего листа)
-                        $zoom = G (G $ws 'PageSetup') 'Zoom'
-                        Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
-                        if ($zoom -isnot [bool]) { Put (G $ws 'PageSetup') 'Zoom' $zoom }  # ужатый ордер — масштаб числом
-                        $info = @{}
+                if ($null -eq $edited) {
+                    switch ($item.kind) {
+                        'cg' { $info = Cg $ws $item.day }
+                        'swift' { $info = Swift $ws }
+                        'account' { $info = Account $ws }
+                        'reval' { $info = Reval $ws }
+                        default {  # ордер: «в высоту» оставляем, как подобрал memorial_order_xls.ps1 (подписи без лишнего листа)
+                            $zoom = G (G $ws 'PageSetup') 'Zoom'
+                            Setup $ws ((G (G $ws 'PageSetup') 'Orientation') -eq 2)
+                            if ($zoom -isnot [bool]) { Put (G $ws 'PageSetup') 'Zoom' $zoom }  # ужатый ордер — масштаб числом
+                            $info = @{}
+                        }
                     }
+                    [void](M $book 'Save')
+                    $edited = $info
                 }
-                [void](M $book 'Save')
-                $saved = $true
+                $info = $edited
                 [void](M $ws 'ExportAsFixedFormat' @(0, $item.pdf, 0, $false, $false))  # xlTypePDF, стандартное качество
                 $info.src = $item.src; $info.pages = Pages $ws; $info.ok = $true
             } catch {
@@ -362,7 +366,7 @@ try {
             } finally {
                 try { if ($null -ne $book) { [void](M $book 'Close' @($false)) } } catch { }
             }
-            if ($info.ok -or $saved) { break }
+            if ($info.ok) { break }
             Start-Sleep -Seconds 2
         }
         $info.id = $item.id
@@ -374,10 +378,11 @@ try {
     # готовы; ждём, пока окно закроется, и не считаем это ошибкой
     if ($null -ne $excel) { foreach ($i in 1..10) { try { [void](M $excel 'Quit'); break } catch { Start-Sleep -Milliseconds 500 } } }
     $excel = $null
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    # на GO-OKA Excel после Quit оставался висеть (за день — 5 процессов): свой, без окна, снимаем
+    # на GO-OKA Excel после Quit оставался висеть (за день — 5 процессов): свой, без окна, снимаем. До сборки мусора:
+    # после окна активации освобождение объектов Excel (WaitForPendingFinalizers) ждало его 100 с — пачка шла 3 минуты
     $alive = { @(Get-Process EXCEL -ErrorAction SilentlyContinue | Where-Object { $mine -contains $_.Id }) }
     foreach ($i in 1..6) { if (-not (& $alive)) { break }; Start-Sleep -Milliseconds 500 }
     foreach ($p in (& $alive)) { if ($p.MainWindowHandle -eq 0) { try { Stop-Process -Id $p.Id -Force } catch { } } }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
 }
