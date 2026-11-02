@@ -112,11 +112,18 @@ def print_sheet(book: Path, sheet: str, printer: str, work_dir: Path) -> None:
     try:
         copy = work / "book.xlsx"
         shutil.copy2(book, copy)
-        try:
-            done, closed = run_excel([str(PDF_SCRIPT), "-Book", str(copy), "-Sheet", sheet, "-Printer", printer],
-                                     PDF_TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с") from exc
+        # окно активации Office сбило Excel до печати — запускаем заново (до 3 раз); после «PRINTING» не повторяем,
+        # чтобы лист не вышел дважды (GO-OKA 02.11.2026)
+        for attempt in range(3):
+            if attempt:
+                time.sleep(2)
+            try:
+                done, closed = run_excel([str(PDF_SCRIPT), "-Book", str(copy), "-Sheet", sheet, "-Printer", printer],
+                                         PDF_TIMEOUT)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"Excel не ответил за {PDF_TIMEOUT} с") from exc
+            if not done.returncode or "PRINTING" in done.stdout:
+                break
         if done.returncode or "OK" not in done.stdout:
             office = f" Office показывал окно «{'», «'.join(closed)}» — похоже, Office не активирован." if closed else ""
             raise ValueError(f"Excel не напечатал лист: {(done.stderr or done.stdout).strip()[:300]}{office}")

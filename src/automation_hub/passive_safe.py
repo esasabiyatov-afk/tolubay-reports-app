@@ -11,6 +11,7 @@ import os
 from copy import copy
 import shutil
 import subprocess
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -208,10 +209,16 @@ EXCEL_TIMEOUT = 90  # секунд; окна Office («Активируйте Of
 def _excel_write(book: Path, plan: dict[str, Any], plan_path: Path) -> None:
     """Перенос значений самим Excel. Если Excel завис — снимаем только наш Excel."""
     plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
-    try:
-        completed, _ = run_excel([str(EXCEL_SCRIPT), "-Book", str(book), "-Plan", str(plan_path)], EXCEL_TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"Excel не ответил за {EXCEL_TIMEOUT} с") from exc
+    # окно активации Office сбило Excel — запускаем заново (до 3 раз): книга — копия, сохраняется только в конце
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2)
+        try:
+            completed, _ = run_excel([str(EXCEL_SCRIPT), "-Book", str(book), "-Plan", str(plan_path)], EXCEL_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"Excel не ответил за {EXCEL_TIMEOUT} с") from exc
+        if not completed.returncode and "OK" in completed.stdout:
+            break
     if completed.returncode or "OK" not in completed.stdout:
         detail = completed.stderr.strip() or completed.stdout.strip() or "неизвестная ошибка Excel"
         raise ValueError(f"Excel не смог записать лист: {detail[:300]}")
