@@ -782,7 +782,7 @@ def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
         res_text = _norm(" ".join(d["text"][a:b] for a, b in parts))
         res_text += " " + re.sub(r"[^а-яa-z0-9]", "", res_text)  # для фирм — без пробелов и кавычек
         src = lambda pos, end, check="": {"letter": letter_no(name), "file": name, "page": _page_of(d, pos),
-                                           "kind": d["kind"], "check": check,
+                                           "kind": d["kind"], "check": check, "pos": pos,
                                            "snippet": d["text"][max(0, pos - 100):end + 100]}
         rows = []
         for item in find_people(d["text"]):
@@ -845,6 +845,8 @@ def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
             if pb and r["birth"] and pb != r["birth"] and not r["sources"][0]["check"]:
                 r["sources"][0]["check"] = f"дата рождения {r['birth']}, а по ПИН {pb} — проверьте"
                 bad += 1
+        # по порядку в письме (страница, место на странице) — удобно сверять с PDF (заказчик 02.11.2026)
+        local.sort(key=lambda r: r["sources"][0]["pos"])
         d["people"], d["lost"], d["bad"], d["res"] = len(local), lost, bad, bool(parts)
         d["fallback"] = bool(parts) and not in_res
         people += local
@@ -903,7 +905,9 @@ def merge_people(parsed: list[dict[str, Any]]) -> list[dict[str, Any]]:
             next((s["check"] for s in row["sources"] if s.get("check")), "") \
             if all(s.get("check") for s in row["sources"]) else ""
         row["letters"] = sorted({s["letter"] for s in row["sources"]}, key=lambda x: int(x or 0))
-    return out
+    # по порядку файлов и страниц — где лицо встретилось впервые (заказчик 02.11.2026: сверяю по PDF постранично)
+    first = lambda r: min((int(s["letter"] or 0), s["page"], s.get("pos", 0)) for s in r["sources"])
+    return sorted(out, key=first)
 
 def parse_batch(folder: str | Path) -> dict[str, Any]:
     folder = Path(folder)
