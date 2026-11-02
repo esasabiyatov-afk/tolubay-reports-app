@@ -10,7 +10,13 @@ New-Item -ItemType Directory -Force -Path $Target | Out-Null
 $keepFiles = '.env', 'passive-settings.json', 'statements-templates.json', 'templates.json', 'topup-cashiers.json', 'payments-bik.json','app.log', 'app.log.1'
 $keepDirs = (Join-Path $Target 'app\passive-work'), (Join-Path $Target 'app\passive-test'), (Join-Path $Target 'app\ready-reports')
 # /E — с подпапками, без удаления лишнего; /XF и /XD — данные пользователей; /R /W — занятый файл повторить пару раз
-robocopy $source $Target /E /XF @keepFiles /XD @keepDirs /R:2 /W:3 /NP /NDL /NFL /NJH /NJS
+# tolubay_reports_app.py — последним: по нему ПК видят новую версию; 02.11.2026 03 перезапустился, когда он уже лёг, а
+# src\automation_hub ещё нет, — и остался со старым pssi.py («no attribute 'page_view'»)
+robocopy $source $Target /E /XF @keepFiles tolubay_reports_app.py /XD @keepDirs /R:2 /W:3 /NP /NDL /NFL /NJH /NJS
 $code = $LASTEXITCODE
+if ($code -lt 8) {
+    robocopy $source $Target /E /XF @keepFiles /XD @keepDirs /R:2 /W:3 /NP /NDL /NFL /NJH /NJS
+    $code = $LASTEXITCODE
+}
 if ($code -ge 8) { throw "Не все файлы обновлены (robocopy код $code): возможно, программа запущена из этой папки — закройте её у всех и повторите" }
 "Обновлено: $Target (robocopy код $code)"
