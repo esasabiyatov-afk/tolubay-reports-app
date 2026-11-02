@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import zipfile
 from datetime import date
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 PSSI_ROOT = Path(r"R:\Банк\Управление бухгалтерского учета и отчетности\Операционный отдел\Запросы\ПССИ")
+INBOX = Path(r"R:\ALL")  # сюда кладут новые партии («ПССИ от 30.10.26»); в архив — кнопкой (заказчик 02.11.2026)
 ANSWER_NAME = "ОТВЕТ ПССИ.docx"
 FOLDER_DATE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(\d{2,4})")
 MONTHS_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
@@ -68,10 +71,48 @@ def numbers_text(nos: list[str]) -> str:
     return ", ".join(vals)
 
 
+def archive_dir(folder: Path) -> Path:
+    """Куда переносить партию из R:\\ALL: «...\\ПССИ\\<год из даты папки>\\<то же имя>». Архивная — она сама."""
+    if PSSI_ROOT.resolve() in folder.resolve().parents:
+        return folder
+    when = folder_date(folder.name)
+    return year_dir(int(when[6:]) if when else None) / folder.name
+
+
+def inbox_batches() -> list[Path]:
+    """Новые партии в R:\\ALL («ПССИ от 30.10.26» с PDF), которых ещё нет в архиве."""
+    try:
+        dirs = [p for p in INBOX.iterdir() if p.is_dir() and re.match(r"(?i)псси", p.name)]
+    except OSError:
+        return []
+    return [p for p in dirs if letters(p) and not archive_dir(p).exists()]
+
+
+def archive_batch(folder: Path) -> Path:
+    """Кнопка «Перенести в архив»: копия всех файлов папки из R:\\ALL в архив (что уже есть — не трогаем). Из ALL не
+    удаляем."""
+    target = archive_dir(folder)
+    if target == folder:
+        return folder
+    target.mkdir(parents=True, exist_ok=True)
+    for p in folder.iterdir():
+        dst = target / p.name
+        if p.is_file() and not p.name.startswith("~$") and not dst.exists():
+            tmp = dst.with_name("~tmp-" + dst.name)
+            shutil.copy2(p, tmp)
+            os.replace(tmp, dst)
+    return target
+
+
 def list_batches(year: int | None = None) -> list[dict[str, Any]]:
-    """Папки партий (новые сверху): дата из имени, сколько писем, номера, лежит ли уже ответ. В январе — и прошлый год."""
+    """Папки партий (новые сверху): дата из имени, сколько писем, номера, лежит ли уже ответ. В январе — и прошлый год.
+    Самыми первыми — новые из R:\\ALL (inbox), ещё не перенесённые в архив."""
     years = [year] if year else [date.today().year] + ([date.today().year - 1] if date.today().month == 1 else [])
     items = []
+    for p in inbox_batches():
+        pdfs = letters(p)
+        items.append({"path": str(p), "name": p.name, "date": folder_date(p.name), "letters": len(pdfs), "inbox": True,
+                      "numbers": numbers_text([letter_no(x.name) for x in pdfs]), "answered": [], "sort": "9"})
     for y in years:
         root = year_dir(y)
         try:
@@ -666,18 +707,66 @@ def _page_of(doc: dict[str, Any], pos: int) -> int:
     return next(p for p, s in reversed(list(zip(doc["pages"], doc["starts"]))) if s <= pos)
 
 
+ESTABLISH = re.compile(r"УСТАНОВИЛ|У С Т А Н О В И Л")
+# с чего начинается само решение: «Истребовать…», «Наложить арест…», «Представление … удовлетворить»
+ACT = re.compile(r"истребова|наложи|обяза|сн[яи]т|отмен|обрати|удовлетвор|предостав|запрет|взыска|арест|выда|направ|"
+                 r"разреши|приня|отказ|освобод|приостан|возобнов|ходатайств|представлени|заявлени", re.I)
+
+
+def resolve_parts(text: str) -> list[tuple[int, int]]:
+    """Резолютивные части: от «ОПРЕДЕЛИЛ:» / «ПОСТАНОВИЛ:» до следующего «УСТАНОВИЛ» или конца. В склеенной пачке их
+    несколько; кусок от «УСТАНОВИЛ» без своего «ОПРЕДЕЛИЛ» (не распознан — 1550/2026) берём целиком. Нет ни одного
+    «ОПРЕДЕЛИЛ» — пусто (письма, приказы: смотрим весь документ)."""
+    # OCR часто ставит «ОПРЕДЕЛИЛ:» не на место — после самого решения, перед «Судья: … Копия верна» (1556, 1005/2026):
+    # такое не считаем; ни одного настоящего — смотрим весь документ. Уголовные дела (выемка у банков) — тоже весь.
+    # кыргызские («АНЫКТАДЫ», «ТАПТЫ») OCR раскладывает совсем вперемешку (1024/2026) — там весь документ
+    real = [m for m in RESOLVE.finditer(text) if m.group(1)[0] in "ОПР" and ACT.search(text[m.end():m.end() + 150])
+            and not re.search(r"(?i)судья|председательств|копия\s+верна", text[m.end():m.end() + 40])]
+    if not real or re.search(r"уголовн\w*\s+дел", text, re.I):
+        return []
+    cuts = [0] + [m.start() for m in ESTABLISH.finditer(text)] + [len(text)]
+    parts = []
+    for a, b in zip(cuts, cuts[1:]):
+        r = [m.start() for m in real if a <= m.start() < b]
+        if r:
+            parts.append((r[0], b))
+        elif a:
+            parts.append((a, b))
+    return parts
+
+
+def _in_part(row: dict[str, Any], item: dict[str, Any], res_text: str) -> bool:
+    """Фамилия (как в тексте, первые 5 букв) или название фирмы есть в резолютивной части. Первую букву OCR портит
+    («29.0сукеевой») — тогда ищем буквы со 2-й по 6-ю. Короткие («Хэ», «Ли») — считаем, что есть."""
+    w = _org_core(row["name"]) if item["form"] == "org" else _norm(item["parts"][0].split()[0])
+    return len(w) < 3 or w[:5] in res_text or len(w) >= 6 and w[1:6] in res_text
+
+
 def parse_letter(name: str, pages: list[str]) -> dict[str, Any]:
-    """Одно письмо (PDF): документы и лица в них, по документам (лицо в документе — один раз)."""
+    """Одно письмо (PDF): документы и лица в них, по документам (лицо в документе — один раз). Как отдел (02.11.2026):
+    должник — тот, чья фамилия есть в резолютивной части («ОПРЕДЕЛИЛ:», «ПОСТАНОВИЛ:»); полное ФИО, дата рождения и
+    ИНН — из любого места документа (в части OCR часто рвёт список: «Джаманкулова Эльну»). В части никого не нашли
+    (или её нет — письма, приказы) — весь документ."""
     docs = split_docs(pages)
     people: list[dict[str, Any]] = []
     for d in docs:
-        local: list[dict[str, Any]] = []
+        parts = resolve_parts(d["text"])
+        res_text = _norm(" ".join(d["text"][a:b] for a, b in parts))
+        res_text += " " + re.sub(r"[^а-яa-z0-9]", "", res_text)  # для фирм — без пробелов и кавычек
+        rows = []
         for item in find_people(d["text"]):
             row = {"name": nominative(item), "form": item["form"], "birth": item.get("birth") or "",
                    "inn": item.get("inn") or "", "sources": [{
                        "letter": letter_no(name), "file": name, "page": _page_of(d, item["pos"]), "kind": d["kind"],
                        "snippet": d["text"][max(0, item["pos"] - 100):item["end"] + 100]}]}
             if person_key(row["name"])[0]:
+                rows.append((bool(parts) and _in_part(row, item, res_text), row))
+        in_res = any(res for res, _ in rows)
+        named = [r for res, r in rows if res]
+        local: list[dict[str, Any]] = []
+        for res, row in rows:
+            # то же лицо, но в части OCR исказил фамилию («Жалаловой» вместо «Жапаловой», 1554) — тоже берём
+            if res or not in_res or any(same_person(r, row, True) for r in named):
                 _join(local, row, loose=True)
         people += local
     return {"file": name, "no": letter_no(name), "pages": len(pages),
@@ -753,13 +842,25 @@ SIGN = re.compile(r"^\s*(?:Зам\.|Заместитель|Начальник|С
 
 
 def make_answer(folder: str | Path, head: str, names: list[str], extra: list[str]) -> Path:
-    """«ОТВЕТ ПССИ.docx» в папке партии по образцу последнего ответа: шапка и подписи — оттуда, дата — сегодня;
-    абзац «Настоящим…», нумерованный список лиц, «Кроме:» и найденные счета. Существующий файл не перезаписываем."""
+    """«ОТВЕТ ПССИ.docx» в папке партии (см. answer_bytes). Существующий файл не перезаписываем."""
     folder = Path(folder)
     out = folder / ANSWER_NAME
     if out.exists():
         raise FileExistsError(f"Ответ уже есть: {out.name} — откройте его в папке партии")
-    tpl = answer_template(folder)
+    data = answer_bytes(folder, head, names, extra)
+    tmp = out.with_name("~tmp-" + out.name)
+    tmp.write_bytes(data)
+    if out.exists():
+        tmp.unlink()
+        raise FileExistsError(f"Ответ уже есть: {out.name}")
+    os.replace(tmp, out)
+    return out
+
+
+def answer_bytes(folder: str | Path, head: str, names: list[str], extra: list[str]) -> bytes:
+    """Ворд ответа по образцу последнего ответа-служебки года: шапка и подписи — оттуда, дата — сегодня; абзац
+    «Настоящим…», нумерованный список лиц, «Кроме:» и найденные счета. Для кнопки «Скачать» — без записи на R:."""
+    tpl = answer_template(archive_dir(Path(folder)))
     if tpl is None:
         raise FileNotFoundError("Нет ни одного прошлого ответа-служебки (.docx) — не с чего взять шапку и подписи")
     z = zipfile.ZipFile(tpl)
@@ -781,16 +882,12 @@ def make_answer(folder: str | Path, head: str, names: list[str], extra: list[str
         body += [_para(ppr_k, rpr_k, "Кроме:")] + [_para(ppr_ki, rpr_ki, e) for e in extra if e.strip()]
     new_xml = xml[:paras[main].start()] + "".join(body) + xml[paras[last].end():]
     new_xml = _set_date(new_xml)
-    tmp = out.with_name("~tmp-" + out.name)
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
         for info in z.infolist():
             dst.writestr(info, new_xml.encode("utf8") if info.filename == "word/document.xml" else z.read(info.filename))
     z.close()
-    if out.exists():
-        tmp.unlink()
-        raise FileExistsError(f"Ответ уже есть: {out.name}")
-    os.replace(tmp, out)
-    return out
+    return buf.getvalue()
 
 
 def _set_date(xml: str) -> str:
