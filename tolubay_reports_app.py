@@ -1251,37 +1251,90 @@ def tc_run(service: "ReportService", path_text: str, text: str) -> dict[str, Any
         # отчёты независимы — одновременно на нескольких сессиях АБС (по очереди ~30 с, дольше всех — депозиты ~19 с);
         # у каждой выписки своя папка, чтобы одноимённые файлы не затёрли друг друга
         pnl_accounts = [("income", a) for a in tc.INCOME_ACCOUNTS] + [("expense", a) for a in tc.EXPENSE_ACCOUNTS]
-        tasks = [lambda c: c.deposits_full_report(day, Path(tmp) / "dep", tc.REPORT_COLUMNS),
-                 lambda c: c.execute_report(f"{ROOT}/BalanceGroupsStatementReport/Execute", fields, Path(tmp) / "corr",
-                                            fallback_name="corr").path,
-                 *[lambda c, i=i, a=a: c.account_statement_xls(a, day, Path(tmp) / f"pnl-{i}", None)
+
+        # ошибка одного отчёта АБС (03.11.2026: «Общий отчет по депозитам» падал в самой АБС) не роняет всю сверку —
+        # остальные части показываем, у сломанной — пометка с текстом ошибки
+        def soft(task: Any) -> Any:
+            def run(c: Any) -> Any:
+                try:
+                    return task(c)
+                except AuthenticationError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    return exc
+            return run
+
+        tasks = [soft(lambda c: c.deposits_full_report(day, Path(tmp) / "dep", tc.REPORT_COLUMNS)),
+                 soft(lambda c: c.execute_report(f"{ROOT}/BalanceGroupsStatementReport/Execute", fields,
+                                                 Path(tmp) / "corr", fallback_name="corr").path),
+                 *[soft(lambda c, i=i, a=a: c.account_statement_xls(a, day, Path(tmp) / f"pnl-{i}", None))
                    for i, (_, a) in enumerate(pnl_accounts)]]
         report, stmt, *statements = service.with_relogin(lambda: service.require_client().parallel(tasks))
-        _acc_check(stmt, day)
-        balances = tc.abs_corr_balances(stmt)
-        totals, clients, branches = tc.abs_liabilities(report)
-        pnl_abs = {"income": 0.0, "expense": 0.0}
-        for (key, acc), xls in zip(pnl_accounts, statements):
-            pnl_abs[key] += tc.statement_turnover(xls, acc)
+
+        def part(name: str, read: Any) -> tuple[Any, str]:
+            try:
+                return read(), ""
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Сверка казначейства] {d}: {name}: {exc}", flush=True)
+                text = str(exc).removeprefix(name + ": ")
+                return None, f"{name} из АБС не получен: {text}"
+
+        def corr_read() -> Any:
+            if isinstance(stmt, Exception):
+                raise stmt
+            _acc_check(stmt, day)
+            return tc.abs_corr_balances(stmt)
+
+        def liab_read() -> Any:
+            if isinstance(report, Exception):
+                raise report
+            return tc.abs_liabilities(report)
+
+        def pnl_read() -> Any:
+            sums = {"income": 0.0, "expense": 0.0}
+            for (key, acc), xls in zip(pnl_accounts, statements):
+                if isinstance(xls, Exception):
+                    raise xls
+                sums[key] += tc.statement_turnover(xls, acc)
+            return sums
+
+        balances, corr_error = part("Остатки корсчетов («Сводная выписка по балансовым группам»)", corr_read)
+        liabilities, liab_error = part("«Общий отчет по депозитам»", liab_read)
+        pnl_abs, pnl_error = part("Выписки по счетам доходов/расходов", pnl_read)
+
+    def row(base: dict[str, Any], t: float, a: float | None) -> dict[str, Any]:
+        t = round(t, 2)
+        if a is None:
+            return {**base, "treasury": t, "abs": None, "diff": None}
+        return {**base, "treasury": t, "abs": round(a, 2), "diff": round(a - t, 2)}
+
     pnl = []
     for key, label in (("income", "Операционные доходы за день (сом)"), ("expense", "Операционные расходы за день (сом)")):
-        t, a = round(sheet["pnl"].get(key, 0.0), 2), round(pnl_abs[key], 2)
-        pnl.append({"label": label, "treasury": t, "abs": a, "diff": round(a - t, 2)})
-    tre_clients = tc.treasury_clients(book, day)
+        pnl.append(row({"label": label}, sheet["pnl"].get(key, 0.0), None if pnl_abs is None else pnl_abs[key]))
     corr = []
     for (bank, cur), value in sorted(sheet["corr"].items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        a = round(balances.get((bank, cur), 0.0), 2)
-        corr.append({"bank": bank, "currency": cur, "treasury": round(value, 2), "abs": a, "diff": round(a - value, 2)})
+        corr.append(row({"bank": bank, "currency": cur}, value, None if balances is None else balances.get((bank, cur), 0.0)))
     liab = []
+    if liabilities is not None:
+        totals, clients, branches = liabilities
+        tre_clients = tc.treasury_clients(book, day)
     for cur, value in sheet["liabilities"].items():
+        if liabilities is None:
+            liab.append(row({"currency": cur, "branches": 0.0, "details": []}, value, None))
+            continue
         a = round(totals.get(cur, 0.0), 2)
         b = round(branches.get(cur, 0.0), 2)
         liab.append({"currency": cur, "treasury": round(value, 2), "abs": a, "diff": round(a - value, 2),
                      "branches": b, "diff_no_branches": round(a - b - value, 2),
                      "details": tc.differences(clients.get(cur, {}), tre_clients.get(cur, {})) if abs(a - value) >= 0.01 else []})
-    ok = all(abs(x["diff"]) < 0.01 for x in corr + liab + pnl)
-    print(f"[Сверка казначейства] {d}: {'всё сошлось' if ok else 'есть расхождения'}", flush=True)
-    return {"day": d, "file": book.name, "ok": ok, "corr": corr, "liabilities": liab, "pnl": pnl}
+    errors = [e for e in (corr_error, liab_error, pnl_error) if e]
+    if len(errors) == 3:
+        raise ValueError("АБС не отдала ни одного отчёта: " + "; ".join(errors))
+    ok =all(x["diff"] is None or abs(x["diff"]) < 0.01 for x in corr + liab + pnl)
+    print(f"[Сверка казначейства] {d}: {'всё сошлось' if ok else 'есть расхождения'}"
+          f"{' (частично: ' + str(len(errors)) + ' отчёт(а) АБС не получено)' if errors else ''}", flush=True)
+    return {"day": d, "file": book.name, "ok": ok, "corr": corr, "liabilities": liab, "pnl": pnl,
+            "errors": {"corr": corr_error, "liabilities": liab_error, "pnl": pnl_error}}
 
 
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
@@ -3337,12 +3390,15 @@ function tcInfo(t,c){let e=document.getElementById('tc_info');e.className=c||'no
 function tcShow(x){window.__tcFile=x.file||'';document.getElementById('tc_name').textContent=x.name||('нет файла «…akp…» в '+x.folder+' — выберите кнопкой «…»');let s=document.getElementById('tc_day');s.innerHTML='';(x.days||[]).slice().reverse().forEach(d=>s.add(new Option(d,d)));if(x.day)s.value=x.day}
 async function tcState(){try{tcShow(await api('/api/tcheck-state',{file:window.__tcFile||''}))}catch(e){tcInfo(e.message,'error')}}
 async function tcPick(){try{let x=await api('/api/tcheck-pick',{file:window.__tcFile||''});if(!x.cancel)tcShow(x)}catch(e){tcInfo(e.message,'error')}}
-function tcRow(c,label){let ok=Math.abs(c.diff)<0.01;return '<tr class="'+(ok?'':'dup')+'"><td>'+label+'</td><td>'+c.currency+'</td><td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td></tr>'}
+function tcCells(c){if(c.diff==null)return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">—</td><td class="n">нет отчёта АБС</td>';let ok=Math.abs(c.diff)<0.01;return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td>'}
+function tcCls(c){return c.diff==null||Math.abs(c.diff)<0.01?'':'dup'}
+function tcErr(t){return t?'<p class="error">'+nfEsc(t)+'. Эта часть не сверена — остальное ниже сверено.</p>':''}
+function tcRow(c,label){return '<tr class="'+tcCls(c)+'"><td>'+label+'</td><td>'+c.currency+'</td>'+tcCells(c)+'</tr>'}
 async function tcRun(){let d=v('tc_day');if(!window.__tcFile||!d){tcInfo('Выберите файл и день','error');return}let r=document.getElementById('tc_result');r.innerHTML='';tcInfo('Сверяю: остатки корсчетов и «Общий отчет по депозитам» (до минуты)…');
-try{let x=await api('/api/tcheck-run',{file:window.__tcFile,date:d});tcInfo(x.ok?'Всё сошлось ('+x.file+', '+x.day+')':'Есть расхождения ('+x.file+', '+x.day+')',x.ok?'ok':'error');
-let h='<h2>Корсчета</h2><table class="tp"><tr><th>Банк</th><th>Вал.</th><th>Казначейство</th><th>АБС</th><th>Разница (АБС − казн.)</th></tr>'+x.corr.map(c=>tcRow(c,nfEsc(c.bank))).join('')+'</table>';
-h+='<h2>Итого обязательств</h2><table class="tp"><tr><th></th><th>Вал.</th><th>Казначейство</th><th>АБС (5 продуктов)</th><th>Разница (АБС − казн.)</th></tr>'+x.liabilities.map(c=>tcRow(c,'Итого')).join('')+'</table>';
-h+='<h2>Операционные доходы и расходы</h2><table class="tp"><tr><th></th><th>Казначейство</th><th>АБС (выписки)</th><th>Разница (АБС − казн.)</th></tr>'+x.pnl.map(c=>{let ok=Math.abs(c.diff)<0.01;return '<tr class="'+(ok?'':'dup')+'"><td>'+c.label+'</td><td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td></tr>'}).join('')+'</table>';
+try{let x=await api('/api/tcheck-run',{file:window.__tcFile,date:d});let er=x.errors||{},part=er.corr||er.liabilities||er.pnl;tcInfo((x.ok?(part?'Сверено частично, в сверенном всё сошлось':'Всё сошлось'):'Есть расхождения'+(part?' (сверено частично)':''))+' ('+x.file+', '+x.day+')',x.ok&&!part?'ok':'error');
+let h='<h2>Корсчета</h2>'+tcErr(er.corr)+'<table class="tp"><tr><th>Банк</th><th>Вал.</th><th>Казначейство</th><th>АБС</th><th>Разница (АБС − казн.)</th></tr>'+x.corr.map(c=>tcRow(c,nfEsc(c.bank))).join('')+'</table>';
+h+='<h2>Итого обязательств</h2>'+tcErr(er.liabilities)+'<table class="tp"><tr><th></th><th>Вал.</th><th>Казначейство</th><th>АБС (5 продуктов)</th><th>Разница (АБС − казн.)</th></tr>'+x.liabilities.map(c=>tcRow(c,'Итого')).join('')+'</table>';
+h+='<h2>Операционные доходы и расходы</h2>'+tcErr(er.pnl)+'<table class="tp"><tr><th></th><th>Казначейство</th><th>АБС (выписки)</th><th>Разница (АБС − казн.)</th></tr>'+x.pnl.map(c=>'<tr class="'+tcCls(c)+'"><td>'+c.label+'</td>'+tcCells(c)+'</tr>').join('')+'</table>';
 x.liabilities.filter(c=>c.details.length).forEach(c=>{h+='<details><summary>Откуда разница по '+c.currency+' (клиенты, у кого суммы не совпали)</summary><p class="note">Счета филиалов (Запад, БФ) в сверку не входят — в АБС они на '+tcFmt(c.branches)+'</p><table class="tp"><tr><th>Клиент</th><th>Казначейство</th><th>АБС</th><th>Разница</th></tr>'+c.details.map(t=>'<tr><td>'+nfEsc(t.name)+'</td><td class="n">'+tcFmt(t.treasury)+'</td><td class="n">'+tcFmt(t.abs)+'</td><td class="n">'+tcFmt(t.diff)+'</td></tr>').join('')+'</table></details>'});
 r.innerHTML=h}catch(e){tcInfo(e.message,'error')}}
 let pmRows={pm:[],gr:[]},pmStateP=null;const PM_KIND={pm:'clearing',gr:'gross'};
