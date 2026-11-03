@@ -1324,7 +1324,16 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
         files: list[Path] = []
 
         def report(path: str, fields: dict[str, Any], name: str) -> Path:
-            got = client.execute_report(f"{ROOT}/{path}/Execute", fields, tmp, fallback_name=name)
+            # 03.11.2026: выписка 20201 за 02.11 (6570 строк, обычно ~2000) — АБС 4 мин, утром рвёт/502; повторяем
+            for attempt in range(3):
+                try:
+                    got = client.execute_report(f"{ROOT}/{path}/Execute", fields, tmp, fallback_name=name)
+                    break
+                except ProtocolError:
+                    if attempt == 2:
+                        raise
+                    print(f"[Формы НБ] {name}: АБС оборвала ответ, повтор через 30 с", flush=True)
+                    time.sleep(30)
             target = tmp / name
             got.path.replace(target)
             return target
