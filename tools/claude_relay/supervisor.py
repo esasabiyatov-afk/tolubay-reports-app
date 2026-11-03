@@ -30,7 +30,9 @@ LAST_ERROR = WORK / "new-version-error.txt"  # почему упала нова�
 HUNG = 180                        # без признака жизни столько секунд — завис
 HEALTHY = 600                     # столько проработала без сбоев — годится в запасные
 MAX_REPAIRS = 2
-SHUTDOWN_CODE = 0x40010004        # Windows закрыл процесс при выключении/выходе — не сбой relay
+# Windows закрыл процесс при выключении/выходе (0x40010004) или не дал запуститься во время выхода (0xC000026B) —
+# не сбой relay
+SHUTDOWN_CODES = (0x40010004, 0xC000026B)
 PY = str(Path(sys.executable).with_name("python.exe"))  # pythonw -> python.exe рядом (Python_portable)
 
 
@@ -142,7 +144,7 @@ def main():
         code, worked, hung = run_once(folder, mode)
         if code == 0 and not hung:
             continue  # relay вышел сам: код изменился — запустить снова (новую версию)
-        if code == SHUTDOWN_CODE:
+        if code in SHUTDOWN_CODES:
             log(f"relay ({mode}) закрыт Windows (выключение/выход) — это не сбой")
             time.sleep(5)
             continue
