@@ -531,11 +531,13 @@ class TolubayClient:
         field_names: tuple[str, ...] = (),
         approval: ActionApproval | None = None,
         timeout: float | None = None,
+        once: bool = False,
     ) -> tuple[bytes, Message, str]:
         url = self._policy.validate(method, path, field_names=field_names, approval=approval)
         # Ответ АБС иногда обрывается — повторяем чтение и формирование отчётов (вход тоже можно повторить).
         # Запрос по разовому разрешению (запись) не повторяем никогда: повтор мог бы провести проводку дважды.
-        attempts = 1 if approval is not None else 3
+        # once — без повторов (тяжёлый отчёт: повтор только нагружает АБС, Формы НБ 03.11.2026)
+        attempts = 1 if approval is not None or once else 3
         for attempt in range(1, attempts + 1):
             request = Request(url, data=data, headers=headers or {}, method=method.upper())
             try:
@@ -581,6 +583,7 @@ class TolubayClient:
         *,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        once: bool = False,
     ) -> tuple[bytes, Message, str]:
         normalized = {
             key: "" if value is None else str(value).lower() if isinstance(value, bool) else str(value)
@@ -599,6 +602,7 @@ class TolubayClient:
             headers=request_headers,
             field_names=tuple(fields),
             timeout=timeout,
+            once=once,
         )
 
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1530,6 +1534,8 @@ class TolubayClient:
         output_dir: str | Path,
         *,
         fallback_name: str = "report",
+        timeout: float = 300,
+        once: bool = False,
     ) -> ReportDownloadResult:
         """Generate and download a catalogued read-only report form."""
         self._require_authenticated()
@@ -1542,7 +1548,7 @@ class TolubayClient:
             raise PermissionError(f"Report route is not in the read-only allowlist: {normalized_path}")
 
         # АБС формирует отчёт, пока держит запрос: 4.9 за неделю — 110 с (26.10.2026), 30 с не хватало
-        body, headers, final_url = self._post_form(normalized_path, dict(fields), timeout=300)
+        body, headers, final_url = self._post_form(normalized_path, dict(fields), timeout=timeout, once=once)
         content_type = headers.get_content_type()
         destination_dir = Path(output_dir).expanduser().resolve()
         if content_type != "text/html":
