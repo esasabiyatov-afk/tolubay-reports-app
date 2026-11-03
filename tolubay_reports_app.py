@@ -1028,13 +1028,23 @@ def nbf_settings() -> dict[str, Any]:
         return {}
 
 
-def nbf_save_to(to: str) -> str:
+def nbf_save_to(to: str, wait: int | None = None) -> str:
     settings = nbf_settings()
     settings["to"] = to.strip()
+    if wait is not None:
+        settings["wait"] = wait
     tmp = NBF_SETTINGS.with_suffix(".tmp")
     tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, NBF_SETTINGS)
     return settings["to"]
+
+
+def nbf_wait() -> int:
+    """Сколько секунд ждать каждую выписку групп (поле на вкладке, запоминается; по умолчанию 90)."""
+    try:
+        return min(900, max(30, int(nbf_settings().get("wait", 90))))
+    except (TypeError, ValueError):
+        return 90
 
 
 def nbf_report_day(service: "ReportService") -> date:
@@ -1053,7 +1063,7 @@ def nbf_state(service: "ReportService", text: str = "") -> dict[str, Any]:
     treasury, loans = nbkr_forms.find_sources(nbf_all_dir(), day)
     return {"day": day.strftime("%d.%m.%Y"), "to": nbf_settings().get("to", ""),
             "treasury": treasury.name if treasury else "", "loans": loans.name if loans else "",
-            "monday": day.weekday() == 0, "groups": list(nbkr_forms.GROUPS)}
+            "monday": day.weekday() == 0, "groups": list(nbkr_forms.GROUPS), "wait": nbf_wait()}
 
 
 # ---------- мини-вкладка «Выписка в ALL»: выписка по счёту из «Массива лицевых счетов» → R:\ALL ----------
@@ -1291,11 +1301,12 @@ def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
 
 
 def nbf_run(service: "ReportService", text: str, to: str, login: str, password: str,
-            parts: list[str] | None = None) -> dict[str, Any]:
+            parts: list[str] | None = None, wait: Any = None) -> dict[str, Any]:
     """Формы 1, 2, пробный баланс и 10 сводных выписок за день → письмо в Outlook (только чтение АБС).
 
     Вход — личный (у общего входа нет карточек депозитов филиалов); логин и пароль нигде не сохраняются.
     parts — что формировать (галочки: form1, form2, trial, номера групп); None — всё.
+    wait — сколько секунд ждать каждую выписку групп (30–900; None — как в прошлый раз).
     """
     from automation_hub import nbkr_forms as nf
     from automation_hub.tolubay import ROOT
@@ -1303,6 +1314,15 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
     want = set(["form1", "form2", "trial", *nf.GROUPS] if parts is None else parts)
     if not want:
         raise ValueError("Отметьте галочкой хотя бы один отчёт")
+    if wait is None or str(wait).strip() == "":
+        wait = nbf_wait()
+    else:
+        try:
+            wait = int(str(wait).strip())
+        except ValueError:
+            raise ValueError("Ожидание выписки — число секунд (от 30 до 900)") from None
+        if not 30 <= wait <= 900:
+            raise ValueError("Ожидание выписки — от 30 до 900 секунд")
     day = datetime.strptime(text.strip(), "%d.%m.%Y").date()
     to = to.strip()
     if not re.fullmatch(r"[^@\s;,]+@[^@\s;,]+\.[^@\s;,]+([;,]\s*[^@\s;,]+@[^@\s;,]+\.[^@\s;,]+)*", to):
@@ -1330,9 +1350,9 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
 
         def report(path: str, fields: dict[str, Any], name: str, *, quick: bool = False) -> Path:
             # 03.11.2026: выписка 20201 за 02.11 (6570 строк, обычно ~2000) — АБС 4+ мин, утром рвёт/502.
-            # quick (выписки): одна попытка, ждём 90 с — не успела, письмо без неё (выписку формируют сами)
+            # quick (выписки): одна попытка, ждём wait с (поле, по умолчанию 90) — не успела, письмо без неё
             if quick:
-                got = client.execute_report(f"{ROOT}/{path}/Execute", fields, tmp, fallback_name=name, timeout=90, once=True)
+                got = client.execute_report(f"{ROOT}/{path}/Execute", fields, tmp, fallback_name=name, timeout=wait, once=True)
             else:
                 for attempt in range(3):
                     try:
@@ -1372,7 +1392,7 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
                     "ExcludeRevaluationTransactions.Value": "true", "Value": "XLS"}, nf.statement_name(group), quick=True))
             except (ProtocolError, JobFailedError) as exc:
                 print(f"[Формы НБ] выписка {group} не сформирована: {str(exc)[:100]}", flush=True)
-                notes.append(f"Выписка {group} не сформировалась за 90 с (АБС не успела) — сформируйте её в АБС сами "
+                notes.append(f"Выписка {group} не сформировалась за {wait} с (АБС не успела) — сформируйте её в АБС сами "
                              f"и приложите к письму")
         if not files:
             raise ValueError("Ни один отчёт не сформировался — письмо не создано")
@@ -1381,8 +1401,8 @@ def nbf_run(service: "ReportService", text: str, to: str, login: str, password: 
             nbf_outlook(to, nf.mail_subject(day), body, files)
         finally:
             tmp_holder.cleanup()
-        if nbf_settings().get("to") != to:
-            nbf_save_to(to)
+        if nbf_settings().get("to") != to or nbf_settings().get("wait", 90) != wait:
+            nbf_save_to(to, wait)
         print(f"[Формы НБ] {d}: {len(files)} файлов за {time.monotonic() - started:.0f} с", flush=True)
         return {"day": d, "files": [f.name for f in files], "notes": notes, "accepted": len(accepted),
                 "closed": len(closed), "loans": info["loans"], "form2_days": days, "seconds": round(time.monotonic() - started)}
@@ -2991,6 +3011,7 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <div class="row"><label>За день<input id="nf_date" style="width:110px" onchange="nfState()"></label><label style="flex:1">Кому (почта; несколько — через ;)<input id="nf_to" placeholder="адрес@nbkr.kg"></label></div>
 <div id="nf_src" class="note"></div>
 <div id="nf_parts" class="row" style="flex-wrap:wrap;gap:4px 14px"></div>
+<div class="row"><label>Ждать каждую выписку, секунд<input id="nf_wait" type="number" min="30" max="900" step="10" style="width:80px"></label><span class="note">не успела за это время — письмо без неё, сформируете сами (от 30 до 900; запоминается)</span></div>
 <div class="row"><button onclick="nfRun()" style="padding:8px 18px;font-size:14px"><b>Сформировать и создать письмо</b></button><span id="nf_info" class="note">Формируются только отмеченные галочками. Письмо откроется в Outlook — проверьте и нажмите «Отправить» сами.</span></div>
 <div id="nf_result"></div></section></div>
 <div id="tp_login_box" class="modal hidden"><form onsubmit="tpPostWithLogin(event)" autocomplete="off"><h2>Вход для проведения</h2><p id="tp_login_msg" class="note"></p><label>Ваш логин АБС<input id="tp_lg" autocomplete="off"></label><label>Пароль<input id="tp_pw" type="password" autocomplete="new-password"></label><button><b>Войти и провести</b></button> <button type="button" onclick="tpLoginCancel()">Отмена</button></form></div>
@@ -3257,15 +3278,15 @@ async function tpReprint(){let d=window.__tpDone;if(!d)return;try{tpInfo('Печ
 function nfEsc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function nfInfo(t,c){let e=document.getElementById('nf_info');e.className=c||'note';e.textContent=t}
 async function nfInit(){if(window.__nfInit)return;window.__nfInit=1;await nfState()}
-async function nfState(){let s=document.getElementById('nf_src');s.className='note';s.textContent='Проверяю файлы в R:\\ALL…';try{let x=await api('/api/nbforms-state',{date:v('nf_date')});document.getElementById('nf_date').value=x.day;let to=document.getElementById('nf_to');if(!to.value)to.value=x.to;
+async function nfState(){let s=document.getElementById('nf_src');s.className='note';s.textContent='Проверяю файлы в R:\\ALL…';try{let x=await api('/api/nbforms-state',{date:v('nf_date')});document.getElementById('nf_date').value=x.day;let to=document.getElementById('nf_to');if(!to.value)to.value=x.to;let wt=document.getElementById('nf_wait');if(!wt.value)wt.value=x.wait;
 let pb=document.getElementById('nf_parts');if(!pb.innerHTML)pb.innerHTML=[['form1','Форма №1'],['form2','Форма №2'],['trial','Пробный баланс'],...x.groups.map(g=>[g,'Выписка '+g])].map(([k,t])=>'<label style="display:inline;font-weight:normal"><input type="checkbox" class="nf_part" value="'+k+'" checked style="width:auto"> '+t+'</label>').join('');
 let part=(t,n)=>n?'✓ '+t+': '+nfEsc(n):'<span class="error">✗ '+t+': файла ещё нет</span>';
 s.innerHTML=part('казначейство',x.treasury)+'<br>'+part('кредитный отдел',x.loans)+'<br>'+(x.monday?'Понедельник: остатки на начало дня — по пробному балансу.':'Форма 2 — К3 за каждый день с понедельника.')}catch(e){s.className='error';s.textContent=e.message}}
 function nfParts(){return [...document.querySelectorAll('.nf_part:checked')].map(c=>c.value)}
-function nfRun(){if(!v('nf_to')){nfInfo('Укажите адрес «Кому»','error');return}if(!nfParts().length){nfInfo('Отметьте галочкой хотя бы один отчёт','error');return}if(!confirm('Сформировать отмеченные ('+nfParts().length+') за '+v('nf_date')+' и создать письмо на '+v('nf_to')+'?\nПисьмо только откроется в Outlook — отправляете вы сами.'))return;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.remove('hidden');document.getElementById(document.getElementById('nf_lg').value?'nf_pw':'nf_lg').focus()}
+function nfRun(){if(!v('nf_to')){nfInfo('Укажите адрес «Кому»','error');return}if(!nfParts().length){nfInfo('Отметьте галочкой хотя бы один отчёт','error');return}let w=+v('nf_wait');if(!(w>=30&&w<=900)){nfInfo('Ожидание выписки — от 30 до 900 секунд','error');return}if(!confirm('Сформировать отмеченные ('+nfParts().length+') за '+v('nf_date')+' и создать письмо на '+v('nf_to')+'?\nПисьмо только откроется в Outlook — отправляете вы сами.'))return;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.remove('hidden');document.getElementById(document.getElementById('nf_lg').value?'nf_pw':'nf_lg').focus()}
 function nfLoginCancel(){document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');nfInfo('Отменено','error')}
 async function nfRunWithLogin(e){e.preventDefault();let lg=v('nf_lg'),pw=document.getElementById('nf_pw').value;document.getElementById('nf_pw').value='';document.getElementById('nf_login_box').classList.add('hidden');let r=document.getElementById('nf_result');r.innerHTML='';nfInfo('Формирую отмеченные… (до 2–4 минут)');
-try{let x=await api('/api/nbforms-run',{date:v('nf_date'),to:v('nf_to'),login:lg,password:pw,parts:nfParts()});nfInfo('Готово за '+x.seconds+' с — письмо открыто в Outlook, проверьте и нажмите «Отправить»','ok');
+try{let x=await api('/api/nbforms-run',{date:v('nf_date'),to:v('nf_to'),login:lg,password:pw,parts:nfParts(),wait:v('nf_wait')});nfInfo('Готово за '+x.seconds+' с — письмо открыто в Outlook, проверьте и нажмите «Отправить»','ok');
 r.innerHTML='<ol>'+x.files.map(f=>'<li>'+nfEsc(f)+'</li>').join('')+'</ol><p class="note">Кредитов: '+x.loans+'; принятых вкладов: '+x.accepted+'; закрытых: '+x.closed+'; дней в форме 2: '+x.form2_days+'</p>'+x.notes.map(n=>'<p class="warn">'+nfEsc(n)+'</p>').join('')}catch(e){nfInfo(e.message,'error')}}
 function asInfo(t,c){let e=document.getElementById('as_info');e.className=c||'note';e.textContent=t}
 async function asState(){try{let x=await api('/api/accstmt-state',{date:v('as_date'),corr_date:v('cs_date')});document.getElementById('as_date').value=x.day;document.getElementById('cs_date').value=x.corr_day;document.getElementById('as_folder').textContent=x.folder;document.getElementById('as_name').textContent='Файл: '+x.name+(x.exists?' — за этот день уже есть, будет заменён':'');window.__asAsk=x}catch(e){asInfo(e.message,'error')}}
@@ -3662,7 +3683,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/nbforms-run":  # личный вход каждый раз; письмо только открывается в Outlook
                     payload = nbf_run(service, str(data.get("date", "")), str(data.get("to", "")),
                                       str(data.get("login", "")), str(data.get("password", "")),
-                                      None if data.get("parts") is None else [str(p) for p in data["parts"]])
+                                      None if data.get("parts") is None else [str(p) for p in data["parts"]],
+                                      data.get("wait"))
                 elif path == "/api/topup-day":  # опердень формы «Новая проводка» — им уйдут проводки
                     form = service.with_relogin(lambda: service.require_client().transaction_form())
                     payload = {"day": datetime.fromisoformat(form["date"][:19]).strftime("%d.%m.%Y")}
