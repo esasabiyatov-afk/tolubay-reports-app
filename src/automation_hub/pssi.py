@@ -25,7 +25,8 @@ from pathlib import Path
 from typing import Any
 
 PSSI_ROOT = Path(r"R:\Банк\Управление бухгалтерского учета и отчетности\Операционный отдел\Запросы\ПССИ")
-INBOX = Path(r"R:\ALL")  # сюда кладут новые партии («ПССИ от 30.10.26»); в архив — кнопкой (заказчик 02.11.2026)
+INBOX = Path(r"R:\ALL")  # сюда кладут новые партии («ПССИ от 30.10.26»); ALL чистят каждый день — в архив копируем сами
+SHARED = "_правки программы"  # в папке партии архива: общий список (base.json) и правки каждого ПК (<ПК>.json)
 ANSWER_NAME = "ОТВЕТ ПССИ.docx"
 FOLDER_DATE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(\d{2,4})")
 MONTHS_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
@@ -82,18 +83,18 @@ def archive_dir(folder: Path) -> Path:
     return year_dir(int(when[6:]) if when else None) / folder.name
 
 
-def inbox_batches() -> list[Path]:
-    """Новые партии в R:\\ALL («ПССИ от 30.10.26» с PDF), которых ещё нет в архиве."""
+def inbox_batches(all_: bool = False) -> list[Path]:
+    """Партии в R:\\ALL («ПССИ от 30.10.26» с PDF), которых ещё нет в архиве (all_ — все)."""
     try:
         dirs = [p for p in INBOX.iterdir() if p.is_dir() and re.match(r"(?i)псси", p.name)]
     except OSError:
         return []
-    return [p for p in dirs if letters(p) and not archive_dir(p).exists()]
+    return [p for p in dirs if letters(p) and (all_ or not archive_dir(p).exists())]
 
 
 def archive_batch(folder: Path) -> Path:
-    """Кнопка «Перенести в архив»: копия всех файлов папки из R:\\ALL в архив (что уже есть — не трогаем). Из ALL не
-    удаляем."""
+    """Копия всех файлов папки из R:\\ALL в архив (что уже есть — не трогаем). Из ALL не удаляем. Зовём при каждом
+    открытии вкладки (заказчик 04.11.2026: ALL чистят каждый день — работаем сразу из архива)."""
     target = archive_dir(folder)
     if target == folder:
         return folder
