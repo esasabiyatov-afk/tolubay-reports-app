@@ -2570,11 +2570,16 @@ class ReportService:
         os.environ["OD_LOGIN"], os.environ["OD_PASSWORD"] = login.strip(), password
         return {"ok": True}
 
-    def gsfr_answer(self, path: str, lines: list[str], open_doc: bool, print_doc: bool = False) -> dict[str, Any]:
-        """Запрос из ALL\\СКК сначала копируется в архив (папка месяца), ответ ложится рядом с ним; по галочке — печать."""
+    def gsfr_answer(self, path: str, lines: list[str], open_doc: bool, print_doc: bool = False,
+                    replace: bool = False) -> dict[str, Any]:
+        """Запрос из ALL\\СКК сначала копируется в архив (папка месяца), ответ ложится рядом с ним; по галочке — печать.
+        Ответ уже есть — {"exists"}: страница спрашивает «заменить?» и шлёт replace."""
         request = gsfr.archive_request(self._gsfr_request(path))
         no, when = gsfr.request_no(request.name)
-        out = gsfr.make_answer(request, no, when, [str(x) for x in lines])
+        try:
+            out = gsfr.make_answer(request, no, when, [str(x) for x in lines], replace)
+        except FileExistsError:
+            return {"exists": True, "name": gsfr.answer_path(request, no).name, "request": str(request)}
         print_error = ""
         if print_doc:
             try:
@@ -2670,11 +2675,15 @@ class ReportService:
         hits = client.parallel([lambda c, p=p: self._pssi_abs_person(c, p) for p in people])
         return {"people": [{**p, "abs": h} for p, h in zip(people, hits)]}
 
-    def pssi_answer(self, path: str, names: list[str], extra: list[str], open_doc: bool) -> dict[str, Any]:
+    def pssi_answer(self, path: str, names: list[str], extra: list[str], open_doc: bool,
+                    replace: bool = False) -> dict[str, Any]:
         folder = self._pssi_folder(path, archived=True)
         nos = [pssi.letter_no(p.name) for p in pssi.letters(folder)]
         head = pssi.answer_head(pssi.numbers_text(nos), pssi.folder_date(folder.name))
-        out = pssi.make_answer(folder, head, names, extra)
+        try:
+            out = pssi.make_answer(folder, head, names, extra, replace)
+        except FileExistsError:
+            return {"exists": True, "name": pssi.ANSWER_NAME}
         if open_doc:
             try:
                 gsfr.open_doc(out)
@@ -3462,7 +3471,7 @@ function gfKind(x,h){/* «ЗАО СК "АЛМА-ИНШУРЕНС", Накопи�
 function gfAnsAcc(h,old){if(h.payer)return ['проходит плательщиком: '+h.docs+' док. с '+h.first+' по '+h.last];let by={};(h.accounts||[]).forEach(x=>{let k=x.account;let b=by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,kind:gfKind(x,h),docs:0,last:''};let cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu);if(x.opened&&(!b.opened||gfYmd(x.opened)<gfYmd(b.opened)))b.opened=x.opened;if(old){b.docs+=x.docs||0;if((x.last||'')>b.last)b.last=x.last}});return Object.values(by).map(b=>{let s=b.kind.charAt(0).toUpperCase()+b.kind.slice(1)+' за №'+b.account+(b.cur.length?' ('+b.cur.join(', ')+')':'')+(b.opened?' был открыт '+b.opened+'г.':'')+(b.closed?' и закрыт '+b.closed+'г.':'');if(old)s+=b.docs?' Документов по счету '+b.docs+', последний '+b.last+'.':' Операций по счету не было.';return s})}
 function gfYmd(d){d=String(d||'');return d.slice(6)+d.slice(3,5)+d.slice(0,2)}
 function gfText(){let x=GF.res,r=GF.req||{},blocks=[],found=0;x.people.forEach((p,i)=>{let hits=gfHits(p);let use=[...document.querySelectorAll('.gf_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length)return;found++;let a0=use[0],b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let who=p.kind==='тел'?'Номер телефона '+p.name+' указан у клиента '+a0.name+(a0.birth?', '+a0.birth+' г.р.':'')+(gfInn(a0.inn)?', ИНН '+gfInn(a0.inn):''):(p.name||a0.name)+(b&&p.kind!=='юр'?', '+b+' г.р.':'')+(inn?', ИНН '+inn:'');let acc=[];use.forEach(a=>{let old=a.src!=='АБС',ph=gfAnsAcc(a,old);let pre=old?'В старой АБС (ОДБ'+(a.branch?', '+a.branch:'')+'): ':'';if(!ph.length)acc.push(pre+(old?'есть в системе, однако данных по счетам нет.':'есть в системе, счетов нет.'));else ph.forEach((s,k)=>acc.push((k?'':pre)+s))});if(acc.length===1)blocks.push(who+': '+acc[0].charAt(0).toLowerCase()+acc[0].slice(1));else blocks.push(who+':',...acc)});let head='Настоящим на запрос ГСФР №'+(r.no||'')+' от '+(r.date||'')+'г., сообщаем, что относительно лиц, указанных в данном запросе ';document.getElementById('gf_ans').value=!found?head+'никаких сведений не имеется.':found===x.people.length?head+'сведения имеются:\n'+blocks.join('\n'):head+'никаких сведений не имеется, кроме:\n'+blocks.join('\n')}
-async function gfAnswer(pr){let r=GF.req,inf=document.getElementById('gf_ans_info');if(!r)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/gsfr-answer',{path:r.path,lines:document.getElementById('gf_ans').value.split('\n').map(s=>s.trim()).filter(Boolean),open:!pr,print:!!pr});if(x.request&&x.request!==r.path){r.path=x.request;gfInit()}inf.className='note ok';inf.textContent='Сохранено в архив: '+x.path+(pr?(x.printed?' — отправлено на печать':' — напечатать не удалось ('+x.print_error+'), откройте и напечатайте сами'):' — открываю в Word')}catch(e){inf.className='note error';inf.textContent=e.message}}
+async function gfAnswer(pr,rep){let r=GF.req,inf=document.getElementById('gf_ans_info');if(!r)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/gsfr-answer',{path:r.path,lines:document.getElementById('gf_ans').value.split('\n').map(s=>s.trim()).filter(Boolean),open:!pr,print:!!pr,replace:!!rep});if(x.exists){if(x.request&&x.request!==r.path){r.path=x.request;gfInit()}if(confirm('Ответ '+x.name+' уже есть. Заменить его новым?\\n(Если старый правили в Word — эти правки пропадут.)'))return gfAnswer(pr,true);inf.className='note';inf.textContent='Не заменял: '+x.name+' остался прежним';return}if(x.request&&x.request!==r.path){r.path=x.request;gfInit()}inf.className='note ok';inf.textContent='Сохранено в архив: '+x.path+(pr?(x.printed?' — отправлено на печать':' — напечатать не удалось ('+x.print_error+'), откройте и напечатайте сами'):' — открываю в Word')}catch(e){inf.className='note error';inf.textContent=e.message}}
 async function gfReprint(){let r=GF.req,inf=document.getElementById('gf_ans_info');if(!r)return;try{let x=await api('/api/gsfr-print',{path:r.path});inf.className='note ok';inf.textContent='Отправлено на печать: '+x.path}catch(e){inf.className='note error';inf.textContent=e.message}}
 // «Запросы ПССИ»: партия писем (папка PDF) → должники → новая АБС → «ОТВЕТ ПССИ.docx»
 let PQ={b:null,rows:[],res:null,v:{i:-1,z:0,cache:{},got:{},mk:{},prog:0}};
@@ -3525,7 +3534,7 @@ const PQ_MON=['января','февраля','марта','апреля','ма�
 function pqDob(d){let m=String(d||'').match(/^(\d\d)\.(\d\d)\.(\d{4})$/);return m?(+m[1])+' '+PQ_MON[+m[2]-1]+' '+m[3]+' года рождения':d?d+' г.р.':''}
 function pqAcc(h){/* как в ответах отдела: есть открытые счета — пишем их; все закрыты — закрытые */let by={};(h.accounts||[]).forEach(x=>{let k=x.account;let b=by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,kind:gfKind(x,h)};if(b.kind==='счет')b.kind=gfKind(x,h);let cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu);if(x.opened&&(!b.opened||gfYmd(x.opened)<gfYmd(b.opened)))b.opened=x.opened});let all=Object.values(by),open=all.filter(b=>!b.closed);return (open.length?open:all).map(b=>(b.closed?'был открыт счет':'имеет счет')+' «'+b.kind+'»'+(b.cur.length?' ('+b.cur.join(', ')+')':'')+' за №'+b.account+(b.opened?(b.closed?' '+b.opened+'г.':', открыт '+b.opened+'г.'):'')+(b.closed?' и закрыт '+b.closed+'г.':''))}
 function pqAccShort(h){/* счёт на строку: номер, валюта, открыт/закрыт */let by={};(h.accounts||[]).forEach(x=>{let b=by[x.account]=by[x.account]||{cur:[],opened:x.opened,closed:x.closed},cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu)});let k=Object.keys(by);return k.length?k.map(n=>{let b=by[n];return '<b>'+esc(n)+'</b> '+esc(b.cur.join(', '))+(b.closed?' <span class="note">закрыт '+esc(b.closed)+'</span>':' <span class="ok">открыт'+(b.opened?' '+esc(b.opened):'')+'</span>')}).join('<br>'):'<span class="note">счетов нет</span>'}
-function pqText(){/* «не располагаем» — лица без галочки «в Кроме»; отмеченные «в Кроме» — только там (заказчик 02.11.2026) */let x=PQ.res||[],extra=[],names=[];x.forEach((p,i)=>{let hits=p.abs||[],use=[...document.querySelectorAll('.pq_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length){let byInn=hits.find(a=>/^ИНН совпал/.test(pqMatch(p,a).t));names.push(p.name||(byInn&&byInn.name)||'ПИН '+p.inn);return}let a0=use[0],org=p.kind==='юр',b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let acc=[];use.forEach(a=>acc.push(...pqAcc(a)));let s=(p.name||a0.name)+(!org&&b?', '+pqDob(b):'')+(org&&inn?', ИНН '+inn:'')+', '+(acc.length?acc.join('; '):'клиент банка, счетов нет');extra.push(/\.$/.test(s)?s:s+'.')});document.getElementById('pq_names').value=names.join('\n');document.getElementById('pq_extra').value=extra.join('\n');document.getElementById('pq_ans_head').textContent=(PQ.b&&PQ.b.head)||''}async function pqAnswer(){let inf=document.getElementById('pq_ans_info'),lines=id=>document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);if(!PQ.b)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/pssi-answer',{path:PQ.b.path,names:lines('pq_names'),extra:lines('pq_extra'),open:true});inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
+function pqText(){/* «не располагаем» — лица без галочки «в Кроме»; отмеченные «в Кроме» — только там (заказчик 02.11.2026) */let x=PQ.res||[],extra=[],names=[];x.forEach((p,i)=>{let hits=p.abs||[],use=[...document.querySelectorAll('.pq_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length){let byInn=hits.find(a=>/^ИНН совпал/.test(pqMatch(p,a).t));names.push(p.name||(byInn&&byInn.name)||'ПИН '+p.inn);return}let a0=use[0],org=p.kind==='юр',b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let acc=[];use.forEach(a=>acc.push(...pqAcc(a)));let s=(p.name||a0.name)+(!org&&b?', '+pqDob(b):'')+(org&&inn?', ИНН '+inn:'')+', '+(acc.length?acc.join('; '):'клиент банка, счетов нет');extra.push(/\.$/.test(s)?s:s+'.')});document.getElementById('pq_names').value=names.join('\n');document.getElementById('pq_extra').value=extra.join('\n');document.getElementById('pq_ans_head').textContent=(PQ.b&&PQ.b.head)||''}async function pqAnswer(rep){let inf=document.getElementById('pq_ans_info'),lines=id=>document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);if(!PQ.b)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/pssi-answer',{path:PQ.b.path,names:lines('pq_names'),extra:lines('pq_extra'),open:true,replace:rep===true});if(x.exists){if(confirm('Ответ '+x.name+' уже есть. Заменить его новым?\\n(Если старый правили в Word — эти правки пропадут.)'))return pqAnswer(true);inf.className='note';inf.textContent='Не заменял: '+x.name+' остался прежним';return}inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
 function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -3875,7 +3884,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.gsfr_old_login(str(data.get("login", "")), str(data.get("password", "")))
                 elif path == "/api/gsfr-answer":
                     payload = service.gsfr_answer(str(data.get("path", "")), [str(x) for x in data.get("lines") or []],
-                                                  bool(data.get("open", True)), bool(data.get("print", False)))
+                                                  bool(data.get("open", True)), bool(data.get("print", False)),
+                                                  bool(data.get("replace", False)))
                 elif path == "/api/gsfr-print":
                     payload = service.gsfr_print(str(data.get("path", "")))
                 elif path == "/api/gsfr-open":
@@ -3893,7 +3903,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = service.with_relogin(lambda: service.pssi_check(list(data.get("people") or [])))
                 elif path == "/api/pssi-answer":
                     payload = service.pssi_answer(str(data.get("path", "")), [str(x) for x in data.get("names") or []],
-                                                  [str(x) for x in data.get("extra") or []], bool(data.get("open", True)))
+                                                  [str(x) for x in data.get("extra") or []], bool(data.get("open", True)),
+                                                  bool(data.get("replace", False)))
                 elif path == "/api/pssi-answer-file":
                     payload = service.pssi_answer_file(str(data.get("path", "")), [str(x) for x in data.get("names") or []],
                                                        [str(x) for x in data.get("extra") or []])

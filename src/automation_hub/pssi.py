@@ -1023,20 +1023,30 @@ SIGN = re.compile(r"^\s*(?:Зам\.|Заместитель|Начальник|С
                   r"(?![А-Яа-яЁё])", re.I)
 
 
-def make_answer(folder: str | Path, head: str, names: list[str], extra: list[str]) -> Path:
-    """«ОТВЕТ ПССИ.docx» в папке партии (см. answer_bytes). Существующий файл не перезаписываем."""
+def make_answer(folder: str | Path, head: str, names: list[str], extra: list[str], replace: bool = False) -> Path:
+    """«ОТВЕТ ПССИ.docx» в папке партии (см. answer_bytes). Существующий файл заменяем только с replace (человек
+    подтвердил на странице)."""
     folder = Path(folder)
     out = folder / ANSWER_NAME
-    if out.exists():
+    if out.exists() and not replace:
         raise FileExistsError(f"Ответ уже есть: {out.name} — откройте его в папке партии")
     data = answer_bytes(folder, head, names, extra)
     tmp = out.with_name("~tmp-" + out.name)
     tmp.write_bytes(data)
-    if out.exists():
+    if out.exists() and not replace:
         tmp.unlink()
         raise FileExistsError(f"Ответ уже есть: {out.name}")
-    os.replace(tmp, out)
+    replace_file(tmp, out)
     return out
+
+
+def replace_file(tmp: Path, out: Path) -> None:
+    """Готовый ~tmp на место ответа; открытый в Word ответ заменить нельзя — понятная ошибка."""
+    try:
+        os.replace(tmp, out)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise PermissionError(f"{out.name} сейчас открыт в Word — закройте этот ворд и нажмите ещё раз") from None
 
 
 def answer_bytes(folder: str | Path, head: str, names: list[str], extra: list[str]) -> bytes:

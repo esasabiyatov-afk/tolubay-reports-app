@@ -446,14 +446,15 @@ def _runs(ppr: str, rpr: str, text: str) -> str:
     return f'<w:p>{ppr}<w:r>{rpr}<w:t xml:space="preserve">{html.escape(text, quote=False)}</w:t></w:r></w:p>'
 
 
-def make_answer(request_path: str | Path, no: str, req_date: str, lines: list[str]) -> Path:
+def make_answer(request_path: str | Path, no: str, req_date: str, lines: list[str], replace: bool = False) -> Path:
     """Ворд ответа рядом с запросом: шапка и подписи — из последнего ответа, дата — сегодня, текст — lines
-    (первый абзац «Настоящим…», дальше — по абзацу на лицо). Существующий файл не перезаписываем."""
+    (первый абзац «Настоящим…», дальше — по абзацу на лицо). Существующий файл заменяем только с replace (человек
+    подтвердил на странице); образцом тогда берём другой ответ, не заменяемый."""
     request_path = Path(request_path)
     if not no:
         raise ValueError("Не знаю номер запроса")
     out = answer_path(request_path, no)
-    if out.exists():
+    if out.exists() and not replace:
         raise FileExistsError(f"Ответ уже есть: {out.name} — откройте его в папке запроса")
     tpl = answer_template(request_path)
     if tpl is None:
@@ -493,10 +494,14 @@ def make_answer(request_path: str | Path, no: str, req_date: str, lines: list[st
         for item in z.infolist():
             dst.writestr(item, new_xml.encode("utf8") if item.filename == "word/document.xml" else z.read(item.filename))
     z.close()
-    if out.exists():
+    if out.exists() and not replace:
         tmp.unlink()
         raise FileExistsError(f"Ответ уже есть: {out.name}")
-    os.replace(tmp, out)
+    try:
+        os.replace(tmp, out)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise PermissionError(f"{out.name} сейчас открыт в Word — закройте этот ворд и нажмите ещё раз") from None
     return out
 
 
