@@ -179,6 +179,8 @@ def parse_request(path: str | Path) -> dict[str, Any]:
             k = "юр" if ORG.search(t) else "физ"
         if k == "счёт" and name:
             k = "юр" if ORG.search(name) else "физ"
+        if k == "юр" and is_entrepreneur(name):  # «ИП Джумагулов К» — человек, ищем по ФИО
+            k = "ИП"
         birth = "%02d.%02d.%s" % (int(dob.group(1)), int(dob.group(2)), dob.group(3)) if dob else ""
         other = ""
         if k != "юр" and re.search(r"\d", name):  # в ФИО цифр не бывает — разбираем, что это
@@ -266,27 +268,49 @@ def split_person(name: str) -> tuple[str, str, str, str]:
     return s, birth, inn, ", ".join(o for o in other if o)
 
 
+# ИП/ЧП перед ФИО в поиск АБС не пишем — с ним АБС никого не найдёт (заказчик 04.11.2026)
+PERSON_PREFIX = re.compile(r"(?i)^\s*(?:(?:ИП|ЧП|И\.\s*П\.|Ч\.\s*П\.)(?![А-Яа-яЁё])|индивидуальн\w*\s+предпринимател\w*|"
+                           r"частн\w*\s+предпринимател\w*)[\s.,:\-«\"]*")
+
+
+def is_entrepreneur(name: str) -> bool:
+    return bool(PERSON_PREFIX.match(name or ""))
+
+
 def name_parts(name: str) -> list[str]:
-    """ФИО без скобок/латиницы: [фамилия, имя, отчество…]."""
-    clean = re.sub(r"\(.*?\)|/.*$", " ", name)
-    return [w for w in re.split(r"[\s,]+", clean) if re.match(r"^[А-Яа-яЁёӨөҮүҢң\-]+$", w)]
+    """ФИО без ИП/ЧП, скобок, латиницы: [фамилия, имя, отчество…]. В ФИО, кроме тире, знаков не бывает:
+    «Касымов А.Т» — фамилия Касымов, имя А, отчество Т."""
+    clean = re.sub(r"\(.*?\)|/.*$", " ", PERSON_PREFIX.sub("", name or ""))
+    return [w for w in re.split(r"[^А-Яа-яЁёӨөҮүҢңA-Za-z\-]+", clean) if re.match(r"^[А-Яа-яЁёӨөҮүҢң\-]+$", w)]
 
 
 PARTICLES = {"уулу", "уулы", "улуу", "улы", "кызы", "кизи", "гызы", "угли", "оглы", "оглу"}
 
 
-def fio_key(name: str) -> tuple[str, str]:
-    """(фамилия, имя) для поиска. Кыргызские «Жунус уулу Алтынбек»: в АБС «уулу/кызы» то в фамилии, то в имени,
-    то нет вовсе — поэтому ищем по первому слову фамилии («Жунус») и имени («Алтынбек»), частицу пропускаем.
-    Порядок «Алтынбек Жунус уулу» тоже понимаем."""
+def fio_search(name: str) -> tuple[str, str, str]:
+    """(фамилия, имя, отчество) для поиска АБС (фамилия и имя ищутся по началу слова). Инициалы — одной буквой:
+    «Исакова К.А.» → (Исакова, К, А), «К.А. Исакова» тоже; отчество берём только из инициалов. Кыргызские
+    «Жунус уулу Алтынбек»: в АБС «уулу/кызы» то в фамилии, то в имени, то нет вовсе — поэтому ищем по первому слову
+    фамилии («Жунус») и имени («Алтынбек»), частицу пропускаем. Порядок «Алтынбек Жунус уулу» тоже понимаем."""
     parts = name_parts(name)
+    if len(parts) >= 2 and len(parts[0]) == 1 and len(parts[-1]) > 1:  # «К.А. Исакова»
+        k = next(i for i, w in enumerate(parts) if len(w) > 1)
+        parts = parts[k:] + parts[:k]
     low = [w.lower() for w in parts]
     i = next((k for k, w in enumerate(low) if w in PARTICLES), -1)
     if i >= 1:
         if i + 1 < len(parts):
-            return parts[0], parts[i + 1]
-        return (parts[i - 1], parts[0]) if i >= 2 else (parts[0], "")
-    return (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
+            return parts[0], parts[i + 1], ""
+        return (parts[i - 1], parts[0], "") if i >= 2 else (parts[0], "", "")
+    if len(parts) < 2:
+        return "", "", ""
+    otch = parts[2] if len(parts) >= 3 and len(parts[1]) == 1 and len(parts[2]) == 1 else ""
+    return parts[0], parts[1], otch
+
+
+def fio_key(name: str) -> tuple[str, str]:
+    """(фамилия, имя) для поиска — см. fio_search."""
+    return fio_search(name)[:2]
 
 
 KG_PLAIN = str.maketrans("ӨөҮүҢң", "ОоУуНн")
@@ -301,12 +325,37 @@ def has_particle(name: str) -> bool:
     return any(w.lower() in PARTICLES for w in name_parts(name))
 
 
+ORG_FORMS = re.compile(
+    r"(?i)(?<![А-Яа-яЁёA-Za-z])(?:обществ\w*\s+с\s+(?:ограниченн|дополнительн)\w*\s+ответственност\w*|"
+    r"товариществ\w*\s+с\s+ограниченн\w*\s+ответственност\w*|(?:открыт|закрыт)\w*\s+акционерн\w*\s+обществ\w*|"
+    r"акционерн\w*\s+обществ\w*|общественн\w*\s+(?:объединени|фонд)\w*|государственн\w*\s+предприяти\w*|"
+    r"крестьянск\w*\s+(?:фермерск\w*\s+)?хозяйств\w*|ОсОО|ОАО|ЗАО|ООО|ТОО|ОДО|ОО|ОФ|ГП|КХ|АО|ИП|ЧП|"
+    r"LLC|LTD|LLP|филиал)(?![А-Яа-яЁёA-Za-z])")
+
+
 def org_core(name: str) -> str:
-    """Суть названия фирмы для поиска: без ОсОО/ООО/кавычек; короче 4 букв — не ищем."""
+    """Суть названия фирмы для поиска (заказчик 04.11.2026): без ОсОО/«Общество с ограниченной ответственностью» и
+    кавычек — в АБС фирма может быть записана и так, и так, а название АБС ищет внутри: «Боффо» найдёт ОсОО "Боффо".
+    Короче 4 букв — не ищем."""
     core = re.sub(r"\(.*?\)", " ", name)
-    core = re.sub(r"(?i)\b(ОсОО|ОАО|ЗАО|ООО|ТОО|ОО|ИП|LLC|LTD|LLP|филиал)\b", " ", core)
-    core = " ".join(re.sub(r"[«»\"'“”]", " ", core).split())
+    core = ORG_FORMS.sub(" ", core)
+    core = " ".join(re.sub(r"[«»\"'“”„]", " ", core).split()).strip(" ,.-")
     return core if len(core) >= 4 else ""
+
+
+def org_search(name: str) -> tuple[str, list[str]]:
+    """(что писать в поиск АБС, слова, которые должны быть в найденном названии). Из нескольких слов ищем по самому
+    длинному: «АКБ Толубай» не находит АКБ "ТОЛУБАЙ" из-за кавычек; остальные слова сверяем сами."""
+    words = [w for w in re.split(r"[^\wӨөҮүҢң\-]+", org_core(name)) if w]
+    if not words:
+        return "", []
+    best = max(words, key=len)
+    return (best if len(best) >= 4 else org_core(name)), [w.lower() for w in words]
+
+
+def org_has(found_name: str, words: list[str]) -> bool:
+    have = (found_name or "").lower().replace("ё", "е")
+    return all(w.replace("ё", "е") in have for w in words)
 
 
 def old_abs_search(people: list[dict[str, Any]], login: str, password: str) -> tuple[list[list[dict[str, Any]]], list[str]]:

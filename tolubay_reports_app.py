@@ -2458,17 +2458,28 @@ class ReportService:
         for how, criteria in first:
             for c in client.search_customers(criteria, page_size=20):
                 found.setdefault(c.customer_id, (how, c))
+        if kind == "юр" and gsfr.is_entrepreneur(name):  # «ИП Джумагулов К» — человек: ИП в поиск не пишем
+            kind = "ИП"
         tries: list[tuple[str, dict[str, str]]] = []
-        sur, given = gsfr.fio_key(name) if kind != "юр" else ("", "")
-        if kind == "юр" and gsfr.org_core(name) and not found:
-            tries.append(("название", {"SearchCompanyName": gsfr.org_core(name)}))
+        sur, given, otch = gsfr.fio_search(name) if kind != "юр" else ("", "", "")
+        term, words = gsfr.org_search(name) if kind == "юр" else ("", [])
+        if term and not found:
+            # название АБС ищет внутри, без ОсОО и кавычек: «Боффо» найдёт и ОсОО "Боффо", и ОсОО Боффо
+            for c in client.search_customers({"SearchCompanyName": term}, page_size=100):
+                if gsfr.org_has(c.name, words):
+                    found.setdefault(c.customer_id, ("название", c))
         elif sur and given and not found:
-            # фамилия в АБС ищется по началу: «Жунус» находит и «Жунус уулу», и «Жунус кызы»
-            tries.append(("ФИО", {"SearchSurname": sur, "SearchCustomerName": given}))
-            if gsfr.plain_kg(sur + given) != sur + given:  # ү/ө/ң в АБС часто записаны как у/о/н
-                tries.append(("ФИО", {"SearchSurname": gsfr.plain_kg(sur), "SearchCustomerName": gsfr.plain_kg(given)}))
+            # фамилия и имя в АБС ищутся по началу: «Жунус» находит и «Жунус уулу», и «Жунус кызы»; «К» — все имена на К
+            fio = {"SearchSurname": sur, "SearchCustomerName": given, "SearchOtchestvo": otch}
+            tries.append(("ФИО", fio))
+            if gsfr.plain_kg(sur + given + otch) != sur + given + otch:  # ү/ө/ң в АБС часто записаны как у/о/н
+                tries.append(("ФИО", {k: gsfr.plain_kg(v) for k, v in fio.items()}))
+        particle = gsfr.has_particle(name)
         for how, criteria in tries:
-            for c in client.search_customers(criteria, page_size=20):
+            for c in client.search_customers(criteria, page_size=50):
+                # «Жакып уулу Тилек»: по началу «Жакып» найдётся и «Жакыпов Тилек» — это другой человек
+                if particle and [w.lower() for w in gsfr.name_parts(gsfr.plain_kg(c.name))[:1]] != [gsfr.plain_kg(sur).lower()]:
+                    continue
                 found.setdefault(c.customer_id, (how, c))
         if sur and given and gsfr.has_particle(name) and not found:
             # бывает, «уулу/кызы» записали в имя («кызы Бегимай») — ищем по фамилии, имя сверяем сами
@@ -2628,18 +2639,23 @@ class ReportService:
     def _pssi_abs_person(self, client: TolubayClient, person: dict[str, Any]) -> list[dict[str, Any]]:
         """Как в ГСФР (ИНН, ФИО, название фирмы), плюс «Акматов А.К.» — по фамилии, имя/отчество сверяем по первым буквам;
         узбекское «Канаев Илесбек Сотволди угли» — по фамилии и имени."""
-        words = str(person.get("name") or "").split()
+        name = str(person.get("name") or "")
+        if person.get("kind") == "юр" and gsfr.is_entrepreneur(name):  # «ЧП Асанов А.» — человек
+            person = {**person, "kind": "ИП"}
+        words = gsfr.name_parts(name)
         if person.get("kind") != "юр" and len(words) == 4 and words[-1].lower() in pssi.PARTICLES:
             person = {**person, "name": " ".join(words[:2])}
-        initials = re.findall(r"[А-ЯЁӨҮҢ]", words[-1]) if len(words) >= 2 and re.fullmatch(r"(?:[А-ЯЁӨҮҢ]\.?){1,2}", words[-1]) else []
-        if not initials or person.get("kind") == "юр" or len(re.sub(r"\D", "", str(person.get("inn") or ""))) >= 12:
+        sur, given, otch = gsfr.fio_search(name) if person.get("kind") != "юр" else ("", "", "")
+        initials = [given.upper()] + ([otch.upper()] if otch else []) if len(given) == 1 else []
+        if not initials or len(re.sub(r"\D", "", str(person.get("inn") or ""))) >= 12:
             return self._gsfr_abs_person(client, person, array=True)
         found: dict[str, Any] = {}
         # фамилия ищется по началу: без падежного окончания «Исманкулова» найдёт и «Исманкулов», и «Исманкулова»
-        stem = re.sub(r"(?:ой|ым|ом|ому|ого|а|у|е|ы)$", "", words[0]) if len(words[0]) > 5 else words[0]
+        stem = re.sub(r"(?:ой|ым|ом|ому|ого|а|у|е|ы)$", "", sur) if len(sur) > 5 else sur
         for sur in dict.fromkeys([stem, gsfr.plain_kg(stem)]):
-            for c in client.search_customers({"SearchSurname": sur}, page_size=200):
-                parts = [w for w in gsfr.plain_kg(c.name).split() if w.lower() not in gsfr.PARTICLES]
+            hint = "" if initials[0] in "ӨҮҢ" else initials[0]  # «Ө.» в АБС бывает и «Ө», и «О» — имя сверяем сами
+            for c in client.search_customers({"SearchSurname": sur, "SearchCustomerName": hint}, page_size=200):
+                parts = [w for w in gsfr.name_parts(gsfr.plain_kg(c.name)) if w.lower() not in gsfr.PARTICLES]
                 if len(parts) > 1 and all(len(parts) <= k + 1 or parts[k + 1][:1].upper() == gsfr.plain_kg(ch)
                                           for k, ch in enumerate(initials)):
                     found.setdefault(c.customer_id, ("фамилия и инициалы", c))
@@ -3435,7 +3451,8 @@ function gfInn(s){let m=String(s||'').match(/\d{12,}/g);return m?m[m.length-1]:'
 function gfBirthInn(inn){inn=String(inn||'').replace(/\D/g,'');return inn.length===14&&'12'.includes(inn[0])?inn.slice(1,3)+'.'+inn.slice(3,5)+'.'+inn.slice(5,9):''}
 function gfInnClose(a,b){if(a.length!==b.length)return false;let d=0;for(let i=0;i<a.length;i++)if(a[i]!==b[i])d++;return d===1}
 function gfMatch(p,h){/* приоритет (заказчик 26.10.2026): 1) ИНН/ПИН, 2) ФИО/название, 3) дата рождения; ИНН другой — другой человек */if(p.kind==='тел')return String(h.how||'').startsWith('телефон')?{r:1,ok:1,t:'телефон совпал'}:{r:6,ok:0,t:'похож'};let pi=String(p.inn||''),hi=gfInn(h.inn);if(pi.length>=12&&pi===hi)return {r:1,ok:1,t:'ИНН совпал'+(gfSameName(p,h)?'':' (ФИО в АБС другое — могло смениться)')};if(p.account&&(h.accounts||[]).some(a=>a.account===p.account))return {r:2,ok:1,t:'счёт совпал'};let same=gfSameName(p,h),pb=p.birth||gfBirthInn(pi),hb=h.birth||gfBirthInn(hi),yr=hb.length===4||pb.length===4;let bd=pb&&hb&&(pb===hb||(yr&&pb.slice(-4)===hb.slice(-4)));if(pi.length>=12&&hi.length>=12)return {r:gfInnClose(pi,hi)?3:8,ok:0,t:gfInnClose(pi,hi)?'ИНН отличается на 1 цифру — опечатка?':'ИНН другой — скорее тёзка'};if(same&&bd)return {r:4,ok:1,t:yr?'ФИО и год рождения совпали':'ФИО и дата рождения совпали'};if(same)return {r:5,ok:0,t:pb&&hb?'ФИО совпало, дата рождения другая':'совпало только ФИО'};return {r:6,ok:0,t:'похож'}}
-function gfSameName(p,h){let pn=gfNorm(p.name),hn=gfNorm(h.name);if(p.kind==='юр'){let core=pn.filter(w=>!['осоо','ооо','оао','зао','тоо','ип'].includes(w)).join(' ');return !!core&&hn.join(' ').includes(core)}return pn.length>=2&&hn.length>=2&&(pn[0]===hn[0]&&pn[1]===hn[1]||pn[0]===hn[1]&&pn[1]===hn[0])}
+const GF_IP=['ип','чп','индивидуальный','предприниматель'],GF_ORG=['осоо','ооо','оао','зао','тоо','оо','одо','ао','ип','чп','общество','с','ограниченной','дополнительной','ответственностью','открытое','закрытое','акционерное','общественное','объединение'];
+function gfSameName(p,h){/* ИП/ЧП и «Общество с ограниченной ответственностью» не мешают; «Исакова К.А.» — инициалы по первым буквам (заказчик 04.11.2026) */let pn=gfNorm(p.name),hn=gfNorm(h.name);if(p.kind==='юр'&&!GF_IP.includes(pn[0])){let core=pn.filter(w=>!GF_ORG.includes(w)).join(' ');return !!core&&hn.filter(w=>!GF_ORG.includes(w)).join(' ').includes(core)}pn=pn.filter(w=>!GF_IP.includes(w));hn=hn.filter(w=>!GF_IP.includes(w));let eq=(a,b)=>a===b||a.length===1&&b[0]===a;return pn.length>=2&&hn.length>=2&&(pn[0]===hn[0]&&eq(pn[1],hn[1])&&(!pn[2]||pn[2].length>1||!hn[2]||hn[2][0]===pn[2])||pn[0]===hn[1]&&pn[1]===hn[0])}
 function gfHits(p){return [...(p.abs||[]).map(a=>({...a,src:'АБС'})),...(p.old||[]).map(a=>({...a,src:'старая АБС '+a.branch}))].map((a,k)=>({a,k,m:gfMatch(p,a)})).sort((x,y)=>x.m.r-y.m.r||x.k-y.k).map(x=>x.a)}
 function gfAccText(h,old){let a=h.accounts||[];if(h.payer)return 'плательщик без счёта: '+h.docs+' док. с '+h.first+' по '+h.last;if(!a.length)return 'счетов нет';let by={};a.forEach(x=>{let k=x.account;(by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,office:x.office,docs:0,first:x.first||'',last:x.last||''});let cu=gfCur(x.currency);if(cu&&!by[k].cur.includes(cu))by[k].cur.push(cu);if(old){by[k].docs+=x.docs||0;if(x.last>by[k].last)by[k].last=x.last}});return Object.values(by).map(x=>'№ '+x.account+(x.cur.length?' ('+x.cur.join(', ')+')':'')+(x.opened?' откр. '+x.opened:'')+(x.closed?', закр. '+x.closed:'')+(x.office?' — '+x.office+' (массив счетов)':'')+(old?(x.docs?', документов '+x.docs+', последний '+x.last:', движений нет'):'')).join('; ')}
 async function gfCheck(){let people=gfPeople();if(!people.length)return gfInfo('Список пуст','error');let old=document.getElementById('gf_old').checked;gfInfo('Ищу '+people.length+' в АБС'+(old?' и в старой АБС':'')+'…');document.getElementById('gf_result').innerHTML='';try{let x=await gfApi('/api/gsfr-check',{people,old});GF.res=x;gfShow()}catch(e){if(e.old){document.getElementById('gf_login_msg').textContent=e.message;document.getElementById('gf_login_box').classList.remove('hidden');document.getElementById('gf_lg').focus();gfInfo('')}else gfInfo(e.message,'error')}}
