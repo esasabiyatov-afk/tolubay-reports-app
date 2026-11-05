@@ -1337,6 +1337,75 @@ def tc_run(service: "ReportService", path_text: str, text: str) -> dict[str, Any
             "errors": {"corr": corr_error, "liabilities": liab_error, "pnl": pnl_error}}
 
 
+# ---------- вкладка «Поиск по ИНН»: список из Excel — есть ли клиент в АБС (только поиск клиента) ----------
+
+INN_SESSIONS = 8  # 05.11.2026 на АБС: 4 сессии — 6000 ИНН за 2,5 мин, 8 — за 1,3 мин
+
+
+def inn_state(path_text: str, sheet: str = "") -> dict[str, Any]:
+    from automation_hub import inn_check
+
+    path = Path(path_text)
+    if not path.is_file():
+        raise ValueError("Файл не найден — выберите его кнопкой «Выбрать файл»")
+    names, name, rows = inn_check.read_sheets(path, sheet)
+    cols = inn_check.columns(rows)
+    best = max(cols, key=lambda c: c["inn"], default=None)  # столбец, где больше всего ИНН, — выбран сразу
+    return {"file": str(path), "name": path.name, "sheets": names, "sheet": name, "rows": len(rows), "columns": cols,
+            "col": best["index"] if best and best["inn"] else None}
+
+
+def inn_run(service: "ReportService", path_text: str, sheet: str, col: int) -> dict[str, Any]:
+    from automation_hub import inn_check
+
+    path = Path(path_text)
+    if not path.is_file():
+        raise ValueError("Файл не найден — выберите его кнопкой «Выбрать файл»")
+    if col < 0:
+        raise ValueError("Выберите столбец с ИНН")
+    _, name, rows = inn_check.read_sheets(path, sheet)
+    cells =[r[col] if col < len(r) else None for r in rows][1 if inn_check.has_header(rows, col) else 0:]
+    inns = list(dict.fromkeys(i for i in map(inn_check.norm_inn, cells) if i))
+    if not inns:
+        raise ValueError("В выбранном столбце нет ИНН (14 цифр) — выберите другой столбец")
+    target = inn_check.result_path(path, APP_DIR / "ready-reports")  # куда писать — до долгой проверки
+
+    def task(inn: str) -> Any:
+        def run(client: TolubayClient) -> list[Any] | None:
+            for attempt in range(2):
+                try:
+                    return inn_check.match(inn, client.search_customers({"SearchIdentificationNo": inn}, page_size=20))
+                except (ProtocolError, OSError):  # один сбой из тысяч не роняет всю проверку — ИНН помечается
+                    if attempt:
+                        return None
+            return None
+        return run
+
+    t0 = time.time()
+    hits = service.with_relogin(lambda: service.require_client().parallel([task(i) for i in inns], sessions=INN_SESSIONS))
+    found = dict(zip(inns, hits))
+    inn_check.write_result(target, name, rows, col, found)
+    failed = [i for i, h in found.items() if h is None]
+    bad = sum(1 for v in cells if v not in (None, "") and not inn_check.norm_inn(v))
+    secs = round(time.time() - t0)
+    listed = [{"inn": i, "code": c.customer_id, "name": " ".join(c.name.split()), "doc": c.identity.strip(" /")}
+              for i, h in found.items() if h for c in h]
+    print(f"[Поиск по ИНН] {path.name}: {len(inns)} ИНН, есть {sum(1 for h in hits if h)}, ошибок {len(failed)}, {secs} с",
+          flush=True)
+    return {"file": str(target), "name": target.name, "total": len(inns), "found": sum(1 for h in hits if h),
+            "failed": failed, "bad": bad, "secs": secs, "list": listed}
+
+
+def inn_open(path_text: str) -> dict[str, Any]:
+    from automation_hub import inn_check
+
+    path = Path(path_text)
+    if not path.name.endswith(inn_check.SUFFIX) or not path.is_file():  # открываем только свой итог
+        raise ValueError("Файл итога не найден — проверьте список ещё раз")
+    os.startfile(path)  # noqa: S606
+    return {"ok": True}
+
+
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -3215,7 +3284,12 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_gross" onclick="showTab('gross')">Гросс/исходящие</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
-<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button></div>
+<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button><button id="tabbtn_inn" onclick="showTab('inn')">Поиск по ИНН</button></div>
+<div id="tab_inn" class="hidden"><section class="run"><h2>Поиск по ИНН: есть ли у нас клиент</h2>
+<div class="note">Список в Excel (.xlsx, .xls): выберите файл и столбец с ИНН. Каждый ИНН ищется в АБС (поиск клиента, только чтение), 6000 ИНН — около 1,5 минуты. Итог — новый файл рядом со списком: все строки как были, справа «Клиент в АБС» (Есть/Нет), код и наименование; найденные строки зелёные.</div>
+<div class="row" style="margin-top:6px"><button onclick="inPick()">Выбрать файл…</button><b id="in_name"></b><label id="in_sheet_l" class="hidden">Лист<select id="in_sheet" onchange="inSheet()"></select></label></div>
+<div class="row" style="margin-top:6px"><label>Столбец с ИНН<select id="in_col" style="min-width:420px"></select></label><button id="in_go" onclick="inRun()" style="padding:8px 18px;font-size:14px" disabled><b>Проверить в АБС</b></button><span id="in_info" class="note"></span></div>
+<div id="in_result"></div></section></div>
 <div id="tab_pssi" class="hidden"><section class="run"><h2>Запросы ПССИ</h2>
 <div class="row"><label style="flex:1" title="Папка в ...\Запросы\ПССИ. «НОВЫЙ» — лежит в R:\ALL, ещё не в архиве; «✓» — ответ уже лежит">Партия писем<select id="pq_batch" onchange="pqParse(this.value)"></select></label><button type="button" id="pq_arch" class="hidden" onclick="pqArchive()" title="Скопировать папку партии из R:\ALL в ...\Запросы\ПССИ\год (в ALL остаётся)"><b>Перенести в архив</b></button><button type="button" onclick="pqOpenAns()">Открыть ответ</button></div>
 <div id="pq_head" class="note"></div><div id="pq_info" class="note"></div>
@@ -3565,6 +3639,23 @@ function tcFmt(x){return tpFmt(x)}
 function tcInfo(t,c){let e=document.getElementById('tc_info');e.className=c||'note';e.textContent=t}
 function tcShow(x){window.__tcFile=x.file||'';document.getElementById('tc_name').textContent=x.name||('нет файла «…akp…» в '+x.folder+' — выберите кнопкой «…»');let s=document.getElementById('tc_day');s.innerHTML='';(x.days||[]).slice().reverse().forEach(d=>s.add(new Option(d,d)));if(x.day)s.value=x.day}
 async function tcState(){try{tcShow(await api('/api/tcheck-state',{file:window.__tcFile||''}))}catch(e){tcInfo(e.message,'error')}}
+let INN={};
+function inInfo(t,c){let e=document.getElementById('in_info');e.className=c||'note';e.textContent=t}
+function inShow(x){INN=x;document.getElementById('in_name').textContent=x.name+' — строк: '+x.rows;document.getElementById('in_result').innerHTML='';
+let s=document.getElementById('in_sheet');s.innerHTML=x.sheets.map(n=>'<option>'+nfEsc(n)+'</option>').join('');s.value=x.sheet;document.getElementById('in_sheet_l').classList.toggle('hidden',x.sheets.length<2);
+let c=document.getElementById('in_col');c.innerHTML=x.columns.map(k=>'<option value="'+k.index+'">'+k.letter+(k.title?' — '+nfEsc(k.title):'')+(k.sample?' (напр. '+nfEsc(k.sample)+')':'')+' · ИНН: '+k.inn+'</option>').join('');if(x.col!=null)c.value=x.col;
+document.getElementById('in_go').disabled=!x.columns.length;inInfo(x.col!=null?'Столбец с ИНН выбран сам — проверьте':'Столбец с ИНН не найден — выберите сами',x.col!=null?'note':'error')}
+async function inPick(){try{let x=await api('/api/inn-pick',{file:INN.file||''});if(!x.cancel)inShow(x)}catch(e){inInfo(e.message,'error')}}
+async function inSheet(){try{inShow(await api('/api/inn-state',{file:INN.file,sheet:v('in_sheet')}))}catch(e){inInfo(e.message,'error')}}
+async function inRun(){let col=+v('in_col'),k=(INN.columns||[]).find(c=>c.index===col),total=k?k.inn:0,go=document.getElementById('in_go'),r=document.getElementById('in_result');r.innerHTML='';go.disabled=true;inInfo('Проверяю в АБС…');
+let t=setInterval(async()=>{try{let p=await (await fetch('/api/progress',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json(),j=(p.jobs||[]).find(j=>j.route==='/api/inn-run');if(j)inInfo('Проверяю в АБС: '+Math.min(j.done,total)+' из '+total+' ИНН, '+Math.round(j.elapsed)+' с')}catch(e){}},1000);
+try{let x=await api('/api/inn-run',{file:INN.file,sheet:INN.sheet,col:col});clearInterval(t);
+inInfo('Готово за '+x.secs+' с','ok');let h='<p>ИНН в списке: <b>'+x.total+'</b>, есть клиент в АБС: <b class="ok">'+x.found+'</b>, нет: <b>'+(x.total-x.found-x.failed.length)+'</b>'+(x.bad?', неверных ИНН (не 14 цифр): <b>'+x.bad+'</b>':'')+'</p>';
+if(x.failed.length)h+='<p class="error">АБС не ответила по '+x.failed.length+' ИНН (в файле помечены) — нажмите «Проверить в АБС» ещё раз: '+nfEsc(x.failed.slice(0,10).join(', '))+(x.failed.length>10?'…':'')+'</p>';
+h+='<div class="row"><span>Итог: <b>'+nfEsc(x.name)+'</b></span><button onclick="inOpen()"><b>Открыть в Excel</b></button><span class="note">'+nfEsc(x.file)+'</span></div>';INN.result=x.file;
+if(x.list.length)h+='<h2 style="margin-top:8px">Есть в АБС ('+x.found+')</h2><div style="max-height:55vh;overflow:auto"><table class="tp pm-t"><tr><th>ИНН</th><th>Код</th><th>ФИО / наименование в АБС</th><th>Документ / ИНН в АБС</th></tr>'+x.list.map(c=>'<tr><td>'+c.inn+'</td><td>'+c.code+'</td><td>'+nfEsc(c.name)+'</td><td>'+nfEsc(c.doc)+'</td></tr>').join('')+'</table></div>';
+r.innerHTML=h}catch(e){clearInterval(t);inInfo(e.message,'error')}go.disabled=false}
+async function inOpen(){try{await api('/api/inn-open',{file:INN.result})}catch(e){inInfo(e.message,'error')}}
 async function tcPick(){try{let x=await api('/api/tcheck-pick',{file:window.__tcFile||''});if(!x.cancel)tcShow(x)}catch(e){tcInfo(e.message,'error')}}
 function tcCells(c){if(c.diff==null)return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">—</td><td class="n">нет отчёта АБС</td>';let ok=Math.abs(c.diff)<0.01;return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td>'}
 function tcCls(c){return c.diff==null||Math.abs(c.diff)<0.01?'':'dup'}
@@ -3702,7 +3793,7 @@ function pqDob(d){let m=String(d||'').match(/^(\d\d)\.(\d\d)\.(\d{4})$/);return 
 function pqAcc(h){/* как в ответах отдела: есть открытые счета — пишем их; все закрыты — закрытые */let by={};(h.accounts||[]).forEach(x=>{let k=x.account;let b=by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,kind:gfKind(x,h)};if(b.kind==='счет')b.kind=gfKind(x,h);let cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu);if(x.opened&&(!b.opened||gfYmd(x.opened)<gfYmd(b.opened)))b.opened=x.opened});let all=Object.values(by),open=all.filter(b=>!b.closed);return (open.length?open:all).map(b=>(b.closed?'был открыт счет':'имеет счет')+' «'+b.kind+'»'+(b.cur.length?' ('+b.cur.join(', ')+')':'')+' за №'+b.account+(b.opened?(b.closed?' '+b.opened+'г.':', открыт '+b.opened+'г.'):'')+(b.closed?' и закрыт '+b.closed+'г.':''))}
 function pqAccShort(h){/* счёт на строку: номер, валюта, открыт/закрыт */let by={};(h.accounts||[]).forEach(x=>{let b=by[x.account]=by[x.account]||{cur:[],opened:x.opened,closed:x.closed},cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu)});let k=Object.keys(by);return k.length?k.map(n=>{let b=by[n];return '<b>'+esc(n)+'</b> '+esc(b.cur.join(', '))+(b.closed?' <span class="note">закрыт '+esc(b.closed)+'</span>':' <span class="ok">открыт'+(b.opened?' '+esc(b.opened):'')+'</span>')}).join('<br>'):'<span class="note">счетов нет</span>'}
 function pqText(){/* «не располагаем» — лица без галочки «в Кроме»; отмеченные «в Кроме» — только там (заказчик 02.11.2026) */let x=PQ.res||[],extra=[],names=[];x.forEach((p,i)=>{let hits=p.abs||[],use=[...document.querySelectorAll('.pq_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length){let byInn=hits.find(a=>/^ИНН совпал/.test(pqMatch(p,a).t));names.push(p.name||(byInn&&byInn.name)||'ПИН '+p.inn);return}let a0=use[0],org=p.kind==='юр',b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let acc=[];use.forEach(a=>acc.push(...pqAcc(a)));let s=(p.name||a0.name)+(!org&&b?', '+pqDob(b):'')+(org&&inn?', ИНН '+inn:'')+', '+(acc.length?acc.join('; '):'клиент банка, счетов нет');extra.push(/\.$/.test(s)?s:s+'.')});document.getElementById('pq_names').value=names.join('\n');document.getElementById('pq_extra').value=extra.join('\n');document.getElementById('pq_ans_head').textContent=(PQ.b&&PQ.b.head)||''}async function pqAnswer(rep){let inf=document.getElementById('pq_ans_info'),lines=id=>document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);if(!PQ.b)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/pssi-answer',{path:PQ.b.path,names:lines('pq_names'),extra:lines('pq_extra'),open:true,replace:rep===true});if(x.exists){if(confirm('Ответ '+x.name+' уже есть. Заменить его новым?\n(Если старый правили в Word — эти правки пропадут.)'))return pqAnswer(true);inf.className='note';inf.textContent='Не заменял: '+x.name+' остался прежним';return}inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
-function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -3969,6 +4060,15 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = tc_state(picked) if picked else {"cancel": True}
                 elif path == "/api/tcheck-run":
                     payload = tc_run(service, str(data.get("file", "")), str(data.get("date", "")))
+                elif path == "/api/inn-pick":  # «Поиск по ИНН»: выбрать Excel со списком
+                    picked = pick_path("file", str(data.get("file", "")) or str(Path.home() / "Desktop"))
+                    payload = inn_state(picked) if picked else {"cancel": True}
+                elif path == "/api/inn-state":  # другой лист той же книги
+                    payload = inn_state(str(data.get("file", "")), str(data.get("sheet", "")))
+                elif path == "/api/inn-run":
+                    payload = inn_run(service, str(data.get("file", "")), str(data.get("sheet", "")), int(data.get("col", -1)))
+                elif path == "/api/inn-open":
+                    payload = inn_open(str(data.get("file", "")))
                 elif path == "/api/corrstmt-list":  # счета 10102, 10103 и движения за день — только показать
                     payload = corr_list(service, str(data.get("date", "")))
                 elif path == "/api/corrstmt-run":  # корсчета 10102, 10103 — каждый счёт с движением отдельным файлом
