@@ -2550,7 +2550,7 @@ class ReportService:
         m = re.match(r"(\d{4})-(\d\d)-(\d\d)", text)
         return f"{m.group(3)}.{m.group(2)}.{m.group(1)}" if m and m.group(1) > "1950" else ""
 
-    def _gsfr_abs_person(self, client: TolubayClient, person: dict[str, Any], array: bool = False) -> list[dict[str, Any]]:
+    def _gsfr_abs_person(self, client: TolubayClient, person: dict[str, Any]) -> list[dict[str, Any]]:
         """Новая АБС: сначала ИНН и счёт; нашли по ним — ФИО не ищем (ФИО меняется, ИНН — нет, заказчик 26.10.2026).
         Иначе — по ФИО (фамилия + имя) или названию фирмы. До 10 клиентов со счетами."""
         inn = re.sub(r"\D", "", str(person.get("inn") or ""))
@@ -2600,12 +2600,12 @@ class ReportService:
             for c in client.search_customers({"SearchSurname": gsfr.plain_kg(sur)}, page_size=100):
                 if want in gsfr.plain_kg(c.name).lower().replace("ё", "е").split():
                     found.setdefault(c.customer_id, ("ФИО", c))
-        return self._abs_hits(client, found, array)
+        return self._abs_hits(client, found)
 
-    def _abs_hits(self, client: TolubayClient, found: dict[str, Any], array: bool = False) -> list[dict[str, Any]]:
+    def _abs_hits(self, client: TolubayClient, found: dict[str, Any]) -> list[dict[str, Any]]:
         """Найденные клиенты (до 10) со всеми счетами, и закрытыми: {код: (как нашли, клиент)} → строки для страницы.
-        array — ещё и «Массив лицевых счетов» по наименованию из анкеты АБС (ПССИ, заказчик 02.11.2026): счета других
-        филиалов в карточке нашего филиала не видны."""
+        Счета — и из карточки клиента, и из «Массива лицевых счетов» по наименованию из анкеты АБС: счета других
+        филиалов в карточке нашего филиала не видны (ПССИ 02.11.2026; ГСФР и все — заказчик 05.11.2026)."""
         hits = []
         for how, c in list(found.values())[:10]:
             accounts = []
@@ -2615,8 +2615,7 @@ class ReportService:
                                  "opened": self._abs_date(d.get("OpenDate")), "closed": self._abs_date(d.get("CloseDate")),
                                  "name": str(d.get("AccountName") or "").strip(), "is_closed": a.is_closed,
                                  "balance": d.get("MainBalance")})
-            if array:
-                accounts += self._array_accounts(client, c, {(x["account"], x["currency"]) for x in accounts})
+            accounts += self._array_accounts(client, c, {(x["account"], x["currency"]) for x in accounts})
             hits.append({"code": c.customer_id, "name": " ".join(c.name.split()), "inn": c.identity.strip(" /"),
                          "birth": c.birth_date.strip(), "how": how, "accounts": accounts})
         return hits
@@ -2872,7 +2871,7 @@ class ReportService:
         sur, given, otch = gsfr.fio_search(name) if person.get("kind") != "юр" else ("", "", "")
         initials = [given.upper()] + ([otch.upper()] if otch else []) if len(given) == 1 else []
         if not initials or len(re.sub(r"\D", "", str(person.get("inn") or ""))) >= 12:
-            return self._gsfr_abs_person(client, person, array=True)
+            return self._gsfr_abs_person(client, person)
         found: dict[str, Any] = {}
         # фамилия ищется по началу: без падежного окончания «Исманкулова» найдёт и «Исманкулов», и «Исманкулова»
         stem = re.sub(r"(?:ой|ым|ом|ому|ого|а|у|е|ы)$", "", sur) if len(sur) > 5 else sur
@@ -2883,7 +2882,7 @@ class ReportService:
                 if len(parts) > 1 and all(len(parts) <= k + 1 or parts[k + 1][:1].upper() == gsfr.plain_kg(ch)
                                           for k, ch in enumerate(initials)):
                     found.setdefault(c.customer_id, ("фамилия и инициалы", c))
-        return self._abs_hits(client, found, array=True)
+        return self._abs_hits(client, found)
 
     def pssi_check(self, people: list[dict[str, Any]]) -> dict[str, Any]:
         """Лица партии в новой АБС (только поиск). Страница шлёт кусками — видно, сколько проверено."""
