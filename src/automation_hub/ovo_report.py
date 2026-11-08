@@ -32,7 +32,6 @@ from openpyxl.workbook.defined_name import DefinedName
 
 TEMPLATE_SHEET = "шаблон"
 STATEMENT_PREFIX = "сводная выписка по балансовым группам"
-OSV_KEY = "оборотно-сальдовая ведомость по балансовым группам"
 ROBSTARK_KEY = "роб старк"
 ROBSTARK_SKIP = ("роб старк 1", "роб старк 3", "робстарк 3")
 
@@ -59,7 +58,9 @@ ANCHOR = "до востребования робстарк"
 TRASH = ("до востребования", "срочный", "без процентов", "с процентами", "физическое лицо", "юр. лицо",
          "юридическое лицо", "накопительный депозит", "депозит", "Злата", "Злато", "VIP", "VIP-капитализация",
          "Капитализация", "Живите богато", "KGS", "USD", "EUR", "RUB", "KZT", "CNY", "417", "840", "978")
-OSV_CODES = {"417": "KGS", "840": "USD", "978": "EUR", "643": "RUB", "810": "RUB", "156": "CNY", "398": "KZT"}
+INTEREST_PREFIX = "2102"   # группы начисленных процентов 21023…21027 (вкл. ФКУ): выплата = проводка с таким корреспондентом
+RATES_LABEL = "курсы"      # строка «Роб Старк»: A = «Курсы», B..F = USD, EUR, RUB, KZT, CNY → B2:B6 листа ОВО
+RATE_ORDER = ("USD", "EUR", "RUB", "KZT", "CNY")
 # «Роб Старк»: столбец исходника для валюты листа ОВО (B сом, C рубль, D доллар, E евро, F тенге, G юань)
 RS_COLS = {"B": "B", "D": "D", "F": "E", "H": "C", "J": "F", "L": "G"}
 
@@ -169,14 +170,6 @@ def find_statement(folder: Path, day: date) -> Path:
     raise ValueError(f"В папке {folder} нет «Сводной выписки по балансовым группам» за {day:%d.%m.%Y} (дата в ячейке G3)")
 
 
-def find_osv(folder: Path, day: date) -> Path | None:
-    period = f"с {day:%d.%m.%Y} по {day:%d.%m.%Y}"
-    for p in _excel_files(folder, lambda n: OSV_KEY in n):
-        if period in Grid(p).text(3, 1):
-            return p
-    return None
-
-
 def find_robstark(folder: Path, day: date) -> Path | None:
     test = lambda n: ROBSTARK_KEY in n and not any(s in n for s in ROBSTARK_SKIP)
     for p in _excel_files(folder, test):
@@ -210,6 +203,7 @@ class Scan:
     moves: list[Movement]
     safe_income: float
     other: list[Other]
+    interest: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -267,6 +261,12 @@ def title_currency(title: str) -> str:
     return cur
 
 
+def account_currency(account: str) -> str:
+    """«1162020100139430, 20201, KGS (417)» → KGS (по буквенному коду: цифры кода бывают и в номере счёта)."""
+    m = re.search(r"\b(KGS|USD|EUR|RUB|KZT|CNY)\b", account.upper())
+    return m.group(1) if m else ""
+
+
 def _turnover(g: Grid, i: int) -> tuple[float, float, int]:
     """Строка «Итого оборотов за период» ниже заголовка (не дальше 100 строк): (дебет E, кредит G, следующая строка)."""
     j = i + 1
@@ -289,6 +289,7 @@ def scan_statement(path: Path) -> Scan:
     g = Grid(path)
     moves: list[Movement] = []
     other: list[Other] = []
+
     safe_income = safe_debit = safe_credit = 0.0
     account = ""
     i = 1
@@ -330,27 +331,36 @@ def scan_statement(path: Path) -> Scan:
         if g.text(i, 1) == "Наименование" and title:
             debit, credit, _ = _turnover(g, i)          # только заметить; разбор идёт дальше как в макросе
             if debit or credit:
-                other.append(Other(account, title, title_currency(title) or title_currency(account), debit, credit))
+                other.append(Other(account, title, title_currency(title) or account_currency(account), debit, credit))
         i += 1
     if safe_credit != 0:
         moves.append(Movement(SAFE_NAME, safe_credit, "KGS", f"{DEMAND}_P"))
     if safe_debit != 0:
         moves.append(Movement(SAFE_NAME, safe_debit, "KGS", f"{DEMAND}_V"))
-    return Scan(moves, safe_income, other)
-
-
-def parse_osv(path: Path) -> dict[str, float]:
-    """ЗаполнениеВыдПроцентовЫ: «Обороты Дебет» (F) строк с «физ» в наименовании, по коду валюты из столбца B."""
-    g = Grid(path)
-    sums = {c: 0.0 for c in CURRENCIES}
-    code = ""
+    # «АВТОМАТИЧ.ПЕРЕЧ.%%%» = выплаченные проценты. Есть в выписке сами счета групп 2102x — их дебет («Итого оборотов»,
+    # как в ОСВ): точно, куда бы ни ушла выплата (депозит, карта Элкарт…). Нет — по проводкам вкладчиков, где
+    # корреспондент из 2102x (выплаты на счета групп, которых нет в выписке, тогда не видны).
+    own: dict[str, float] = {}
+    by_corr: dict[str, float] = {}
+    acc, acc_group = "", ""
     for r in range(1, g.last_row + 1):
-        b = g.text(r, 2)
-        if b.isdigit() and len(b) == 3:
-            code = b
-        if "физ" in g.text(r, 3).lower() and code and code in OSV_CODES:
-            sums[OSV_CODES[code]] += num(g.get(r, 6))
-    return sums
+        a = g.text(r, 1)
+        if a == "Счет":
+            acc = g.text(r, 3)
+            parts = [x.strip() for x in acc.split(",")]
+            acc_group = parts[1] if len(parts) > 1 else ""
+            if acc_group.startswith(INTEREST_PREFIX):
+                debit, _, _ = _turnover(g, r + 1 if g.text(r + 1, 1) == "Наименование" else r)
+                cur = account_currency(acc)
+                if cur:
+                    own[cur] = own.get(cur, 0.0) + debit
+        elif (re.match(r"\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}", a) and g.text(r, 4).startswith(INTEREST_PREFIX)
+              and not acc_group.startswith(INTEREST_PREFIX)):
+            cur = account_currency(acc)
+            if cur:
+                by_corr[cur] = by_corr.get(cur, 0.0) + num(g.get(r, 7))
+    interest = own or by_corr
+    return Scan(moves, safe_income, other, interest)
 
 
 def load_day(folder: Path, day: date, log: Log) -> DayData:
@@ -359,14 +369,8 @@ def load_day(folder: Path, day: date, log: Log) -> DayData:
     data.files["statement"] = st
     scan = scan_statement(st)
     data.movements, data.safe_income, data.other = scan.moves, scan.safe_income, scan.other
+    data.interest = scan.interest
     log(f"Сводная выписка: {st.name} — операций по депозитам {len(data.movements)}")
-    osv = find_osv(folder, day)
-    if osv:
-        data.files["osv"] = osv
-        data.interest = parse_osv(osv)
-        log(f"ОСВ: {osv.name}")
-    else:
-        log(f"ВНИМАНИЕ: нет ОСВ за {day:%d.%m.%Y} — строка «АВТОМАТИЧ.ПЕРЕЧ.%%%» не заполнена")
     rs = find_robstark(folder, day)
     if rs:
         data.files["robstark"] = rs
@@ -822,6 +826,12 @@ def build_day_sheet(wb: Any, day: date, prev_name: str, data: DayData, first_of_
 
     # «Роб Старк» (Сверка): до востребования и регулятивные сроки
     anchor = _find_anchor(ws)
+    if data.robstark is not None:
+        rates = robstark_rates(data.robstark)
+        if rates:
+            put_rates(ws, rates)
+        else:
+            log("ВНИМАНИЕ: в «Роб Старк» нет строки «Курсы» — курсы на листе остались из шаблона")
     if data.robstark is not None and anchor:
         put_robstark(ws, anchor, data.robstark)
     elif not anchor:
@@ -846,6 +856,23 @@ def put_robstark(ws: Any, anchor: int, rs: Grid) -> None:
         for k in range(11):
             if formula_text(ws[f"B{anchor + 17 + k}"].value) is None:
                 ws[f"{col}{anchor + 17 + k}"] = rs.get(18 + k, src)
+
+
+def robstark_rates(rs: Grid) -> dict[str, float]:
+    """Строка «Курсы» шаблона «Роб Старк» (A = «Курсы», B..F = КурсНБКР USD, EUR, RUB, KZT, CNY)."""
+    for r in range(1, rs.last_row + 1):
+        if rs.text(r, 1).lower().rstrip(":") == RATES_LABEL:
+            vals = {cur: rs.get(r, 2 + k) for k, cur in enumerate(RATE_ORDER)}
+            return {k: float(v) for k, v in vals.items() if isinstance(v, (int, float)) and v > 0}
+    return {}
+
+
+def put_rates(ws: Any, rates: dict[str, float]) -> None:
+    """Курсы в «КУРСЫ ВАЛЮТ» листа ОВО: строка с кодом валюты в A (A2:A6) → значение в B."""
+    for r in range(1, 10):
+        cur = str(ws.cell(r, 1).value or "").strip().upper()
+        if cur in rates:
+            ws.cell(r, 2).value = rates[cur]
 
 
 TOLERANCE = 0.01
@@ -1068,6 +1095,8 @@ class Result:
     checks: list[dict[str, Any]]      # сверка с «Роб Старк» по валютам; пусто — «Роб Старк» не найден
     causes: list[dict[str, Any]]      # где искать расхождение: {text, items}
     files: dict[str, Path]
+    prev_name: str = ""               # лист прошлого дня (для повторного поиска причины)
+    data: DayData | None = None
 
     @property
     def ok(self) -> bool:
@@ -1130,7 +1159,7 @@ def build_report(day: date, extracts: Path, save_dir: Path, template: Path, log:
         causes = find_causes(book, title, prev_name, data, extracts, day, checks)
     elif checks:
         log("Сверка с «Роб Старк» сошлась")
-    return Result(book, title, new_month, checks, causes, data.files)
+    return Result(book, title, new_month, checks, causes, data.files, prev_name, data)
 
 
 def _set_executor(ws: Any, executor: str) -> None:

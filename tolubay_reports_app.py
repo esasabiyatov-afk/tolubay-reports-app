@@ -1409,6 +1409,10 @@ def inn_open(path_text: str) -> dict[str, Any]:
 # ---------- вкладка «ОВО»: отчёт по депозитам ГО за день из выписок в «Загрузках» (перенос макросов Диспетчер_ОВО) ----------
 OVO_SETTINGS = APP_DIR / "ovo-settings.json"  # общие для всех ПК: папка отчётов, шаблон, исполнители (выкладка не трогает)
 OVO_TEMPLATE = SCRIPT_DIR / "ovo-templates" / "шаблон.xlsx"
+OVO_RS_TEMPLATE = SCRIPT_DIR / "ovo-templates" / "РОБ СТАРК.xlsx"  # шаблон АБС «Роб Старк» (+ строка «Курсы»)
+OVO_DL_DIR = APP_DIR / "ready-reports" / "ОВО"  # скачанные из АБС выписки и «Роб Старк» (по дням, 14 дней)
+# группы сводной выписки: депозиты физлиц/ФКУ, 60612 (комиссия за ячейки), 21023–21027 (начисленные проценты → «АВТОМАТИЧ.ПЕРЕЧ.%%%»)
+OVO_GROUPS = "20201, 20202, 20203, 20507, 60612, 21023, 21024, 21025, 21026, 21027"
 
 
 def ovo_settings() -> dict[str, Any]:
@@ -1417,12 +1421,47 @@ def ovo_settings() -> dict[str, Any]:
     except (OSError, ValueError):
         saved = {}
     return {"save_dir": str(saved.get("save_dir") or ""), "template": str(saved.get("template") or ""),
+            "rs_template": str(saved.get("rs_template") or ""), "groups": str(saved.get("groups") or OVO_GROUPS),
             "executors": [str(x) for x in saved.get("executors") or [] if str(x).strip()]}
 
 
 def ovo_state() -> dict[str, Any]:
     s = ovo_settings()
-    return {**s, "default_template": str(OVO_TEMPLATE), "downloads": str(Path.home() / "Downloads")}
+    return {**s, "default_template": str(OVO_TEMPLATE), "default_rs_template": str(OVO_RS_TEMPLATE),
+            "downloads": str(Path.home() / "Downloads")}
+
+
+def ovo_download(service: "ReportService", day: date, folder: Path) -> dict[str, Path]:
+    """Две выгрузки из АБС за день (только чтение): «Сводная выписка по балансовым группам» (ГО, группы из настроек,
+    все валюты, счета с оборотами) и отчёт по шаблону «Роб Старк». Имена — с датой, чтобы дни не затирали друг друга."""
+    from automation_hub.tolubay import ROOT
+
+    s = ovo_settings()
+    rs_template = Path(s["rs_template"] or OVO_RS_TEMPLATE)
+    if not rs_template.is_file():
+        raise ValueError(f"Нет шаблона «Роб Старк»: {rs_template}")
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("*.xls*"):  # уборка: старше 14 дней
+        try:
+            if old.stat().st_mtime < time.time() - 14 * 86400:
+                old.unlink()
+        except OSError:
+            pass
+    d = day.strftime("%d.%m.%Y")
+    fields = {"Branch.All": "False", "Branch.Value": "5", "Office.All": "False", "Office.Value": "19",
+              "BalanceGroups.Value": s["groups"], "Currency.All": "True", "Currency.Value": "417",
+              "Period.StartDate": d, "Period.EndDate": d, "DisplaySummaryBalancesEachDay.Value": "false",
+              "DisplaySummaryTurnoversEachDay.Value": "false", "ExcludeAccountsWithoutTurnovers.Value": "true",
+              "ExcludeRevaluationTransactions.Value": "true", "Value": "XLS"}
+    with tempfile.TemporaryDirectory() as tmp:
+        st = service.with_relogin(lambda: service.require_client().execute_report(
+            f"{ROOT}/BalanceGroupsStatementReport/Execute", fields, tmp, fallback_name="statement")).path
+        st_to = folder / f"Сводная выписка по балансовым группам ГО {d}{st.suffix or '.xls'}"
+        shutil.move(str(st), st_to)
+        rs = service.with_relogin(lambda: service.require_client().generate_template_report(rs_template, d, tmp)).path
+        rs_to = folder / f"РОБ СТАРК ГО {d}{rs.suffix or '.xlsx'}"
+        shutil.move(str(rs), rs_to)
+    return {"statement": st_to, "robstark": rs_to}
 
 
 def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
@@ -1432,6 +1471,10 @@ def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Папка для отчётов не найдена: {save_dir}")
     if template and not Path(template).is_file():
         raise ValueError(f"Файл шаблона не найден: {template}")
+    rs_template = str(data.get("rs_template") or "").strip()
+    if rs_template and not Path(rs_template).is_file():
+        raise ValueError(f"Файл шаблона «Роб Старк» не найден: {rs_template}")
+    groups = ", ".join(g for g in re.split(r"[\s,;]+", str(data.get("groups") or "")) if g) or OVO_GROUPS
     if save_dir:
         probe = Path(save_dir) / ".ovo-write-test"
         try:
@@ -1440,20 +1483,22 @@ def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
         except OSError as exc:
             raise ValueError(f"В папку {save_dir} нельзя записать: {exc}") from exc
     names = list(dict.fromkeys(str(x).strip() for x in data.get("executors") or [] if str(x).strip()))
-    OVO_SETTINGS.write_text(json.dumps({"save_dir": save_dir, "template": template, "executors": names},
+    OVO_SETTINGS.write_text(json.dumps({"save_dir": save_dir, "template": template, "rs_template": rs_template,
+                                        "groups": groups, "executors": names},
                                        ensure_ascii=False, indent=2), encoding="utf-8")
     return ovo_state()
 
 
-def ovo_run(data: dict[str, Any]) -> dict[str, Any]:
+def ovo_run(service: "ReportService", data: dict[str, Any]) -> dict[str, Any]:
     from automation_hub import ovo_report
 
     s = ovo_settings()
     day = datetime.strptime(str(data.get("date") or "").strip(), "%Y-%m-%d").date()
     if not s["save_dir"]:
         raise ValueError("Укажите в «Настройках» вкладки папку для отчётов ОВО")
-    extracts = Path(str(data.get("extracts") or "").strip() or Path.home() / "Downloads")
-    if not extracts.is_dir():
+    download = bool(data.get("download"))
+    extracts = OVO_DL_DIR if download else Path(str(data.get("extracts") or "").strip() or Path.home() / "Downloads")
+    if not download and not extracts.is_dir():
         raise ValueError(f"Папка с выписками не найдена: {extracts}")
     executor = " ".join(str(data.get("executor") or "").split())
     if not executor:
@@ -1461,12 +1506,23 @@ def ovo_run(data: dict[str, Any]) -> dict[str, Any]:
     if executor not in s["executors"]:  # вписанный впервые — в общий список подсказок
         ovo_save_settings({**s, "executors": s["executors"] + [executor]})
     log: list[str] = []
+    if download:
+        ovo_download(service, day, extracts)
     try:
         res = ovo_report.build_report(day, extracts, Path(s["save_dir"]), Path(s["template"] or OVO_TEMPLATE),
                                       log=log.append, overwrite=bool(data.get("overwrite")),
                                       executor=executor)
     except ovo_report.SheetExists as exc:
         return {"exists": True, "message": str(exc), "log": log}
+    if download and res.checks and not res.ok and res.data is not None:
+        prev_day = ovo_report.cell_date(res.prev_name)  # не сошлось — скачать и прошлый день, чтобы найти движение
+        if prev_day and prev_day < day:
+            try:
+                if ovo_report.find_robstark(extracts, prev_day) is None:
+                    ovo_download(service, prev_day, extracts)
+                res.causes = ovo_report.find_causes(res.book, res.sheet, res.prev_name, res.data, extracts, day, res.checks)
+            except Exception as exc:  # noqa: BLE001 — отчёт уже собран; без прошлого дня просто меньше подсказок
+                log(f"ВНИМАНИЕ: не скачались выписки за {prev_day:%d.%m.%Y}: {exc}")
     printed, print_error = False, ""
     if res.ok and data.get("print", True):  # сверка сошлась — сразу на принтер (заказчик 08.11.2026)
         try:
@@ -3383,12 +3439,14 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button><button id="tabbtn_inn" onclick="showTab('inn')">Поиск по ИНН</button><button id="tabbtn_ovo" onclick="showTab('ovo')">ОВО</button></div>
 <div id="tab_ovo" class="hidden"><section class="run"><h2>ОВО</h2>
 <div class="row"><label>День<input type="date" id="ovo_date"></label><label>Исполнитель<input id="ovo_exec" list="ovo_exec_list" placeholder="впишите ФИО" autocomplete="off" style="min-width:220px"><datalist id="ovo_exec_list"></datalist></label>
-<button id="ovo_go" onclick="ovoRun()" style="padding:8px 18px;font-size:14px"><b>Собрать ОВО</b></button><span id="ovo_btns" class="hidden"><button onclick="ovoOpen()">Открыть в Excel</button><button onclick="ovoPrint()">Печать</button></span><span id="ovo_info" class="note"></span></div>
+<button id="ovo_go" onclick="ovoRun(false,true)" style="padding:8px 18px;font-size:14px"><b>Скачать из АБС и собрать</b></button><button id="ovo_go2" onclick="ovoRun(false,false)" title="Из выписок, уже лежащих в папке (если АБС недоступна)">Из папки</button><span id="ovo_btns" class="hidden"><button onclick="ovoOpen()">Открыть в Excel</button><button onclick="ovoPrint()">Печать</button></span><span id="ovo_info" class="note"></span></div>
 <div id="ovo_result" style="margin-top:6px"></div>
 <details style="margin-top:8px"><summary>Настройки</summary>
-<label>Папка с выписками (на этом ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_extracts" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_extracts','folder')">…</button></span></label>
+<label>Папка с выписками для «Из папки» (на этом ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_extracts" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_extracts','folder')">…</button></span></label>
 <label>Папка для отчётов ОВО (общая для всех ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_save" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_save','folder')">…</button></span></label>
 <label>Шаблон ОВО (пусто — встроенный)<span class="row" style="flex-wrap:nowrap"><input id="ovo_tpl" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_tpl','file')">…</button></span></label>
+<label>Шаблон «Роб Старк» (пусто — встроенный)<span class="row" style="flex-wrap:nowrap"><input id="ovo_rstpl" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_rstpl','file')">…</button></span></label>
+<label>Группы сводной выписки<input id="ovo_groups"></label>
 <label>Исполнители (по одному в строке)<textarea id="ovo_execs" spellcheck="false" style="height:70px"></textarea></label>
 <div class="row"><button onclick="ovoSave()"><b>Сохранить</b></button><span id="ovo_cfg_info" class="note"></span></div></details>
 </section></div>
@@ -3765,9 +3823,9 @@ r.innerHTML=h}catch(e){clearInterval(t);inInfo(e.message,'error')}go.disabled=fa
 let OVO={};
 function ovoInfo(t,c){let e=document.getElementById('ovo_info');e.className='note'+(c?' '+c:'');e.textContent=t}
 function ovoLS(k,v){try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v)}catch(e){return ''}}
-async function ovoInit(){let d=document.getElementById('ovo_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/ovo-state');OVO.cfg=x;document.getElementById('ovo_extracts').value=ovoLS('ovo_extracts')||x.downloads;document.getElementById('ovo_extracts').placeholder=x.downloads;document.getElementById('ovo_save').value=x.save_dir;document.getElementById('ovo_tpl').value=x.template;document.getElementById('ovo_tpl').placeholder=x.default_template;document.getElementById('ovo_execs').value=x.executors.join('\n');document.getElementById('ovo_exec_list').innerHTML=x.executors.map(n=>'<option value="'+esc(n)+'">').join('');let s=document.getElementById('ovo_exec');if(!s.value)s.value=ovoLS('ovo_exec')||x.executors[0]||'';if(!x.save_dir)ovoInfo('Сначала укажите в «Настройках» папку для отчётов ОВО','error')}catch(e){ovoInfo(e.message,'error')}}
+async function ovoInit(){let d=document.getElementById('ovo_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/ovo-state');OVO.cfg=x;document.getElementById('ovo_extracts').value=ovoLS('ovo_extracts')||x.downloads;document.getElementById('ovo_extracts').placeholder=x.downloads;document.getElementById('ovo_save').value=x.save_dir;document.getElementById('ovo_tpl').value=x.template;document.getElementById('ovo_tpl').placeholder=x.default_template;document.getElementById('ovo_rstpl').value=x.rs_template;document.getElementById('ovo_rstpl').placeholder=x.default_rs_template;document.getElementById('ovo_groups').value=x.groups;document.getElementById('ovo_execs').value=x.executors.join('\n');document.getElementById('ovo_exec_list').innerHTML=x.executors.map(n=>'<option value="'+esc(n)+'">').join('');let s=document.getElementById('ovo_exec');if(!s.value)s.value=ovoLS('ovo_exec')||x.executors[0]||'';if(!x.save_dir)ovoInfo('Сначала укажите в «Настройках» папку для отчётов ОВО','error')}catch(e){ovoInfo(e.message,'error')}}
 async function ovoPick(id,kind){let el=document.getElementById(id);try{let x=await api('/api/pick-path',{kind,initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('ovo_cfg_info').textContent=e.message}}
-async function ovoSave(){let inf=document.getElementById('ovo_cfg_info');ovoLS('ovo_extracts',v('ovo_extracts'));try{await api('/api/ovo-settings',{save_dir:v('ovo_save'),template:v('ovo_tpl'),executors:v('ovo_execs').split('\n')});inf.className='note ok';inf.textContent='Сохранено';ovoInit()}catch(e){inf.className='note error';inf.textContent=e.message}}
+async function ovoSave(){let inf=document.getElementById('ovo_cfg_info');ovoLS('ovo_extracts',v('ovo_extracts'));try{await api('/api/ovo-settings',{save_dir:v('ovo_save'),template:v('ovo_tpl'),rs_template:v('ovo_rstpl'),groups:v('ovo_groups'),executors:v('ovo_execs').split('\n')});inf.className='note ok';inf.textContent='Сохранено';ovoInit()}catch(e){inf.className='note error';inf.textContent=e.message}}
 function ovoMoney(n){return n==null?'ошибка':Number(n).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})}
 function ovoShow(x){let h='<div class="note" title="'+esc(x.book)+'">'+esc(x.book.split(/[\\/]/).pop())+' · лист '+esc(x.sheet)+(x.new_month?' (новый месяц)':'')+'</div>';
 let warn=(x.log||[]).filter(s=>s.startsWith('ВНИМАНИЕ'));if(warn.length)h+='<div class="note error">'+warn.map(s=>esc(s.replace('ВНИМАНИЕ: ',''))).join('<br>')+'</div>';
@@ -3775,8 +3833,8 @@ let bad=x.checks.filter(c=>!c.ok);if(bad.length){h+='<table class="tp" style="ma
 (x.causes||[]).forEach(c=>{h+='<div style="margin-top:10px"><b>'+esc(c.text)+'</b></div>';if(c.items.length)h+='<table class="tp"><tr><th>Клиент</th><th></th><th>Сумма</th><th></th><th>Счёт</th></tr>'+c.items.map(i=>'<tr><td>'+esc(i.name)+'</td><td>'+i.cur+'</td><td style="text-align:right">'+ovoMoney(i.amount)+'</td><td>'+i.kind+'</td><td>'+esc(i.account)+'</td></tr>').join('')+'</table>'});
 if(bad.length&&!(x.causes||[]).length)h+='<div class="note" style="margin-top:8px">Причину не нашла — проверьте вручную.</div>';
 document.getElementById('ovo_result').innerHTML=h}
-async function ovoRun(overwrite){let b=document.getElementById('ovo_go');if(!v('ovo_exec')){ovoInfo('Впишите исполнителя','error');document.getElementById('ovo_exec').focus();return}ovoLS('ovo_exec',v('ovo_exec'));b.disabled=true;document.getElementById('ovo_btns').classList.add('hidden');document.getElementById('ovo_result').innerHTML='';ovoInfo('Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),overwrite:!!overwrite});if(x.exists){b.disabled=false;if(confirm(x.message))return ovoRun(true);ovoInfo('Лист не тронут');return}let dl=document.getElementById('ovo_exec_list');if(![...dl.options].some(o=>o.value===v('ovo_exec'))){dl.insertAdjacentHTML('beforeend','<option value="'+esc(v('ovo_exec'))+'">');let t=document.getElementById('ovo_execs');t.value=(t.value.trim()?t.value.trim()+'\n':'')+v('ovo_exec')}OVO.book=x.book;OVO.sheet=x.sheet;document.getElementById('ovo_btns').classList.remove('hidden');ovoShow(x);
-if(!x.checks.length)ovoInfo('Нет «Роб Старк» за этот день — не сверено, не печатаю','error');else if(!x.ok)ovoInfo('Не сходится с «Роб Старк» — не печатаю','error');else if(x.printed)ovoInfo('Сошлось — отправлено на печать','ok');else ovoInfo('Сошлось, но не напечаталось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=false}
+async function ovoRun(overwrite,download){let b=document.getElementById('ovo_go'),b2=document.getElementById('ovo_go2');if(!v('ovo_exec')){ovoInfo('Впишите исполнителя','error');document.getElementById('ovo_exec').focus();return}ovoLS('ovo_exec',v('ovo_exec'));b.disabled=b2.disabled=true;document.getElementById('ovo_btns').classList.add('hidden');document.getElementById('ovo_result').innerHTML='';ovoInfo(download?'Скачиваю из АБС и собираю…':'Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),download:!!download,extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),overwrite:!!overwrite});if(x.exists){b.disabled=b2.disabled=false;if(confirm(x.message))return ovoRun(true,download);ovoInfo('Лист не тронут');return}let dl=document.getElementById('ovo_exec_list');if(![...dl.options].some(o=>o.value===v('ovo_exec'))){dl.insertAdjacentHTML('beforeend','<option value="'+esc(v('ovo_exec'))+'">');let t=document.getElementById('ovo_execs');t.value=(t.value.trim()?t.value.trim()+'\n':'')+v('ovo_exec')}OVO.book=x.book;OVO.sheet=x.sheet;document.getElementById('ovo_btns').classList.remove('hidden');ovoShow(x);
+if(!x.checks.length)ovoInfo('Нет «Роб Старк» за этот день — не сверено, не печатаю','error');else if(!x.ok)ovoInfo('Не сходится с «Роб Старк» — не печатаю','error');else if(x.printed)ovoInfo('Сошлось — отправлено на печать','ok');else ovoInfo('Сошлось, но не напечаталось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=b2.disabled=false}
 async function ovoOpen(){try{await api('/api/ovo-open',{book:OVO.book})}catch(e){ovoInfo(e.message,'error')}}
 async function ovoPrint(){ovoInfo('Печатаю…');try{await api('/api/ovo-print',{book:OVO.book,sheet:OVO.sheet});ovoInfo('Отправлено на печать.','ok')}catch(e){ovoInfo(e.message,'error')}}
 async function inOpen(){try{await api('/api/inn-open',{file:INN.result})}catch(e){inInfo(e.message,'error')}}
@@ -4197,7 +4255,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/ovo-settings":
                     payload = ovo_save_settings(data)
                 elif path == "/api/ovo-run":
-                    payload = ovo_run(data)
+                    payload = ovo_run(service, data)
                 elif path == "/api/ovo-open":
                     payload = ovo_open(str(data.get("book", "")))
                 elif path == "/api/ovo-print":
