@@ -898,32 +898,43 @@ def _sheet_entries(ws: Any) -> dict[tuple[str, str], list[tuple[str, float]]]:
     return out
 
 
+def _acc_no(account: str) -> str:
+    """«1162020100139430, 20201, KGS (417)» → «1162020100139430»."""
+    return account.split(",")[0].strip()
+
+
+def _item(name: str, cur: str, amount: float, kind: str, account: str) -> dict[str, Any]:
+    return {"name": name, "cur": cur, "amount": round(amount, 2), "kind": kind, "account": _acc_no(account)}
+
+
 def find_causes(book: Path, title: str, prev_name: str, data: DayData, extracts: Path, day: date,
-                checks: list[dict[str, Any]]) -> list[str]:
-    """Где искать расхождение: нераспознанные счета выписки, суммы, равные разнице, вчерашние выписка и «Роб Старк»."""
+                checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Где искать расхождение. Каждая находка: {"text": короткий заголовок, "items": [движения по строкам]}."""
     bad = [c for c in checks if not c["ok"]]
-    found: list[str] = []
+    found: list[dict[str, Any]] = []
+    same: list[dict[str, Any]] = []
     for c in bad:
         if c["diff"] is None:
             continue
         gap = abs(c["diff"])
         for o in data.other:
-            if o.currency == c["cur"] and gap - TOLERANCE <= max(o.debit, o.credit) and (
-                    abs(o.debit - gap) <= TOLERANCE or abs(o.credit - gap) <= TOLERANCE):
-                found.append(f"{c['kind']} {c['cur']}: разница {_money(gap)} = обороту счёта, который не попал в отчёт — "
-                             f"{o.account}: «{o.title}»")
+            for amount, kind in ((o.debit, "выдано"), (o.credit, "принято")):
+                if o.currency == c["cur"] and abs(amount - gap) <= TOLERANCE:
+                    found.append({"text": f"{c['kind']} {c['cur']}: разница равна обороту счёта, который не попал в отчёт",
+                                  "items": [_item(o.title, o.currency, amount, kind, o.account)]})
         for m in data.movements:
             if m.currency == c["cur"] and abs(m.amount - gap) <= TOLERANCE:
-                found.append(f"{c['kind']} {c['cur']}: разница {_money(gap)} = сумме «{m.name}» ({m.account}) — "
-                             f"проверьте, верно ли она учтена")
+                same.append(_item(m.name, m.currency, m.amount, "принято" if m.block.endswith("_P") else "выдано", m.account))
+    if same:
+        found.append({"text": "Сумма равна разнице — проверьте, верно ли учтена", "items": same})
     prev_day = cell_date(prev_name)
     if not bad or prev_day is None:
         return found
     skipped = [prev_day + timedelta(days=n) for n in range(1, (day - prev_day).days)]
     skipped = [d for d in skipped if d.weekday() < 5]
     if skipped:
-        found.insert(0, f"Прошлый лист в книге — «{prev_name}»; листов за {', '.join(f'{d:%d.%m}' for d in skipped)} нет. "
-                        f"Если это были рабочие дни, их движения не учтены — соберите эти дни по порядку.")
+        found.insert(0, {"text": f"Нет листов за {', '.join(f'{d:%d.%m}' for d in skipped)} (прошлый лист — {prev_name}). "
+                                 f"Если это рабочие дни — соберите их по порядку.", "items": []})
     wb = openpyxl.load_workbook(book)                       # копия в памяти — книгу не трогаем
     prev = wb[prev_name] if prev_name in wb.sheetnames else None
     if prev is None:
@@ -934,33 +945,32 @@ def find_causes(book: Path, title: str, prev_name: str, data: DayData, extracts:
     except ValueError:
         pass
     if st is not None:
-        scan = scan_statement(st)
         on_sheet = _sheet_entries(prev)
         missing = []
-        for m in scan.moves:
+        for m in scan_statement(st).moves:
             have = on_sheet.get((m.block, m.currency), [])
             hit = next((x for x in have if abs(x[1] - m.amount) <= TOLERANCE), None)
             if hit:
                 have.remove(hit)
             else:
-                missing.append(f"«{m.name}» {m.currency} {_money(m.amount)} ({'принято' if m.block.endswith('_P') else 'выдано'}, {m.account})")
+                missing.append(_item(m.name, m.currency, m.amount, "принято" if m.block.endswith("_P") else "выдано", m.account))
         if missing:
-            found.append(f"Во вчерашней выписке ({prev_day:%d.%m.%Y}) есть движения, которых нет на листе «{prev_name}» — "
-                         f"пересоберите вчерашний день, потом сегодняшний: " + "; ".join(missing))
+            found.append({"text": f"Нет на листе {prev_name}, но есть в выписке за {prev_day:%d.%m.%Y} — пересоберите "
+                                  f"{prev_name}, потом этот день", "items": missing})
         else:
-            found.append(f"Вчерашняя выписка ({prev_day:%d.%m.%Y}) совпадает с листом «{prev_name}».")
+            found.append({"text": f"Выписка за {prev_day:%d.%m.%Y} совпадает с листом {prev_name}", "items": []})
     rs_path = find_robstark(extracts, prev_day)
     anchor = _find_anchor(prev)
     if rs_path is not None and anchor:
         put_robstark(prev, anchor, Grid(rs_path))
         prev_bad = [c for c in reconcile(wb, prev_name, prev_day) if not c["ok"]]
         if prev_bad:
-            found.append(f"Вчерашний лист «{prev_name}» по вчерашнему «Роб Старк» тоже не сходится: " + "; ".join(
-                f"{c['kind']} {c['cur']} {_money(c['diff']) if c['diff'] is not None else 'ошибка'}" for c in prev_bad)
-                + " — движение было вчера, пересоберите вчерашний день")
+            found.append({"text": f"Лист {prev_name} тоже не сходится со своим «Роб Старк» — движение было в тот день: " + "; ".join(
+                f"{c['kind'].lower()} {c['cur']} {_money(c['diff']) if c['diff'] is not None else 'ошибка'}" for c in prev_bad),
+                "items": []})
         else:
-            found.append(f"Лист «{prev_name}» по своему «Роб Старк» сходится — расхождение появилось "
-                         + ("в пропущенных днях или сегодня." if skipped else "сегодня."))
+            found.append({"text": f"Лист {prev_name} со своим «Роб Старк» сходится — расхождение появилось "
+                                  + ("в пропущенные дни или сегодня" if skipped else "сегодня"), "items": []})
     return found
 
 
@@ -1056,7 +1066,7 @@ class Result:
     sheet: str
     new_month: bool
     checks: list[dict[str, Any]]      # сверка с «Роб Старк» по валютам; пусто — «Роб Старк» не найден
-    causes: list[str]                 # где искать расхождение
+    causes: list[dict[str, Any]]      # где искать расхождение: {text, items}
     files: dict[str, Path]
 
     @property
