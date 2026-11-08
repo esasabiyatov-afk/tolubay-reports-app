@@ -41,6 +41,9 @@ Get-ChildItem (Join-Path $repo 'nbkr-forms-templates') -Filter *.xlsx | Copy-Ite
 # встроенный шаблон вкладки «ОВО» (лист «шаблон» с именованными ячейками; свой можно выбрать в настройках вкладки)
 New-Item -ItemType Directory -Force "$out\app\ovo-templates" | Out-Null
 Get-ChildItem (Join-Path $repo 'ovo-templates') -Filter *.xlsx | Copy-Item -Destination "$out\app\ovo-templates\"  # шаблон ОВО и «РОБ СТАРК»
+# образец шаблона «Прогноз» — сохранён самим Excel (пересохранённый Python-ом АБС не принимает)
+New-Item -ItemType Directory -Force "$out\app\prognoz-templates" | Out-Null
+Get-ChildItem (Join-Path $repo 'prognoz-templates') -Filter *.xlsx | Copy-Item -Destination "$out\app\prognoz-templates\"
 $settings = Join-Path $repo 'passive-settings.json'
 if (Test-Path $settings) { Copy-Item -LiteralPath $settings -Destination "$out\app\" }
 
