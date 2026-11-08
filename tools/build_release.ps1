@@ -38,6 +38,9 @@ Copy-Item -LiteralPath (Join-Path $repo 'passive-templates\вал.xlsx') -Destin
 # шаблоны «Форм Нацбанка» (форма 1 — уходит в АБС байт в байт, форма 2 — образец оформления)
 New-Item -ItemType Directory -Force "$out\app\nbkr-forms-templates" | Out-Null
 Get-ChildItem (Join-Path $repo 'nbkr-forms-templates') -Filter *.xlsx | Copy-Item -Destination "$out\app\nbkr-forms-templates\"
+# встроенный шаблон вкладки «ОВО» (лист «шаблон» с именованными ячейками; свой можно выбрать в настройках вкладки)
+New-Item -ItemType Directory -Force "$out\app\ovo-templates" | Out-Null
+Copy-Item -LiteralPath (Join-Path $repo 'ovo-templates\шаблон.xlsx') -Destination "$out\app\ovo-templates\"
 $settings = Join-Path $repo 'passive-settings.json'
 if (Test-Path $settings) { Copy-Item -LiteralPath $settings -Destination "$out\app\" }
 

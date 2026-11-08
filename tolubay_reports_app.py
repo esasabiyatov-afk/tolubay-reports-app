@@ -1406,6 +1406,75 @@ def inn_open(path_text: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+# ---------- вкладка «ОВО»: отчёт по депозитам ГО за день из выписок в «Загрузках» (перенос макросов Диспетчер_ОВО) ----------
+OVO_SETTINGS = APP_DIR / "ovo-settings.json"  # общие для всех ПК: папка отчётов, шаблон, исполнители (выкладка не трогает)
+OVO_TEMPLATE = SCRIPT_DIR / "ovo-templates" / "шаблон.xlsx"
+
+
+def ovo_settings() -> dict[str, Any]:
+    try:
+        saved = json.loads(OVO_SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    return {"save_dir": str(saved.get("save_dir") or ""), "template": str(saved.get("template") or ""),
+            "executors": [str(x) for x in saved.get("executors") or [] if str(x).strip()]}
+
+
+def ovo_state() -> dict[str, Any]:
+    s = ovo_settings()
+    return {**s, "default_template": str(OVO_TEMPLATE), "downloads": str(Path.home() / "Downloads")}
+
+
+def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
+    save_dir = str(data.get("save_dir") or "").strip()
+    template = str(data.get("template") or "").strip()
+    if save_dir and not Path(save_dir).is_dir():
+        raise ValueError(f"Папка для отчётов не найдена: {save_dir}")
+    if template and not Path(template).is_file():
+        raise ValueError(f"Файл шаблона не найден: {template}")
+    if save_dir:
+        probe = Path(save_dir) / ".ovo-write-test"
+        try:
+            probe.write_text("1", encoding="utf-8")
+            probe.unlink()
+        except OSError as exc:
+            raise ValueError(f"В папку {save_dir} нельзя записать: {exc}") from exc
+    names = list(dict.fromkeys(str(x).strip() for x in data.get("executors") or [] if str(x).strip()))
+    OVO_SETTINGS.write_text(json.dumps({"save_dir": save_dir, "template": template, "executors": names},
+                                       ensure_ascii=False, indent=2), encoding="utf-8")
+    return ovo_state()
+
+
+def ovo_run(data: dict[str, Any]) -> dict[str, Any]:
+    from automation_hub import ovo_report
+
+    s = ovo_settings()
+    day = datetime.strptime(str(data.get("date") or "").strip(), "%Y-%m-%d").date()
+    if not s["save_dir"]:
+        raise ValueError("Укажите в «Настройках» вкладки папку для отчётов ОВО")
+    extracts = Path(str(data.get("extracts") or "").strip() or Path.home() / "Downloads")
+    if not extracts.is_dir():
+        raise ValueError(f"Папка с выписками не найдена: {extracts}")
+    log: list[str] = []
+    try:
+        res = ovo_report.build_report(day, extracts, Path(s["save_dir"]), Path(s["template"] or OVO_TEMPLATE),
+                                      log=log.append, overwrite=bool(data.get("overwrite")),
+                                      executor=str(data.get("executor") or "").strip())
+    except ovo_report.SheetExists as exc:
+        return {"exists": True, "message": str(exc), "log": log}
+    print(f"[ОВО] {day:%d.%m.%Y}: {res.book.name}, расхождений сверки {len(res.problems)}", flush=True)
+    return {"book": str(res.book), "sheet": res.sheet, "new_month": res.new_month, "problems": res.problems,
+            "log": log, "files": {k: v.name for k, v in res.files.items()}}
+
+
+def ovo_open(path_text: str) -> dict[str, Any]:
+    path = Path(path_text)
+    if not (path.name.startswith("ОВО_") and path.suffix.lower() == ".xlsx" and path.is_file()):
+        raise ValueError("Книга ОВО не найдена — соберите отчёт ещё раз")
+    os.startfile(path)  # noqa: S606
+    return {"ok": True}
+
+
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -3283,7 +3352,19 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_gross" onclick="showTab('gross')">Гросс/исходящие</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
-<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button><button id="tabbtn_inn" onclick="showTab('inn')">Поиск по ИНН</button></div>
+<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button><button id="tabbtn_inn" onclick="showTab('inn')">Поиск по ИНН</button><button id="tabbtn_ovo" onclick="showTab('ovo')">ОВО</button></div>
+<div id="tab_ovo" class="hidden"><section class="run"><h2>ОВО: депозиты ГО за день</h2>
+<div class="note">Берёт из папки с выписками «Сводную выписку по балансовым группам», «Оборотно-сальдовую ведомость по балансовым группам» и «Роб Старк» за выбранный день и добавляет лист дня в книгу месяца ОВО_ММ_ГГГГ.xlsx. Если книги месяца ещё нет, она создаётся из шаблона: последний лист прошлого месяца переносится значениями.</div>
+<div class="row" style="margin-top:6px"><label>День<input type="date" id="ovo_date"></label><label>Исполнитель<select id="ovo_exec" style="min-width:200px"></select></label>
+<button id="ovo_go" onclick="ovoRun()" style="padding:8px 18px;font-size:14px"><b>Собрать ОВО</b></button><button id="ovo_open" class="hidden" onclick="ovoOpen()">Открыть в Excel</button><span id="ovo_info" class="note"></span></div>
+<pre id="ovo_log" class="note hidden" style="white-space:pre-wrap;margin-top:6px;max-height:50vh;overflow:auto"></pre>
+<details style="margin-top:8px"><summary>Настройки</summary>
+<label>Папка с выписками (на этом ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_extracts" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_extracts','folder')">…</button></span></label>
+<label>Папка для отчётов ОВО (общая для всех ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_save" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_save','folder')">…</button></span></label>
+<label>Шаблон ОВО (пусто — встроенный)<span class="row" style="flex-wrap:nowrap"><input id="ovo_tpl" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_tpl','file')">…</button></span></label>
+<label>Исполнители (по одному в строке)<textarea id="ovo_execs" spellcheck="false" style="height:70px"></textarea></label>
+<div class="row"><button onclick="ovoSave()"><b>Сохранить</b></button><span id="ovo_cfg_info" class="note"></span></div></details>
+</section></div>
 <div id="tab_inn" class="hidden"><section class="run"><h2>Поиск по ИНН: есть ли у нас клиент</h2>
 <div class="note">Список в Excel (.xlsx, .xls): выберите файл и столбец с ИНН. Каждый ИНН ищется в АБС (поиск клиента, только чтение), 6000 ИНН — около 1,5 минуты. Итог — новый файл рядом со списком: все строки как были, справа «Клиент в АБС» (Есть/Нет), код и наименование; найденные строки зелёные.</div>
 <div class="row" style="margin-top:6px"><button onclick="inPick()">Выбрать файл…</button><b id="in_name"></b><label id="in_sheet_l" class="hidden">Лист<select id="in_sheet" onchange="inSheet()"></select></label></div>
@@ -3654,6 +3735,14 @@ if(x.failed.length)h+='<p class="error">АБС не ответила по '+x.fa
 h+='<div class="row"><span>Итог: <b>'+nfEsc(x.name)+'</b></span><button onclick="inOpen()"><b>Открыть в Excel</b></button><span class="note">'+nfEsc(x.file)+'</span></div>';INN.result=x.file;
 if(x.list.length)h+='<h2 style="margin-top:8px">Есть в АБС ('+x.found+')</h2><div style="max-height:55vh;overflow:auto"><table class="tp pm-t"><tr><th>ИНН</th><th>Код</th><th>ФИО / наименование в АБС</th><th>Документ / ИНН в АБС</th></tr>'+x.list.map(c=>'<tr><td>'+c.inn+'</td><td>'+c.code+'</td><td>'+nfEsc(c.name)+'</td><td>'+nfEsc(c.doc)+'</td></tr>').join('')+'</table></div>';
 r.innerHTML=h}catch(e){clearInterval(t);inInfo(e.message,'error')}go.disabled=false}
+let OVO={};
+function ovoInfo(t,c){let e=document.getElementById('ovo_info');e.className='note'+(c?' '+c:'');e.textContent=t}
+function ovoLS(k,v){try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v)}catch(e){return ''}}
+async function ovoInit(){let d=document.getElementById('ovo_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/ovo-state');OVO.cfg=x;document.getElementById('ovo_extracts').value=ovoLS('ovo_extracts')||x.downloads;document.getElementById('ovo_extracts').placeholder=x.downloads;document.getElementById('ovo_save').value=x.save_dir;document.getElementById('ovo_tpl').value=x.template;document.getElementById('ovo_tpl').placeholder=x.default_template;document.getElementById('ovo_execs').value=x.executors.join('\n');let s=document.getElementById('ovo_exec'),last=ovoLS('ovo_exec');s.innerHTML='<option value="">— как в шаблоне —</option>'+x.executors.map(n=>'<option'+(n===last?' selected':'')+'>'+esc(n)+'</option>').join('');if(!x.save_dir)ovoInfo('Сначала укажите в «Настройках» папку для отчётов ОВО','error')}catch(e){ovoInfo(e.message,'error')}}
+async function ovoPick(id,kind){let el=document.getElementById(id);try{let x=await api('/api/pick-path',{kind,initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('ovo_cfg_info').textContent=e.message}}
+async function ovoSave(){let inf=document.getElementById('ovo_cfg_info');ovoLS('ovo_extracts',v('ovo_extracts'));try{await api('/api/ovo-settings',{save_dir:v('ovo_save'),template:v('ovo_tpl'),executors:v('ovo_execs').split('\n')});inf.className='note ok';inf.textContent='Сохранено';ovoInit()}catch(e){inf.className='note error';inf.textContent=e.message}}
+async function ovoRun(overwrite){let b=document.getElementById('ovo_go'),lg=document.getElementById('ovo_log');ovoLS('ovo_exec',v('ovo_exec'));b.disabled=true;document.getElementById('ovo_open').classList.add('hidden');ovoInfo('Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),overwrite:!!overwrite});lg.classList.remove('hidden');lg.textContent=(x.log||[]).join('\n');if(x.exists){b.disabled=false;if(confirm(x.message))return ovoRun(true);ovoInfo('Лист не тронут');return}OVO.book=x.book;document.getElementById('ovo_open').classList.remove('hidden');ovoInfo((x.problems.length?'Готово, но сверка с «Роб Старк» не сошлась — см. журнал. ':'Готово. ')+'Книга: '+x.book+', лист '+x.sheet+(x.new_month?' (новый месяц)':''),x.problems.length?'error':'ok')}catch(e){ovoInfo(e.message,'error')}b.disabled=false}
+async function ovoOpen(){try{await api('/api/ovo-open',{book:OVO.book})}catch(e){ovoInfo(e.message,'error')}}
 async function inOpen(){try{await api('/api/inn-open',{file:INN.result})}catch(e){inInfo(e.message,'error')}}
 async function tcPick(){try{let x=await api('/api/tcheck-pick',{file:window.__tcFile||''});if(!x.cancel)tcShow(x)}catch(e){tcInfo(e.message,'error')}}
 function tcCells(c){if(c.diff==null)return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">—</td><td class="n">нет отчёта АБС</td>';let ok=Math.abs(c.diff)<0.01;return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td>'}
@@ -3791,7 +3880,7 @@ function pqDob(d){let m=String(d||'').match(/^(\d\d)\.(\d\d)\.(\d{4})$/);return 
 function pqAcc(h){/* как в ответах отдела: есть открытые счета — пишем их; все закрыты — закрытые */let by={};(h.accounts||[]).forEach(x=>{let k=x.account;let b=by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,kind:gfKind(x,h)};if(b.kind==='счет')b.kind=gfKind(x,h);let cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu);if(x.opened&&(!b.opened||gfYmd(x.opened)<gfYmd(b.opened)))b.opened=x.opened});let all=Object.values(by),open=all.filter(b=>!b.closed);return (open.length?open:all).map(b=>(b.closed?'был открыт счет':'имеет счет')+' «'+b.kind+'»'+(b.cur.length?' ('+b.cur.join(', ')+')':'')+' за №'+b.account+(b.opened?(b.closed?' '+b.opened+'г.':', открыт '+b.opened+'г.'):'')+(b.closed?' и закрыт '+b.closed+'г.':''))}
 function pqAccShort(h){/* счёт на строку: номер, валюта, открыт/закрыт */let by={};(h.accounts||[]).forEach(x=>{let b=by[x.account]=by[x.account]||{cur:[],opened:x.opened,closed:x.closed},cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu)});let k=Object.keys(by);return k.length?k.map(n=>{let b=by[n];return '<b>'+esc(n)+'</b> '+esc(b.cur.join(', '))+(b.closed?' <span class="note">закрыт '+esc(b.closed)+'</span>':' <span class="ok">открыт'+(b.opened?' '+esc(b.opened):'')+'</span>')}).join('<br>'):'<span class="note">счетов нет</span>'}
 function pqText(){/* «не располагаем» — лица без галочки «в Кроме»; отмеченные «в Кроме» — только там (заказчик 02.11.2026) */let x=PQ.res||[],extra=[],names=[];x.forEach((p,i)=>{let hits=p.abs||[],use=[...document.querySelectorAll('.pq_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length){let byInn=hits.find(a=>/^ИНН совпал/.test(pqMatch(p,a).t));names.push(p.name||(byInn&&byInn.name)||'ПИН '+p.inn);return}let a0=use[0],org=p.kind==='юр',b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let acc=[];use.forEach(a=>acc.push(...pqAcc(a)));let s=(p.name||a0.name)+(!org&&b?', '+pqDob(b):'')+(org&&inn?', ИНН '+inn:'')+', '+(acc.length?acc.join('; '):'клиент банка, счетов нет');extra.push(/\.$/.test(s)?s:s+'.')});document.getElementById('pq_names').value=names.join('\n');document.getElementById('pq_extra').value=extra.join('\n');document.getElementById('pq_ans_head').textContent=(PQ.b&&PQ.b.head)||''}async function pqAnswer(rep){let inf=document.getElementById('pq_ans_info'),lines=id=>document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);if(!PQ.b)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/pssi-answer',{path:PQ.b.path,names:lines('pq_names'),extra:lines('pq_extra'),open:true,replace:rep===true});if(x.exists){if(confirm('Ответ '+x.name+' уже есть. Заменить его новым?\n(Если старый правили в Word — эти правки пропадут.)'))return pqAnswer(true);inf.className='note';inf.textContent='Не заменял: '+x.name+' остался прежним';return}inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
-function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();if(n==='ovo')ovoInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn','ovo']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -4067,6 +4156,14 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = inn_run(service, str(data.get("file", "")), str(data.get("sheet", "")), int(data.get("col", -1)))
                 elif path == "/api/inn-open":
                     payload = inn_open(str(data.get("file", "")))
+                elif path == "/api/ovo-state":  # «ОВО»: настройки и папка «Загрузки» этого ПК
+                    payload = ovo_state()
+                elif path == "/api/ovo-settings":
+                    payload = ovo_save_settings(data)
+                elif path == "/api/ovo-run":
+                    payload = ovo_run(data)
+                elif path == "/api/ovo-open":
+                    payload = ovo_open(str(data.get("book", "")))
                 elif path == "/api/corrstmt-list":  # счета 10102, 10103 и движения за день — только показать
                     payload = corr_list(service, str(data.get("date", "")))
                 elif path == "/api/corrstmt-run":  # корсчета 10102, 10103 — каждый счёт с движением отдельным файлом
