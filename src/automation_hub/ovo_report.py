@@ -192,6 +192,24 @@ class Movement:
     amount: float
     currency: str
     block: str          # «12_P» и т.п.
+    account: str = ""   # «1162020100139430, 20201, KGS (417)» — чтобы человек нашёл в АБС
+
+
+@dataclass
+class Other:
+    """Счёт с оборотом, который не попал в отчёт: в наименовании нет «до востребования»/«срочный»/«сейф»."""
+    account: str
+    title: str
+    currency: str
+    debit: float
+    credit: float
+
+
+@dataclass
+class Scan:
+    moves: list[Movement]
+    safe_income: float
+    other: list[Other]
 
 
 @dataclass
@@ -201,6 +219,7 @@ class DayData:
     interest: dict[str, float] = field(default_factory=dict)      # строка «АВТОМАТИЧ.ПЕРЕЧ.%%%» по валютам
     robstark: Grid | None = None
     files: dict[str, Path] = field(default_factory=dict)
+    other: list[Other] = field(default_factory=list)
 
 
 def _replace_ci(text: str, what: str) -> str:
@@ -262,13 +281,22 @@ def _turnover(g: Grid, i: int) -> tuple[float, float, int]:
 
 
 def parse_statement(path: Path) -> tuple[list[Movement], float]:
+    scan = scan_statement(path)
+    return scan.moves, scan.safe_income
+
+
+def scan_statement(path: Path) -> Scan:
     g = Grid(path)
     moves: list[Movement] = []
+    other: list[Other] = []
     safe_income = safe_debit = safe_credit = 0.0
+    account = ""
     i = 1
     while i <= g.last_row:
         title = g.text(i, 3)
         low = title.lower()
+        if g.text(i, 1) == "Счет":
+            account = title
         if "комиссия за ячейки" in low:
             _, credit, j = _turnover(g, i)
             if j <= g.last_row and "итого оборотов" in g.text(j, 1).lower():
@@ -292,17 +320,23 @@ def parse_statement(path: Path) -> tuple[list[Movement], float]:
             if cur and name:
                 base = DEMAND_FKU if fku else DEMAND if demand else months
                 if credit != 0:
-                    moves.append(Movement(name, credit, cur, f"{base}_P"))
+                    moves.append(Movement(name, credit, cur, f"{base}_P", account))
                 if debit != 0:
-                    moves.append(Movement(name, debit, cur, f"{base}_V"))
+                    moves.append(Movement(name, debit, cur, f"{base}_V", account))
+            elif debit or credit:
+                other.append(Other(account, title, cur, debit, credit))
             i = j
             continue
+        if g.text(i, 1) == "Наименование" and title:
+            debit, credit, _ = _turnover(g, i)          # только заметить; разбор идёт дальше как в макросе
+            if debit or credit:
+                other.append(Other(account, title, title_currency(title) or title_currency(account), debit, credit))
         i += 1
     if safe_credit != 0:
         moves.append(Movement(SAFE_NAME, safe_credit, "KGS", f"{DEMAND}_P"))
     if safe_debit != 0:
         moves.append(Movement(SAFE_NAME, safe_debit, "KGS", f"{DEMAND}_V"))
-    return moves, safe_income
+    return Scan(moves, safe_income, other)
 
 
 def parse_osv(path: Path) -> dict[str, float]:
@@ -323,7 +357,8 @@ def load_day(folder: Path, day: date, log: Log) -> DayData:
     data = DayData()
     st = find_statement(folder, day)
     data.files["statement"] = st
-    data.movements, data.safe_income = parse_statement(st)
+    scan = scan_statement(st)
+    data.movements, data.safe_income, data.other = scan.moves, scan.safe_income, scan.other
     log(f"Сводная выписка: {st.name} — операций по депозитам {len(data.movements)}")
     osv = find_osv(folder, day)
     if osv:
@@ -788,14 +823,7 @@ def build_day_sheet(wb: Any, day: date, prev_name: str, data: DayData, first_of_
     # «Роб Старк» (Сверка): до востребования и регулятивные сроки
     anchor = _find_anchor(ws)
     if data.robstark is not None and anchor:
-        rs = data.robstark
-        for col, src in RS_COLS.items():
-            ws[f"{col}{anchor}"] = rs.get(21, src)
-            for k in range(11):
-                ws[f"{col}{anchor + 6 + k}"] = rs.get(7 + k, src)
-            for k in range(11):
-                if formula_text(ws[f"B{anchor + 17 + k}"].value) is None:
-                    ws[f"{col}{anchor + 17 + k}"] = rs.get(18 + k, src)
+        put_robstark(ws, anchor, data.robstark)
     elif not anchor:
         log(f"ВНИМАНИЕ: на листе нет строки «{ANCHOR}» — данные «Роб Старк» не перенесены")
     return ws
@@ -809,28 +837,131 @@ def _find_anchor(ws: Any) -> int | None:
     return None
 
 
-def reconcile(wb: Any, title: str, log: Log, today: date | None = None) -> list[str]:
-    """Сверка: «до востребования» и «срочные» листа ОВО против «Роб Старк» (строки якорь+1 и якорь+30)."""
+def put_robstark(ws: Any, anchor: int, rs: Grid) -> None:
+    """Сверка (макрос): строка 21 «Роб Старк» → «до востребования робстарк», строки 7–17 → регулятивные сроки."""
+    for col, src in RS_COLS.items():
+        ws[f"{col}{anchor}"] = rs.get(21, src)
+        for k in range(11):
+            ws[f"{col}{anchor + 6 + k}"] = rs.get(7 + k, src)
+        for k in range(11):
+            if formula_text(ws[f"B{anchor + 17 + k}"].value) is None:
+                ws[f"{col}{anchor + 17 + k}"] = rs.get(18 + k, src)
+
+
+TOLERANCE = 0.01
+
+
+def reconcile(wb: Any, title: str, today: date | None = None) -> list[dict[str, Any]]:
+    """Сверка листа ОВО с «Роб Старк» по валютам: «до востребования» (остаток д/в физ+юр против строки «до
+    востребования робстарк») и «срочные» (сумма остатков по срокам против суммы регулятивных сроков)."""
     ws = wb[title]
     anchor = _find_anchor(ws)
     if not anchor:
         return []
     ev = Evaluator(wb, today)
-    problems = []
-    for label, r in (("Депозиты до востребования", anchor + 1), ("Срочные депозиты", anchor + 30)):
-        for cur, col in zip(("SOM", "USD", "EUR", "RUB", "KZT", "CNY"), SUM_COLS):
-            v = ev.number(title, r, column_index_from_string(col))
-            if v is None:
-                problems.append(f"{label} {cur}: [Ошибка/Текст в ячейке]")
-            elif abs(v) > 0.01:
-                problems.append(f"{label} {cur}: {v:,.2f}".replace(",", " "))
-    if problems:
-        log("Сверка с «Роб Старк» — расхождения:")
-        for p in problems:
-            log("  " + p)
-    else:
-        log(f"Сверка на листе «{title}» пройдена")
-    return problems
+    rows = []
+    for cur, col in zip(CURRENCIES, SUM_COLS):
+        c = column_index_from_string(col)
+        rs = ev.number(title, anchor, c)
+        gap = ev.number(title, anchor + 1, c)                  # = остаток д/в − Роб Старк
+        ovo = None if rs is None or gap is None else rs + gap
+        rows.append(_check_row("До востребования", cur, ovo, rs))
+        rows.append(_check_row("Срочные", cur, ev.number(title, anchor + 29, c), ev.number(title, anchor + 28, c)))
+    return rows
+
+
+def _check_row(kind: str, cur: str, ovo: float | None, rs: float | None) -> dict[str, Any]:
+    diff = None if ovo is None or rs is None else round(ovo - rs, 2)
+    return {"kind": kind, "cur": cur, "ovo": ovo, "rs": rs, "diff": diff,
+            "ok": diff is not None and abs(diff) <= TOLERANCE}
+
+
+def _money(v: float) -> str:
+    return f"{v:,.2f}".replace(",", " ")
+
+
+def _sheet_entries(ws: Any) -> dict[tuple[str, str], list[tuple[str, float]]]:
+    """Клиенты на листе дня по блокам: (блок, валюта) → [(ФИО, сумма)] — строки между заголовком и «Итого»."""
+    out: dict[tuple[str, str], list[tuple[str, float]]] = {}
+    k, start = -1, None
+    for r in range(1, ws.max_row + 1):
+        a = str(ws.cell(r, 1).value or "").strip().lower()
+        if a.startswith(("принятые депозиты", "выданные депозиты")):
+            k, start = k + 1, r + 1
+        elif a.startswith(("итого принято за день", "итого выдано за день")) and start and 0 <= k < len(BLOCKS):
+            for cur, (fio, amt) in CUR_COLS.items():
+                for rr in range(start, r):
+                    name, val = ws[f"{fio}{rr}"].value, ws[f"{amt}{rr}"].value
+                    if isinstance(val, (int, float)) and name:
+                        out.setdefault((BLOCKS[k][0], cur), []).append((str(name).strip(), float(val)))
+            start = None
+    return out
+
+
+def find_causes(book: Path, title: str, prev_name: str, data: DayData, extracts: Path, day: date,
+                checks: list[dict[str, Any]]) -> list[str]:
+    """Где искать расхождение: нераспознанные счета выписки, суммы, равные разнице, вчерашние выписка и «Роб Старк»."""
+    bad = [c for c in checks if not c["ok"]]
+    found: list[str] = []
+    for c in bad:
+        if c["diff"] is None:
+            continue
+        gap = abs(c["diff"])
+        for o in data.other:
+            if o.currency == c["cur"] and gap - TOLERANCE <= max(o.debit, o.credit) and (
+                    abs(o.debit - gap) <= TOLERANCE or abs(o.credit - gap) <= TOLERANCE):
+                found.append(f"{c['kind']} {c['cur']}: разница {_money(gap)} = обороту счёта, который не попал в отчёт — "
+                             f"{o.account}: «{o.title}»")
+        for m in data.movements:
+            if m.currency == c["cur"] and abs(m.amount - gap) <= TOLERANCE:
+                found.append(f"{c['kind']} {c['cur']}: разница {_money(gap)} = сумме «{m.name}» ({m.account}) — "
+                             f"проверьте, верно ли она учтена")
+    prev_day = cell_date(prev_name)
+    if not bad or prev_day is None:
+        return found
+    skipped = [prev_day + timedelta(days=n) for n in range(1, (day - prev_day).days)]
+    skipped = [d for d in skipped if d.weekday() < 5]
+    if skipped:
+        found.insert(0, f"Прошлый лист в книге — «{prev_name}»; листов за {', '.join(f'{d:%d.%m}' for d in skipped)} нет. "
+                        f"Если это были рабочие дни, их движения не учтены — соберите эти дни по порядку.")
+    wb = openpyxl.load_workbook(book)                       # копия в памяти — книгу не трогаем
+    prev = wb[prev_name] if prev_name in wb.sheetnames else None
+    if prev is None:
+        return found
+    st = None
+    try:
+        st = find_statement(extracts, prev_day)
+    except ValueError:
+        pass
+    if st is not None:
+        scan = scan_statement(st)
+        on_sheet = _sheet_entries(prev)
+        missing = []
+        for m in scan.moves:
+            have = on_sheet.get((m.block, m.currency), [])
+            hit = next((x for x in have if abs(x[1] - m.amount) <= TOLERANCE), None)
+            if hit:
+                have.remove(hit)
+            else:
+                missing.append(f"«{m.name}» {m.currency} {_money(m.amount)} ({'принято' if m.block.endswith('_P') else 'выдано'}, {m.account})")
+        if missing:
+            found.append(f"Во вчерашней выписке ({prev_day:%d.%m.%Y}) есть движения, которых нет на листе «{prev_name}» — "
+                         f"пересоберите вчерашний день, потом сегодняшний: " + "; ".join(missing))
+        else:
+            found.append(f"Вчерашняя выписка ({prev_day:%d.%m.%Y}) совпадает с листом «{prev_name}».")
+    rs_path = find_robstark(extracts, prev_day)
+    anchor = _find_anchor(prev)
+    if rs_path is not None and anchor:
+        put_robstark(prev, anchor, Grid(rs_path))
+        prev_bad = [c for c in reconcile(wb, prev_name, prev_day) if not c["ok"]]
+        if prev_bad:
+            found.append(f"Вчерашний лист «{prev_name}» по вчерашнему «Роб Старк» тоже не сходится: " + "; ".join(
+                f"{c['kind']} {c['cur']} {_money(c['diff']) if c['diff'] is not None else 'ошибка'}" for c in prev_bad)
+                + " — движение было вчера, пересоберите вчерашний день")
+        else:
+            found.append(f"Лист «{prev_name}» по своему «Роб Старк» сходится — расхождение появилось "
+                         + ("в пропущенных днях или сегодня." if skipped else "сегодня."))
+    return found
 
 
 # ---------------------------------------------------------------- новый месяц (СоздатьНовыйМесяц2)
@@ -924,8 +1055,13 @@ class Result:
     book: Path
     sheet: str
     new_month: bool
-    problems: list[str]
+    checks: list[dict[str, Any]]      # сверка с «Роб Старк» по валютам; пусто — «Роб Старк» не найден
+    causes: list[str]                 # где искать расхождение
     files: dict[str, Path]
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.checks) and all(c["ok"] for c in self.checks)
 
 
 def build_report(day: date, extracts: Path, save_dir: Path, template: Path, log: Log = print,
@@ -974,10 +1110,17 @@ def build_report(day: date, extracts: Path, save_dir: Path, template: Path, log:
     wb.active = wb.worksheets.index(ws)
     for other in wb.worksheets:
         other.sheet_view.tabSelected = other is ws
-    problems = reconcile(wb, title, log, today=day) if data.robstark is not None else []
+    checks = reconcile(wb, title, today=day) if data.robstark is not None else []
     save_safely(wb, book, title)
     log(f"Готово: {book} — лист «{title}»")
-    return Result(book, title, new_month, problems, data.files)
+    causes = []
+    if checks and not all(c["ok"] for c in checks):
+        log("Сверка с «Роб Старк» не сошлась: " + "; ".join(
+            f"{c['kind']} {c['cur']} {_money(c['diff']) if c['diff'] is not None else 'ошибка'}" for c in checks if not c["ok"]))
+        causes = find_causes(book, title, prev_name, data, extracts, day, checks)
+    elif checks:
+        log("Сверка с «Роб Старк» сошлась")
+    return Result(book, title, new_month, checks, causes, data.files)
 
 
 def _set_executor(ws: Any, executor: str) -> None:

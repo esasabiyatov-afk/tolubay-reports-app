@@ -1462,16 +1462,39 @@ def ovo_run(data: dict[str, Any]) -> dict[str, Any]:
                                       executor=str(data.get("executor") or "").strip())
     except ovo_report.SheetExists as exc:
         return {"exists": True, "message": str(exc), "log": log}
-    print(f"[ОВО] {day:%d.%m.%Y}: {res.book.name}, расхождений сверки {len(res.problems)}", flush=True)
-    return {"book": str(res.book), "sheet": res.sheet, "new_month": res.new_month, "problems": res.problems,
-            "log": log, "files": {k: v.name for k, v in res.files.items()}}
+    printed, print_error = False, ""
+    if res.ok and data.get("print", True):  # сверка сошлась — сразу на принтер (заказчик 08.11.2026)
+        try:
+            ovo_print(str(res.book), res.sheet)
+            printed = True
+        except Exception as exc:  # noqa: BLE001 — отчёт собран, о печати просто сообщаем
+            print_error = str(exc)
+    bad = sum(1 for c in res.checks if not c["ok"])
+    print(f"[ОВО] {day:%d.%m.%Y}: {res.book.name}, расхождений сверки {bad}, печать {'да' if printed else 'нет'}", flush=True)
+    return {"book": str(res.book), "sheet": res.sheet, "new_month": res.new_month, "ok": res.ok, "checks": res.checks,
+            "causes": res.causes, "printed": printed, "print_error": print_error, "log": log,
+            "files": {k: v.name for k, v in res.files.items()}}
 
 
-def ovo_open(path_text: str) -> dict[str, Any]:
+def _ovo_book(path_text: str) -> Path:
     path = Path(path_text)
     if not (path.name.startswith("ОВО_") and path.suffix.lower() == ".xlsx" and path.is_file()):
         raise ValueError("Книга ОВО не найдена — соберите отчёт ещё раз")
-    os.startfile(path)  # noqa: S606
+    return path
+
+
+def ovo_open(path_text: str) -> dict[str, Any]:
+    os.startfile(_ovo_book(path_text))  # noqa: S606
+    return {"ok": True}
+
+
+def ovo_print(path_text: str, sheet: str) -> dict[str, Any]:
+    """Лист дня — на принтер по умолчанию самим Excel без окна (как печать «Пассива»): поля и масштаб из листа."""
+    from automation_hub.passive_run import print_sheet
+
+    book = _ovo_book(path_text)
+    with tempfile.TemporaryDirectory() as tmp:
+        print_sheet(book, sheet, "", Path(tmp))
     return {"ok": True}
 
 
@@ -3356,8 +3379,8 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <div id="tab_ovo" class="hidden"><section class="run"><h2>ОВО: депозиты ГО за день</h2>
 <div class="note">Берёт из папки с выписками «Сводную выписку по балансовым группам», «Оборотно-сальдовую ведомость по балансовым группам» и «Роб Старк» за выбранный день и добавляет лист дня в книгу месяца ОВО_ММ_ГГГГ.xlsx. Если книги месяца ещё нет, она создаётся из шаблона: последний лист прошлого месяца переносится значениями.</div>
 <div class="row" style="margin-top:6px"><label>День<input type="date" id="ovo_date"></label><label>Исполнитель<select id="ovo_exec" style="min-width:200px"></select></label>
-<button id="ovo_go" onclick="ovoRun()" style="padding:8px 18px;font-size:14px"><b>Собрать ОВО</b></button><button id="ovo_open" class="hidden" onclick="ovoOpen()">Открыть в Excel</button><span id="ovo_info" class="note"></span></div>
-<pre id="ovo_log" class="note hidden" style="white-space:pre-wrap;margin-top:6px;max-height:50vh;overflow:auto"></pre>
+<button id="ovo_go" onclick="ovoRun()" style="padding:8px 18px;font-size:14px"><b>Собрать ОВО</b></button><span id="ovo_btns" class="hidden"><button onclick="ovoOpen()">Открыть в Excel</button><button onclick="ovoPrint()">Печать</button></span><span id="ovo_info" class="note"></span></div>
+<div id="ovo_result" style="margin-top:6px"></div>
 <details style="margin-top:8px"><summary>Настройки</summary>
 <label>Папка с выписками (на этом ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_extracts" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_extracts','folder')">…</button></span></label>
 <label>Папка для отчётов ОВО (общая для всех ПК)<span class="row" style="flex-wrap:nowrap"><input id="ovo_save" style="flex:1"><button type="button" title="Выбрать" onclick="ovoPick('ovo_save','folder')">…</button></span></label>
@@ -3741,8 +3764,17 @@ function ovoLS(k,v){try{if(v===undefined)return localStorage.getItem(k)||'';loca
 async function ovoInit(){let d=document.getElementById('ovo_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/ovo-state');OVO.cfg=x;document.getElementById('ovo_extracts').value=ovoLS('ovo_extracts')||x.downloads;document.getElementById('ovo_extracts').placeholder=x.downloads;document.getElementById('ovo_save').value=x.save_dir;document.getElementById('ovo_tpl').value=x.template;document.getElementById('ovo_tpl').placeholder=x.default_template;document.getElementById('ovo_execs').value=x.executors.join('\n');let s=document.getElementById('ovo_exec'),last=ovoLS('ovo_exec');s.innerHTML='<option value="">— как в шаблоне —</option>'+x.executors.map(n=>'<option'+(n===last?' selected':'')+'>'+esc(n)+'</option>').join('');if(!x.save_dir)ovoInfo('Сначала укажите в «Настройках» папку для отчётов ОВО','error')}catch(e){ovoInfo(e.message,'error')}}
 async function ovoPick(id,kind){let el=document.getElementById(id);try{let x=await api('/api/pick-path',{kind,initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('ovo_cfg_info').textContent=e.message}}
 async function ovoSave(){let inf=document.getElementById('ovo_cfg_info');ovoLS('ovo_extracts',v('ovo_extracts'));try{await api('/api/ovo-settings',{save_dir:v('ovo_save'),template:v('ovo_tpl'),executors:v('ovo_execs').split('\n')});inf.className='note ok';inf.textContent='Сохранено';ovoInit()}catch(e){inf.className='note error';inf.textContent=e.message}}
-async function ovoRun(overwrite){let b=document.getElementById('ovo_go'),lg=document.getElementById('ovo_log');ovoLS('ovo_exec',v('ovo_exec'));b.disabled=true;document.getElementById('ovo_open').classList.add('hidden');ovoInfo('Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),overwrite:!!overwrite});lg.classList.remove('hidden');lg.textContent=(x.log||[]).join('\n');if(x.exists){b.disabled=false;if(confirm(x.message))return ovoRun(true);ovoInfo('Лист не тронут');return}OVO.book=x.book;document.getElementById('ovo_open').classList.remove('hidden');ovoInfo((x.problems.length?'Готово, но сверка с «Роб Старк» не сошлась — см. журнал. ':'Готово. ')+'Книга: '+x.book+', лист '+x.sheet+(x.new_month?' (новый месяц)':'')+' — открываю в Excel',x.problems.length?'error':'ok');ovoOpen()}catch(e){ovoInfo(e.message,'error')}b.disabled=false}
+function ovoMoney(n){return n==null?'ошибка':Number(n).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})}
+function ovoShow(x){let h='<div class="note">Книга: <b>'+esc(x.book)+'</b>, лист <b>'+esc(x.sheet)+'</b>'+(x.new_month?' (новый месяц)':'')+'. Файлы: '+Object.values(x.files||{}).map(esc).join(', ')+'</div>';
+let warn=(x.log||[]).filter(s=>s.startsWith('ВНИМАНИЕ'));if(warn.length)h+='<div class="note error">'+warn.map(s=>esc(s.replace('ВНИМАНИЕ: ',''))).join('<br>')+'</div>';
+if(x.checks.length){let rows=x.checks.filter(c=>!c.ok||c.ovo||c.rs);h+='<table class="tp" style="margin-top:6px"><tr><th>Сверка с «Роб Старк»</th><th>Валюта</th><th>По отчёту ОВО</th><th>По «Роб Старк»</th><th>Разница</th></tr>'+rows.map(c=>'<tr style="background:'+(c.ok?'#e6f4ea':'#fbe9e9')+'"><td>'+c.kind+'</td><td>'+c.cur+'</td><td style="text-align:right">'+ovoMoney(c.ovo)+'</td><td style="text-align:right">'+ovoMoney(c.rs)+'</td><td style="text-align:right"><b>'+(c.ok?'сходится':ovoMoney(c.diff))+'</b></td></tr>').join('')+'</table>'}
+if(x.causes&&x.causes.length)h+='<h2 style="margin-top:8px">Где искать</h2><ul>'+x.causes.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ul>';
+else if(x.checks.length&&!x.ok)h+='<div class="note">Сама причину не нашла — ищите вручную (бывают счета, которые не выходят в выписке).</div>';
+document.getElementById('ovo_result').innerHTML=h}
+async function ovoRun(overwrite){let b=document.getElementById('ovo_go');ovoLS('ovo_exec',v('ovo_exec'));b.disabled=true;document.getElementById('ovo_btns').classList.add('hidden');document.getElementById('ovo_result').innerHTML='';ovoInfo('Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),overwrite:!!overwrite});if(x.exists){b.disabled=false;if(confirm(x.message))return ovoRun(true);ovoInfo('Лист не тронут');return}OVO.book=x.book;OVO.sheet=x.sheet;document.getElementById('ovo_btns').classList.remove('hidden');ovoShow(x);
+if(!x.checks.length)ovoInfo('Отчёт собран, но сверки нет — не найден «Роб Старк» за этот день. Не печатаю.','error');else if(!x.ok)ovoInfo('Отчёт собран, но с «Роб Старк» не сходится — не печатаю. Расхождения ниже.','error');else if(x.printed)ovoInfo('Сверка сошлась — отправлено на печать.','ok');else ovoInfo('Сверка сошлась, но напечатать не удалось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=false}
 async function ovoOpen(){try{await api('/api/ovo-open',{book:OVO.book})}catch(e){ovoInfo(e.message,'error')}}
+async function ovoPrint(){ovoInfo('Печатаю…');try{await api('/api/ovo-print',{book:OVO.book,sheet:OVO.sheet});ovoInfo('Отправлено на печать.','ok')}catch(e){ovoInfo(e.message,'error')}}
 async function inOpen(){try{await api('/api/inn-open',{file:INN.result})}catch(e){inInfo(e.message,'error')}}
 async function tcPick(){try{let x=await api('/api/tcheck-pick',{file:window.__tcFile||''});if(!x.cancel)tcShow(x)}catch(e){tcInfo(e.message,'error')}}
 function tcCells(c){if(c.diff==null)return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">—</td><td class="n">нет отчёта АБС</td>';let ok=Math.abs(c.diff)<0.01;return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td>'}
@@ -4164,6 +4196,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = ovo_run(data)
                 elif path == "/api/ovo-open":
                     payload = ovo_open(str(data.get("book", "")))
+                elif path == "/api/ovo-print":
+                    payload = ovo_print(str(data.get("book", "")), str(data.get("sheet", "")))
                 elif path == "/api/corrstmt-list":  # счета 10102, 10103 и движения за день — только показать
                     payload = corr_list(service, str(data.get("date", "")))
                 elif path == "/api/corrstmt-run":  # корсчета 10102, 10103 — каждый счёт с движением отдельным файлом
