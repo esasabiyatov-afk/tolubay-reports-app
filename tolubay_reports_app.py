@@ -1412,7 +1412,8 @@ OVO_TEMPLATE = SCRIPT_DIR / "ovo-templates" / "шаблон.xlsx"
 OVO_RS_TEMPLATE = SCRIPT_DIR / "ovo-templates" / "РОБ СТАРК.xlsx"  # шаблон АБС «Роб Старк» (+ строка «Курсы»)
 OVO_DL_DIR = APP_DIR / "ready-reports" / "ОВО"  # скачанные из АБС выписки и «Роб Старк» (по дням, 14 дней)
 # группы сводной выписки: депозиты физлиц/ФКУ, 60612 (комиссия за ячейки), 21023–21027 (начисленные проценты → «АВТОМАТИЧ.ПЕРЕЧ.%%%»)
-OVO_GROUPS = "20201, 20202, 20203, 20507, 60612, 21023, 21024, 21025, 21026, 21027"
+OVO_GROUPS = "20201, 20202, 20203, 20204, 20303, 20212, 20513, 20507, 60612"
+OVO_OSV_GROUPS = "21021, 21023, 21024, 21025, 21027"  # ОСВ: начисленные проценты, дебет → «АВТОМАТИЧ.ПЕРЕЧ.%%%»
 
 
 def ovo_settings() -> dict[str, Any]:
@@ -1422,6 +1423,7 @@ def ovo_settings() -> dict[str, Any]:
         saved = {}
     return {"save_dir": str(saved.get("save_dir") or ""), "template": str(saved.get("template") or ""),
             "rs_template": str(saved.get("rs_template") or ""), "groups": str(saved.get("groups") or OVO_GROUPS),
+            "osv_groups": str(saved.get("osv_groups") or OVO_OSV_GROUPS),
             "executors": [str(x) for x in saved.get("executors") or [] if str(x).strip()]}
 
 
@@ -1461,7 +1463,16 @@ def ovo_download(service: "ReportService", day: date, folder: Path) -> dict[str,
         rs = service.with_relogin(lambda: service.require_client().generate_template_report(rs_template, d, tmp)).path
         rs_to = folder / f"РОБ СТАРК ГО {d}{rs.suffix or '.xlsx'}"
         shutil.move(str(rs), rs_to)
-    return {"statement": st_to, "robstark": rs_to}
+        osv_fields = {"Branch.All": "False", "Branch.Value": "5", "Office.All": "False", "Office.Value": "19",
+                      "Currency.All": "True", "Currency.Value": "417", "BalanceGroups.Value": s["osv_groups"],
+                      "AccountGroups.Value": "", "IncludeFinalTurnovers.Value": "false",
+                      "IncludeSummariesByAllAccounts.Value": "false", "DisplayCalculationsInNationalCurrency.Value": "false",
+                      "Period.StartDate": d, "Period.EndDate": d, "Value": "XLS"}
+        osv = service.with_relogin(lambda: service.require_client().execute_report(
+            f"{ROOT}/TurnoverBalanceSheetByGroupsReport/Execute", osv_fields, tmp, fallback_name="osv")).path
+        osv_to = folder / f"ОСВ ГО {d}{osv.suffix or '.xls'}"
+        shutil.move(str(osv), osv_to)
+    return {"statement": st_to, "robstark": rs_to, "osv": osv_to}
 
 
 def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
@@ -1475,6 +1486,7 @@ def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
     if rs_template and not Path(rs_template).is_file():
         raise ValueError(f"Файл шаблона «Роб Старк» не найден: {rs_template}")
     groups = ", ".join(g for g in re.split(r"[\s,;]+", str(data.get("groups") or "")) if g) or OVO_GROUPS
+    osv_groups = ", ".join(g for g in re.split(r"[\s,;]+", str(data.get("osv_groups") or "")) if g) or OVO_OSV_GROUPS
     if save_dir:
         probe = Path(save_dir) / ".ovo-write-test"
         try:
@@ -1484,7 +1496,7 @@ def ovo_save_settings(data: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"В папку {save_dir} нельзя записать: {exc}") from exc
     names = list(dict.fromkeys(str(x).strip() for x in data.get("executors") or [] if str(x).strip()))
     OVO_SETTINGS.write_text(json.dumps({"save_dir": save_dir, "template": template, "rs_template": rs_template,
-                                        "groups": groups, "executors": names},
+                                        "groups": groups, "osv_groups": osv_groups, "executors": names},
                                        ensure_ascii=False, indent=2), encoding="utf-8")
     return ovo_state()
 

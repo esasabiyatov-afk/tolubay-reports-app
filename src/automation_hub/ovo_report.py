@@ -363,6 +363,27 @@ def scan_statement(path: Path) -> Scan:
     return Scan(moves, safe_income, other, interest)
 
 
+def find_osv(folder: Path, day: date) -> Path | None:
+    for p in _excel_files(folder, lambda n: n.startswith("оборотно-сальдовая") or n.startswith("осв")):
+        m = re.search(r"с (\d{1,2}\.\d{1,2}\.\d{4}) по (\d{1,2}\.\d{1,2}\.\d{4})", Grid(p).text(3, 1))
+        if m and cell_date(m.group(1)) == day == cell_date(m.group(2)):
+            return p
+    return None
+
+
+def parse_osv_interest(path: Path) -> dict[str, float]:
+    """ОСВ по группам 2102x: дебетовый оборот счетов групп по валютам = выплаченные за день проценты (заказчик 09.11.2026)."""
+    g = Grid(path)
+    codes = {"417": "KGS", "840": "USD", "978": "EUR", "643": "RUB", "398": "KZT", "156": "CNY"}
+    out: dict[str, float] = {}
+    for r in range(1, g.last_row + 1):
+        if g.text(r, 1).startswith(INTEREST_PREFIX):
+            cur = codes.get(str(int(num(g.get(r, 2)))))
+            if cur:
+                out[cur] = out.get(cur, 0.0) + num(g.get(r, 6))
+    return out
+
+
 def load_day(folder: Path, day: date, log: Log) -> DayData:
     data = DayData()
     st = find_statement(folder, day)
@@ -371,6 +392,13 @@ def load_day(folder: Path, day: date, log: Log) -> DayData:
     data.movements, data.safe_income, data.other = scan.moves, scan.safe_income, scan.other
     data.interest = scan.interest
     log(f"Сводная выписка: {st.name} — операций по депозитам {len(data.movements)}")
+    osv = find_osv(folder, day)
+    if osv:
+        data.files["osv"] = osv
+        data.interest = parse_osv_interest(osv)
+        log(f"ОСВ (проценты): {osv.name}")
+    else:
+        log("ВНИМАНИЕ: нет ОСВ за этот день — проценты взяты из сводной выписки (могут отличаться)")
     rs = find_robstark(folder, day)
     if rs:
         data.files["robstark"] = rs
@@ -400,6 +428,8 @@ def shift_rows(formula: str, row_map: Callable[[int], int]) -> str:
 def retarget_sheet(formula: str, old: str, new: str) -> str:
     """ЗаменитьСсылки_Автомат: ссылки 'шаблон'! и шаблон! → на лист прошлого дня; лишние «@» убрать."""
     out = formula.replace(quote_sheet(old) + "!", quote_sheet(new) + "!")
+    # лист «шаблон» в книге, собранной макросами, ссылается на лист первого дня ('02.11.2026'!…), а не на «шаблон»
+    out = re.sub(r"'\d{2}\.\d{2}\.\d{4}'!", quote_sheet(new) + "!", out)
     out = re.sub(r"(?<![A-Za-zА-Яа-яЁё0-9_.'])" + re.escape(old) + "!", quote_sheet(new) + "!", out)
     out = re.sub(r"_xlfn\.SINGLE\(([^()]*)\)", r"\1", out)   # «@» в новых Excel; макрос его тоже убирал
     return out.replace("@", "")
@@ -863,6 +893,13 @@ def robstark_rates(rs: Grid) -> dict[str, float]:
     for r in range(1, rs.last_row + 1):
         if rs.text(r, 1).lower().rstrip(":") == RATES_LABEL:
             vals = {cur: rs.get(r, 2 + k) for k, cur in enumerate(RATE_ORDER)}
+            return {k: float(v) for k, v in vals.items() if isinstance(v, (int, float)) and v > 0}
+    # шаблон заказчика (R:\…\файлы): курсы в строке 5 над строкой кодов валют 417/643/840/978/398/156 (строка 6)
+    codes = {643: "RUB", 840: "USD", 978: "EUR", 398: "KZT", 156: "CNY"}
+    for r in range(2, min(rs.last_row, 12) + 1):
+        found = {c: codes[int(v)] for c in range(2, 9) if isinstance(v := rs.get(r, c), (int, float)) and int(v) in codes}
+        if len(found) >= 4:
+            vals = {cur: rs.get(r - 1, c) for c, cur in found.items()}
             return {k: float(v) for k, v in vals.items() if isinstance(v, (int, float)) and v > 0}
     return {}
 
