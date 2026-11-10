@@ -23,10 +23,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import net_tunnel as nt  # noqa: E402
 
-# помощники ищутся во всех папках чата (у ОВО своя копия — нет записи в Актпас, 10.11.2026); живой — самый свежий
+# помощники ищутся во всех папках чата: Актпас + shares.txt (у ОВО, ФТЗ… свои копии, 10.11.2026); живой — самый свежий
+_LIST = Path(__file__).with_name("shares.txt")
 SHARES = [Path(os.environ["TOLUBAY_AGENT_ROOT"])] if os.environ.get("TOLUBAY_AGENT_ROOT") else [
-    Path(r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat"),
-    Path(r"R:\Банк\Управление депозитных операций\Отдел вкладных операций\Tolubay-Passive\claude-chat")]
+    Path(r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat")] + [
+    Path(s.split("|")[1]) for s in (_LIST.read_text(encoding="utf-8").splitlines() if _LIST.exists() else [])
+    if s.count("|") == 3]
 FRESH = 30  # agent.json обновляется раз в 5 с
 
 

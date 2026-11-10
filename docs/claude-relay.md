@@ -62,6 +62,9 @@
   (порты-замки свои, рабочая папка %LOCALAPPDATA%\TolubayClaudeRelay-OVO — журнал, запасная, sessions там).
   Правка chat.ps1 и др. файлов окна — копировать в ОБЕ папки claude-chat. remote.py сам ищет помощников в обеих
   папках (свежий agent.json), так что `--pc OVO_03` работает из любого чата (в т.ч. с 03).
+  НОВАЯ ПАПКА (ФТЗ и др.): заказчик копирует Tolubay-Passive (с claude-chat) → `python tools\claude_relay\add_share.py
+  "<папка>" FTZ` — строка в tools\claude_relay\shares.txt (имя|claude-chat|порты), ярлык, запуск; remote.py берёт
+  папки из shares.txt. Сеть филиала должна видеть R: (иначе так не выйдет).
 
 - Помощник на ПК заказчика (12.10.2026, вариант «руки у вас»; ключа/защиты нет — решение заказчика): remote_agent.py
   (на R: в claude-chat, runtime\pythonw.exe; запускает chat.ps1 при открытии окна + ярлык «Tolubay helper» в «Автозагрузке»;
