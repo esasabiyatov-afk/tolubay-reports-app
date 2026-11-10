@@ -23,21 +23,27 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import net_tunnel as nt  # noqa: E402
 
-SHARE = Path(os.environ.get("TOLUBAY_AGENT_ROOT") or r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat")
+# помощники ищутся во всех папках чата (у ОВО своя копия — нет записи в Актпас, 10.11.2026); живой — самый свежий
+SHARES = [Path(os.environ["TOLUBAY_AGENT_ROOT"])] if os.environ.get("TOLUBAY_AGENT_ROOT") else [
+    Path(r"R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive\claude-chat"),
+    Path(r"R:\Банк\Управление депозитных операций\Отдел вкладных операций\Tolubay-Passive\claude-chat")]
 FRESH = 30  # agent.json обновляется раз в 5 с
 
 
 def agents():
     res = []
-    for p in (SHARE / "remote").glob("*/agent.json"):
+    for p in [p for s in SHARES for p in (s / "remote").glob("*/agent.json")]:
         try:
             a = json.loads(p.read_text(encoding="utf-8"))
             mt = p.stat().st_mtime
         except (OSError, ValueError):
             continue
+        a["base"] = p.parent
         a["age"] = time.time() - mt  # не a["time"]: часы на ПК пользователя могут отставать (12.10.2026 — на 6 мин)
         res.append(a)
-    return sorted(res, key=lambda a: a["age"])
+    res.sort(key=lambda a: a["age"])
+    seen = set()  # ПК в двух папках (копия agent.json) — оставить свежий
+    return [a for a in res if not (a["pc"].lower() in seen or seen.add(a["pc"].lower()))]
 
 
 def pick(pc):
@@ -83,7 +89,7 @@ def main():
         req = {"op": "run", "shell": "py" if a.py else "ps", "code": code, "cwd": a.cwd, "timeout": a.timeout}
 
     agent = pick(a.pc)
-    sess = SHARE / "remote" / agent["pc"] / agent["session"]
+    sess = agent["base"] / agent["session"]
     chan = random.randint(1, 2 ** 31 - 1)
     done = threading.Event()
     result = {"code": None}
