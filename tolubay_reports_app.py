@@ -1577,25 +1577,45 @@ FC_TEMPLATE = SCRIPT_DIR / "prognoz-templates" / "прогноз.xlsx"  # обр
 FC_DEFAULT_DIR = APP_DIR / "ready-reports" / "Прогноз"
 
 
+# Архив отдела: <корень>\ПРОГНОЗ ГГГГ\ММ месяц\ДД.ММ.ГГГГ.xlsx (сырой шаблон) и «ДД.ММ.ГГГГ прогноз.xlsx» (готовый от АБС).
+FC_ARCHIVE_ROOT = r"R:\Банк\Управление депозитных операций\Отдел вкладных операций"
+FC_ALL_DIR = r"R:\ALL\Прогноз"  # копия для кредитчиков (заказчик 10.11.2026)
+FC_MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"]
+
+
 def fc_state() -> dict[str, Any]:
     try:
         saved = json.loads(FC_SETTINGS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         saved = {}
-    return {"save_dir": str(saved.get("save_dir") or ""), "default_dir": str(FC_DEFAULT_DIR)}
+    return {"save_dir": str(saved.get("save_dir") or ""), "default_dir": FC_ARCHIVE_ROOT,
+            "all_dir": str(saved.get("all_dir") or ""), "default_all_dir": FC_ALL_DIR}
 
 
 def fc_save_settings(data: dict[str, Any]) -> dict[str, Any]:
-    save_dir = str(data.get("save_dir") or "").strip()
-    if save_dir:
-        probe = Path(save_dir) / ".forecast-write-test"
-        try:
-            probe.write_text("1", encoding="utf-8")
-            probe.unlink()
-        except OSError as exc:
-            raise ValueError(f"В папку {save_dir} нельзя записать: {exc}") from exc
-    FC_SETTINGS.write_text(json.dumps({"save_dir": save_dir}, ensure_ascii=False, indent=2), encoding="utf-8")
+    keep = {"save_dir": str(data.get("save_dir") or "").strip(), "all_dir": str(data.get("all_dir") or "").strip()}
+    for folder in keep.values():
+        if folder:
+            probe = Path(folder) / ".forecast-write-test"
+            try:
+                probe.write_text("1", encoding="utf-8")
+                probe.unlink()
+            except OSError as exc:
+                raise ValueError(f"В папку {folder} нельзя записать: {exc}") from exc
+    FC_SETTINGS.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
     return fc_state()
+
+
+def fc_put(src: Path, dst: Path) -> None:
+    """Копия через временный файл + os.replace: читающий не увидит недописанный файл."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(".~" + dst.name)
+    shutil.copyfile(src, tmp)
+    try:
+        os.replace(tmp, dst)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise ValueError(f"Файл {dst.name} открыт в Excel — закройте его и повторите") from None
 
 
 def fc_run(service: "ReportService", data: dict[str, Any]) -> dict[str, Any]:
@@ -1604,32 +1624,54 @@ def fc_run(service: "ReportService", data: dict[str, Any]) -> dict[str, Any]:
 
     day = datetime.strptime(str(data.get("date") or "").strip(), "%Y-%m-%d").date()
     d = day.strftime("%d.%m.%Y")
-    folder = Path(fc_state()["save_dir"] or FC_DEFAULT_DIR)
-    folder.mkdir(parents=True, exist_ok=True)
+    state = fc_state()
+    local = FC_DEFAULT_DIR
+    saved: list[str] = []
+    errors: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
-        template = forecast.make_template(FC_TEMPLATE, day, Path(tmp) / "work" / f"Прогноз депозитов {d}.xlsx")
-        if data.get("abs"):
-            made = service.with_relogin(lambda: service.require_client().generate_template_report(
-                template, d, Path(tmp) / "abs")).path
-            target = folder / f"Прогноз депозитов {d}{made.suffix or '.xlsx'}"
-        else:
-            made, target = template, folder / f"Шаблон прогноза {d}.xlsx"
-        try:
-            os.replace(made, target)
-        except PermissionError as exc:
-            raise ValueError(f"Файл {target.name} открыт в Excel — закройте его и повторите") from exc
-    checks, bad = forecast.check_result(target) if data.get("abs") else ([], [])
-    if data.get("abs"):
-        os.startfile(target)  # noqa: S606 — как в «ОВО»: готовое сразу открывается в Excel
-    print(f"[Прогноз] {d}: {target.name}", flush=True)
-    return {"file": str(target), "checks": [{"cur": c.cur, "months": c.by_months, "total": c.total, "diff": c.diff,
-                                             "ok": abs(c.diff) < 0.01} for c in checks], "bad": bad}
+        template = forecast.make_template(FC_TEMPLATE, day, Path(tmp) / "work" / f"{d}.xlsx")
+        if not data.get("abs"):
+            target = local / f"Шаблон прогноза {d}.xlsx"
+            local.mkdir(parents=True, exist_ok=True)
+            fc_put(template, target)
+            print(f"[Прогноз] {d}: {target.name}", flush=True)
+            return {"file": str(target), "checks": [], "bad": [], "saved": [str(target)], "errors": []}
+        made = service.with_relogin(lambda: service.require_client().generate_template_report(
+            template, d, Path(tmp) / "abs")).path
+        ready = Path(tmp) / "work" / f"{d} прогноз{made.suffix or '.xlsx'}"
+        shutil.copyfile(made, ready)
+        checks, bad = forecast.check_result(ready)
+        # сырой (шаблон) и готовый (отчёт АБС): архив по месяцам, затем копия кредитчикам в ALL
+        month = Path(state["save_dir"] or state["default_dir"]) / f"ПРОГНОЗ {day.year}" / f"{day.month:02d} {FC_MONTHS[day.month - 1]}"
+        places = [("архив", month), ("ALL", Path(state["all_dir"] or state["default_all_dir"]))]
+        opened = None
+        for label, folder in places:
+            if label == "архив" and not folder.parent.parent.is_dir():
+                errors.append(f"архив: нет папки {folder.parent.parent}")
+                continue
+            try:
+                for src, name in ((template, f"{d}.xlsx"), (ready, f"{d} прогноз{ready.suffix}")):
+                    fc_put(src, folder / name)
+                    saved.append(str(folder / name))
+                opened = opened or folder / f"{d} прогноз{ready.suffix}"
+            except (OSError, ValueError) as exc:
+                errors.append(f"{label}: {exc}")
+        if not opened:  # ни одна общая папка не доступна — не теряем файл
+            local.mkdir(parents=True, exist_ok=True)
+            opened = local / f"Прогноз депозитов {d}{ready.suffix}"
+            fc_put(ready, opened)
+            saved.append(str(opened))
+    os.startfile(opened)  # noqa: S606 — как в «ОВО»: готовое сразу открывается в Excel
+    print(f"[Прогноз] {d}: {opened.name}; сохранено {len(saved)}; ошибки: {'; '.join(errors) or 'нет'}", flush=True)
+    return {"file": str(opened), "checks": [{"cur": c.cur, "months": c.by_months, "total": c.total, "diff": c.diff,
+                                             "ok": abs(c.diff) < 0.01} for c in checks], "bad": bad,
+            "saved": saved, "errors": errors}
 
 
 def fc_open(path_text: str) -> dict[str, Any]:
     path = Path(path_text)
-    if not (path.name.startswith(("Прогноз депозитов ", "Шаблон прогноза ")) and path.suffix.lower() in (".xlsx", ".xls")
-            and path.is_file()):
+    if not (re.match(r"(Прогноз депозитов |Шаблон прогноза |\d\d\.\d\d\.\d{4}( прогноз)?\.)", path.name)
+            and path.suffix.lower() in (".xlsx", ".xls") and path.is_file()):
         raise ValueError("Файл прогноза не найден — сформируйте ещё раз")
     os.startfile(path)  # noqa: S606
     return {"ok": True}
@@ -3518,7 +3560,8 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <button id="fc_go" onclick="fcRun(true)" style="padding:8px 18px;font-size:14px"><b>Создать</b></button><span id="fc_btns" class="hidden"><button onclick="fcOpen()">Открыть в Excel</button></span><span id="fc_info" class="note"></span></div>
 <div id="fc_result" style="margin-top:6px"></div>
 <details style="margin-top:8px"><summary>Настройки</summary>
-<label>Архив прогнозов (общая папка для всех ПК)<span class="row" style="flex-wrap:nowrap"><input id="fc_save" style="flex:1"><button type="button" title="Выбрать" onclick="fcPick()">…</button></span></label>
+<label>Архив отдела (внутри — ПРОГНОЗ ГГГГ\ММ месяц)<span class="row" style="flex-wrap:nowrap"><input id="fc_save" style="flex:1"><button type="button" title="Выбрать" onclick="fcPick('fc_save')">…</button></span></label>
+<label>Копия для кредитчиков (ALL)<span class="row" style="flex-wrap:nowrap"><input id="fc_all" style="flex:1"><button type="button" title="Выбрать" onclick="fcPick('fc_all')">…</button></span></label>
 <div class="row"><button onclick="fcSave()"><b>Сохранить</b></button><span id="fc_cfg_info" class="note"></span></div></details>
 </section></div>
 <div id="tab_ovo" class="hidden"><section class="run"><h2>ОВО</h2>
@@ -3921,12 +3964,12 @@ async function ovoRun(overwrite,download){let b=document.getElementById('ovo_go'
 if(!x.checks.length)ovoInfo('Нет «Роб Старк» за этот день — не сверено, не печатаю','error');else if(!x.ok)ovoInfo('Не сходится с «Роб Старк» — не печатаю','error');else if(x.printed)ovoInfo('Сошлось — отправлено на печать','ok');else ovoInfo('Сошлось, но не напечаталось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=b2.disabled=false}
 let FC={};
 function fcInfo(t,c){let e=document.getElementById('fc_info');e.className='note'+(c?' '+c:'');e.textContent=t}
-async function fcInit(){let d=document.getElementById('fc_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/fc-state');let s=document.getElementById('fc_save');s.value=x.save_dir;s.placeholder=x.default_dir}catch(e){fcInfo(e.message,'error')}}
-async function fcPick(){let el=document.getElementById('fc_save');try{let x=await api('/api/pick-path',{kind:'folder',initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('fc_cfg_info').textContent=e.message}}
-async function fcSave(){let inf=document.getElementById('fc_cfg_info');try{await api('/api/fc-settings',{save_dir:v('fc_save')});inf.className='note ok';inf.textContent='Сохранено'}catch(e){inf.className='note error';inf.textContent=e.message}}
+async function fcInit(){let d=document.getElementById('fc_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/fc-state');let s=document.getElementById('fc_save');s.value=x.save_dir;s.placeholder=x.default_dir;s=document.getElementById('fc_all');s.value=x.all_dir;s.placeholder=x.default_all_dir}catch(e){fcInfo(e.message,'error')}}
+async function fcPick(id){let el=document.getElementById(id);try{let x=await api('/api/pick-path',{kind:'folder',initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('fc_cfg_info').textContent=e.message}}
+async function fcSave(){let inf=document.getElementById('fc_cfg_info');try{await api('/api/fc-settings',{save_dir:v('fc_save'),all_dir:v('fc_all')});inf.className='note ok';inf.textContent='Сохранено'}catch(e){inf.className='note error';inf.textContent=e.message}}
 async function fcRun(abs){let b=document.getElementById('fc_go');b.disabled=true;document.getElementById('fc_btns').classList.add('hidden');document.getElementById('fc_result').innerHTML='';fcInfo('Формирую в АБС…');try{let x=await api('/api/fc-run',{date:v('fc_date'),abs:!!abs});FC.file=x.file;document.getElementById('fc_btns').classList.remove('hidden');let name=x.file.split(/[\\/]/).pop();
-let bad=x.checks.filter(c=>!c.ok),h='';if(bad.length)h='<div class="note error">Разница не 0: '+bad.map(c=>c.cur+' '+ovoMoney(c.diff)).join(', ')+'</div>';if(x.bad.length)h+='<div class="note error">АБС не дала число в ячейках: '+esc(x.bad.join(', '))+'</div>';document.getElementById('fc_result').innerHTML=h;
-if(!abs)fcInfo(name+' — загрузите его в АБС «по шаблону»','ok');else fcInfo(name+' — сохранён в архив и открыт в Excel','ok')}catch(e){fcInfo(e.message,'error')}b.disabled=false}
+let bad=x.checks.filter(c=>!c.ok),h='';if(bad.length)h='<div class="note error">Разница не 0: '+bad.map(c=>c.cur+' '+ovoMoney(c.diff)).join(', ')+'</div>';if(x.bad.length)h+='<div class="note error">АБС не дала число в ячейках: '+esc(x.bad.join(', '))+'</div>';if(x.errors&&x.errors.length)h+='<div class="note error">Не сохранено: '+esc(x.errors.join('; '))+'</div>';document.getElementById('fc_result').innerHTML=h;
+if(!abs)fcInfo(name+' — загрузите его в АБС «по шаблону»','ok');else fcInfo(name+' — сохранён: '+(x.saved||[]).length+' файла(ов), открыт в Excel','ok')}catch(e){fcInfo(e.message,'error')}b.disabled=false}
 async function fcOpen(){try{await api('/api/fc-open',{file:FC.file})}catch(e){fcInfo(e.message,'error')}}
 async function ovoOpen(){try{await api('/api/ovo-open',{book:OVO.book})}catch(e){ovoInfo(e.message,'error')}}
 async function ovoPrint(){ovoInfo('Печатаю…');try{await api('/api/ovo-print',{book:OVO.book,sheet:OVO.sheet});ovoInfo('Отправлено на печать.','ok')}catch(e){ovoInfo(e.message,'error')}}
