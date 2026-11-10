@@ -20,7 +20,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 SCRIPT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 SOURCE_DIR = SCRIPT_DIR / "src"
@@ -1684,17 +1684,32 @@ DEPT_TABS = [("main", "Главное"), ("passive", "Пассив"), ("statemen
              ("gross", "Гросс/исходящие"), ("komis", "Комиссии"), ("daydocs", "Документы дня"), ("gsfr", "Запросы ГСФР"),
              ("pssi", "Запросы ПССИ"), ("inn", "Поиск по ИНН"), ("ovo", "ОВО"), ("fc", "Прогноз")]
 DEPT_ALL = "Все вкладки"
+# папки, которые у отдела свои (заказчик 10.11.2026: «не вписывать намертво — менять самим»); пусто — как было
+DEPT_FOLDERS = [("gsfr_inbox", "ГСФР: откуда брать новые запросы", gsfr, "INBOX"),
+                ("gsfr_root", "ГСФР: архив запросов и ответов", gsfr, "GSFR_ROOT"),
+                ("pssi_inbox", "ПССИ: откуда брать новые партии", pssi, "INBOX"),
+                ("pssi_root", "ПССИ: архив партий и ответов", pssi, "PSSI_ROOT"),
+                ("payments", "Проплаты: папка книг ({year} — год)", sys.modules[__name__], "PAYMENTS_BOOKS_DIR")]
+DEPT_DEFAULTS = {k: getattr(mod, attr) for k, _, mod, attr in DEPT_FOLDERS}
+
+
+def dept_read() -> dict[str, Any]:
+    try:
+        saved = json.loads(DEPT_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    return saved if isinstance(saved, dict) else {}
 
 
 def dept_state() -> dict[str, Any]:
     ids = [i for i, _ in DEPT_TABS]
-    try:
-        saved = json.loads(DEPT_FILE.read_text(encoding="utf-8")).get("departments") or {}
-    except (OSError, ValueError, AttributeError):
-        saved = {}
-    deps = {str(n): [i for i in v if i in ids] for n, v in saved.items() if isinstance(v, list) and n != DEPT_ALL}
+    saved = dept_read()
+    deps = {str(n): [i for i in v if i in ids] for n, v in (saved.get("departments") or {}).items()
+            if isinstance(v, list) and n != DEPT_ALL}
     return {"tabs": [{"id": i, "title": t} for i, t in DEPT_TABS], "all": DEPT_ALL,
-            "departments": {DEPT_ALL: ids, **deps}}
+            "departments": {DEPT_ALL: ids, **deps},
+            "folders": [{"key": k, "title": t, "default": str(DEPT_DEFAULTS[k])} for k, t, _, _ in DEPT_FOLDERS],
+            "paths": saved.get("folders") or {}}
 
 
 def dept_save(data: dict[str, Any]) -> dict[str, Any]:
@@ -1704,8 +1719,27 @@ def dept_save(data: dict[str, Any]) -> dict[str, Any]:
         name = str(name).strip()
         if name and name != DEPT_ALL and isinstance(v, list):
             deps[name] = [i for i in v if i in ids]
-    DEPT_FILE.write_text(json.dumps({"departments": deps}, ensure_ascii=False, indent=2), encoding="utf-8")
+    keys = {k for k, *_ in DEPT_FOLDERS}
+    paths = {}
+    for name, v in (data.get("paths") or {}).items():
+        if (name in deps or name == DEPT_ALL) and isinstance(v, dict):
+            v = {k: str(p).strip() for k, p in v.items() if k in keys and str(p).strip()}
+            for k, p in v.items():
+                if not Path(p.replace("{year}", str(date.today().year))).is_dir():
+                    raise ValueError(f"Папка не найдена: {p}")
+            if v:
+                paths[name] = v
+    DEPT_FILE.write_text(json.dumps({"departments": deps, "folders": paths}, ensure_ascii=False, indent=2), encoding="utf-8")
     return dept_state()
+
+
+def dept_use(name: str) -> None:
+    """Папки отдела этого ПК — перед каждым запросом страницы (приложение у каждого ПК своё, отдел один)."""
+    mine = (dept_read().get("folders") or {}).get(name) or {}
+    for k, _, mod, attr in DEPT_FOLDERS:
+        p = str(mine.get(k) or "").strip() if isinstance(mine, dict) else ""
+        default = DEPT_DEFAULTS[k]
+        setattr(mod, attr, (Path(p) if isinstance(default, Path) else p) if p else default)
 
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
@@ -3581,7 +3615,7 @@ button:has(>b:only-child){background:#3a72e6;border-color:#3a72e6;color:#fff}but
 input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid #9fbdf3;outline-offset:0;border-color:#3a72e6}input[type=checkbox],input[type=radio]{accent-color:#3a72e6}
 .tp th,.pm-t th{background:#f0f3f8}.tp td,.tp th{border-color:#e3e8ef}details>summary:hover{color:#2f5fc4}
 </style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div id="dept_box" class="modal hidden"><form onsubmit="deptChoose(event)" style="width:480px;max-height:90vh;overflow:auto"><h2>Ваш отдел</h2><label>Отдел<select id="dept_sel" onchange="deptEdit()"></select></label><p class="note">Выбор запоминается на этом компьютере — показываются только вкладки отдела.</p><button><b>Выбрать</b></button> <button type="button" id="dept_cancel" onclick="deptClose()">Отмена</button>
-<details style="margin-top:10px"><summary>Настроить вкладки отделов</summary><div id="dept_tabs" style="margin:6px 0"></div><button type="button" onclick="deptSave()">Сохранить вкладки</button> <button type="button" onclick="deptDel()">Удалить отдел</button><label style="margin-top:8px">Новый отдел<input id="dept_new" placeholder="например, РКО физ. лиц"></label><button type="button" onclick="deptAdd()">Добавить отдел</button> <span id="dept_info" class="note"></span></details></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span><button id="dept_btn" type="button" onclick="deptOpen()" style="margin-left:8px">Отдел</button>
+<details style="margin-top:10px"><summary>Настроить отделы: вкладки и папки</summary><div id="dept_tabs" style="margin:6px 0;display:grid;grid-template-columns:1fr 1fr"></div><p class="note" style="margin:8px 0 4px">Папки отдела. Пусто — как сейчас (серым видно, какая).</p><div id="dept_paths"></div><button type="button" onclick="deptSave()">Сохранить</button> <button type="button" onclick="deptDel()">Удалить отдел</button><label style="margin-top:8px">Новый отдел<input id="dept_new" placeholder="например, РКО физ. лиц"></label><button type="button" onclick="deptAdd()">Добавить отдел</button> <span id="dept_info" class="note"></span></details></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span><button id="dept_btn" type="button" onclick="deptOpen()" style="margin-left:8px">Отдел</button>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_gross" onclick="showTab('gross')">Гросс/исходящие</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
@@ -3760,7 +3794,8 @@ const today=()=>new Date().toLocaleDateString('ru-RU');
 const isWeekend=()=>[0,6].includes(new Date().getDay());
 const workday=()=>{let d=new Date();while([0,6].includes(d.getDay()))d.setDate(d.getDate()-1);return d.toLocaleDateString('ru-RU')};
 for(const id of ['statement_start','statement_end','template_date','additional_start','additional_end','memorial_start_date','memorial_end_date'])document.getElementById(id).value=today();document.getElementById('passive_date').value=workday();
-async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let x=await r.json();if(r.status===401&&path!=='/api/login')showLogin(x.error);if(!r.ok)throw Error(x.error||'Ошибка');return x}
+function deptHdr(){return {'Content-Type':'application/json','X-Dept':encodeURIComponent(deptName())}}
+async function api(path,data={}){let r=await fetch(path,{method:'POST',headers:deptHdr(),body:JSON.stringify(data)});let x=await r.json();if(r.status===401&&path!=='/api/login')showLogin(x.error);if(!r.ok)throw Error(x.error||'Ошибка');return x}
 function showLogin(m){document.getElementById('login_msg').textContent=m||'';let l=document.getElementById('lg_login');if(!l.value)l.value=window.__login||'';document.getElementById('login_box').classList.remove('hidden');(l.value?document.getElementById('lg_password'):l).focus()}
 async function doLogin(e){e.preventDefault();let m=document.getElementById('login_msg');m.className='note';m.textContent='Вход…';try{let s=await api('/api/login',{login:v('lg_login'),password:document.getElementById('lg_password').value});window.__login=s.login;absUser(s.login);document.getElementById('lg_password').value='';document.getElementById('login_box').classList.add('hidden');msg('Вход выполнен: '+s.login);preload()}catch(err){m.className='error';m.textContent=err.message}}
 if(document.body.classList.contains('passive-only')){setTimeout(()=>showTab('main'));document.querySelector('h1').textContent='Tolubay';document.title='Tolubay — Пассив и выписки'}
@@ -4037,7 +4072,7 @@ async function pmRun(k,preview){let ids=pmIds(k);if(!ids.length){pmInfo(k,'Ни�
 async function pmBook(overwrite){let ids=pmIds('pm');try{pmInfo('pm','Записываю в книгу «Проплаты»…');let x=await api('/api/payments-book',{date:v('pm_date'),ids,overwrite});if(x.filled){if(confirm('Лист '+x.sheet+' в книге «Проплаты» уже заполнен. Заменить его данные?'))return pmBook(true);pmInfo('pm','Не записано: лист уже заполнен');return}let b=Object.entries(x.branches).map(([n,s])=>n+' '+s.count+' шт.').join(', ');pmInfo('pm','Записано в лист '+x.sheet+(x.created?' (лист создан)':'')+': клиентов '+x.clients+', платёжек '+x.payments+'; '+b+(x.open_error?'. Книга не открылась сама: '+x.open_error:'. Книга открыта в Excel.'),'ok')}catch(e){pmInfo('pm',e.message,'error')}}
 // «Запросы ГСФР»
 let GF={req:null,res:null};
-async function gfApi(p,d){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});let x=await r.json();if(r.status===401)showLogin(x.error);if(!r.ok){let e=Error(x.error||'Ошибка');e.old=!!x.need_old_login;throw e}return x}
+async function gfApi(p,d){let r=await fetch(p,{method:'POST',headers:deptHdr(),body:JSON.stringify(d||{})});let x=await r.json();if(r.status===401)showLogin(x.error);if(!r.ok){let e=Error(x.error||'Ошибка');e.old=!!x.need_old_login;throw e}return x}
 function gfInfo(t,c){let e=document.getElementById('gf_info');e.textContent=t||'';e.className='note'+(c?' '+c:'')}
 async function gfInit(){/* список обновляем при каждом заходе на вкладку: СКК кладёт новые запросы в R:\ALL\СКК */try{let x=await api('/api/gsfr-list'),s=document.getElementById('gf_req'),keep=GF.req&&GF.req.path;s.innerHTML=x.requests.map(r=>'<option value="'+esc(r.path)+'">'+(r.inbox?'НОВЫЙ: ':r.answered?'✓ ':'')+esc(r.name.replace(/\.docx$/i,''))+' — '+esc(r.folder)+'</option>').join('');let n=x.requests.filter(r=>r.inbox).length;document.getElementById('gf_new').textContent=n?'Новых в ALL\\СКК: '+n:'';if(keep&&[...s.options].some(o=>o.value===keep)){s.value=keep;return}if(!x.requests.length)gfInfo('В папке '+x.root+' запросов не нашёл','error');else if(!keep)gfParse(s.value)}catch(e){gfInfo(e.message,'error')}}
 async function gfPick(){try{let x=await api('/api/gsfr-pick');if(x.path)gfParse(x.path)}catch(e){gfInfo(e.message,'error')}}
@@ -4144,16 +4179,17 @@ function pqText(){/* «не располагаем» — лица без гал�
 let DEPT={deps:{},tabs:[],all:''};
 function deptName(){try{return localStorage.getItem('dept')||''}catch(e){return ''}}
 function deptApply(){let n=deptName(),ids=DEPT.deps[n];document.getElementById('dept_btn').textContent='Отдел: '+(ids?n:'не выбран');if(!ids)return;let off=false;for(const t of DEPT.tabs){let b=document.getElementById('tabbtn_'+t.id),show=t.id==='main'||ids.includes(t.id);b.classList.toggle('dept-off',!show);if(!show&&b.classList.contains('on'))off=true}if(off)showTab('main')}
-async function deptInit(){try{let x=await api('/api/dept-state',{});DEPT={deps:x.departments,tabs:x.tabs,all:x.all};deptApply();if(!DEPT.deps[deptName()])deptOpen()}catch(e){}}
+async function deptInit(){try{let x=await api('/api/dept-state',{});DEPT={deps:x.departments,tabs:x.tabs,all:x.all,folders:x.folders,paths:x.paths};deptApply();if(!DEPT.deps[deptName()])deptOpen()}catch(e){}}
 function deptFill(sel){let s=document.getElementById('dept_sel');s.innerHTML=Object.keys(DEPT.deps).map(n=>'<option>'+esc(n)+'</option>').join('');s.value=sel in DEPT.deps?sel:DEPT.all;deptEdit()}
 function deptOpen(){deptFill(deptName());document.getElementById('dept_cancel').classList.toggle('hidden',!DEPT.deps[deptName()]);document.getElementById('dept_info').textContent='';document.getElementById('dept_box').classList.remove('hidden')}
 function deptClose(){document.getElementById('dept_box').classList.add('hidden')}
-function deptEdit(){let n=document.getElementById('dept_sel').value,ids=DEPT.deps[n]||[],all=n===DEPT.all;document.getElementById('dept_tabs').innerHTML=DEPT.tabs.map(t=>'<label style="display:block;font-weight:normal"><input type="checkbox" class="dept-cb" value="'+t.id+'"'+(ids.includes(t.id)||t.id==='main'?' checked':'')+(all||t.id==='main'?' disabled':'')+'> '+esc(t.title)+'</label>').join('')}
+function deptEdit(){let n=document.getElementById('dept_sel').value,ids=DEPT.deps[n]||[],all=n===DEPT.all;document.getElementById('dept_tabs').innerHTML=DEPT.tabs.map(t=>'<label style="display:flex;flex-direction:row;align-items:center;gap:6px;font-weight:normal;margin:2px 0"><input type="checkbox" class="dept-cb" style="width:auto;margin:0" value="'+t.id+'"'+(ids.includes(t.id)||t.id==='main'?' checked':'')+(all||t.id==='main'?' disabled':'')+'> '+esc(t.title)+'</label>').join('');let p=DEPT.paths[n]||{};document.getElementById('dept_paths').innerHTML=DEPT.folders.map(f=>'<label style="font-weight:normal">'+esc(f.title)+'<span style="display:flex;gap:4px"><input class="dept-p" data-k="'+f.key+'" value="'+esc(p[f.key]||'')+'" placeholder="'+esc(f.default)+'" style="flex:1"><button type="button" onclick="deptPick(this)">…</button></span></label>').join('')}
+async function deptPick(b){let el=b.previousElementSibling;try{let x=await api('/api/pick-path',{kind:'folder',initial:el.value||el.placeholder.replace('{year}',new Date().getFullYear())});if(x.path)el.value=x.path}catch(e){document.getElementById('dept_info').textContent=e.message}}
 function deptChoose(e){e.preventDefault();try{localStorage.setItem('dept',document.getElementById('dept_sel').value)}catch(x){}deptClose();deptApply()}
-async function deptPut(msg){let inf=document.getElementById('dept_info');try{let d={};for(const[k,v]of Object.entries(DEPT.deps))if(k!==DEPT.all)d[k]=v;let x=await api('/api/dept-save',{departments:d});DEPT.deps=x.departments;deptApply();inf.className='note ok';inf.textContent=msg}catch(e){inf.className='note error';inf.textContent=e.message}}
-async function deptSave(){let n=document.getElementById('dept_sel').value;if(n===DEPT.all)return;DEPT.deps[n]=[...document.querySelectorAll('.dept-cb:checked')].map(c=>c.value);await deptPut('Сохранено')}
+async function deptPut(msg){let inf=document.getElementById('dept_info');try{let d={};for(const[k,v]of Object.entries(DEPT.deps))if(k!==DEPT.all)d[k]=v;let x=await api('/api/dept-save',{departments:d,paths:DEPT.paths});DEPT.deps=x.departments;DEPT.paths=x.paths;deptApply();inf.className='note ok';inf.textContent=msg}catch(e){inf.className='note error';inf.textContent=e.message}}
+async function deptSave(){let n=document.getElementById('dept_sel').value;if(n!==DEPT.all)DEPT.deps[n]=[...document.querySelectorAll('.dept-cb:checked')].map(c=>c.value);let p={};for(const i of document.querySelectorAll('.dept-p'))if(i.value.trim())p[i.dataset.k]=i.value.trim();DEPT.paths[n]=p;await deptPut('Сохранено')}
 async function deptAdd(){let n=document.getElementById('dept_new').value.trim();if(!n||n===DEPT.all)return;DEPT.deps[n]=DEPT.tabs.map(t=>t.id);await deptPut('Добавлен — отметьте вкладки и сохраните');document.getElementById('dept_new').value='';deptFill(n)}
-async function deptDel(){let n=document.getElementById('dept_sel').value;if(n===DEPT.all)return;delete DEPT.deps[n];if(deptName()===n){try{localStorage.removeItem('dept')}catch(e){}}await deptPut('Удалён');deptFill(deptName());if(!DEPT.deps[deptName()])deptOpen()}
+async function deptDel(){let n=document.getElementById('dept_sel').value;if(n===DEPT.all)return;delete DEPT.deps[n];delete DEPT.paths[n];if(deptName()===n){try{localStorage.removeItem('dept')}catch(e){}}await deptPut('Удалён');deptFill(deptName());if(!DEPT.deps[deptName()])deptOpen()}
 deptInit();function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();if(n==='ovo')ovoInit();if(n==='fc')fcInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn','ovo','fc']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
@@ -4328,6 +4364,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
         def _post(self, path: str) -> None:
             try:
                 data = self._body()
+                if "X-Dept" in self.headers:  # без заголовка (sendBeacon) — папки прошлого запроса
+                    dept_use(unquote(self.headers["X-Dept"]))
                 if path == "/api/forms":
                     memorial = service.forms[MEMORIAL_ORDER_REPORT]
                     payload = {
