@@ -1677,6 +1677,36 @@ def fc_open(path_text: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+# ---------- отделы: какие вкладки показывать (заказчик 10.11.2026) ----------
+DEPT_FILE = APP_DIR / "dept-settings.json"  # общий для всех ПК (выкладка не трогает); какой отдел у ПК — в браузере этого ПК
+DEPT_TABS = [("main", "Главное"), ("passive", "Пассив"), ("statements", "Выписки"), ("topup", "Пополнение филиалов"),
+             ("nbkr", "Нацбанк"), ("accstmt", "Выписка в ALL"), ("tcheck", "Сверка казначейства"), ("payments", "Проплаты"),
+             ("gross", "Гросс/исходящие"), ("komis", "Комиссии"), ("daydocs", "Документы дня"), ("gsfr", "Запросы ГСФР"),
+             ("pssi", "Запросы ПССИ"), ("inn", "Поиск по ИНН"), ("ovo", "ОВО"), ("fc", "Прогноз")]
+DEPT_ALL = "Все вкладки"
+
+
+def dept_state() -> dict[str, Any]:
+    ids = [i for i, _ in DEPT_TABS]
+    try:
+        saved = json.loads(DEPT_FILE.read_text(encoding="utf-8")).get("departments") or {}
+    except (OSError, ValueError, AttributeError):
+        saved = {}
+    deps = {str(n): [i for i in v if i in ids] for n, v in saved.items() if isinstance(v, list) and n != DEPT_ALL}
+    return {"tabs": [{"id": i, "title": t} for i, t in DEPT_TABS], "all": DEPT_ALL,
+            "departments": {DEPT_ALL: ids, **deps}}
+
+
+def dept_save(data: dict[str, Any]) -> dict[str, Any]:
+    ids = {i for i, _ in DEPT_TABS}
+    deps = {}
+    for name, v in (data.get("departments") or {}).items():
+        name = str(name).strip()
+        if name and name != DEPT_ALL and isinstance(v, list):
+            deps[name] = [i for i in v if i in ids]
+    DEPT_FILE.write_text(json.dumps({"departments": deps}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return dept_state()
+
 def nbf_outlook(to: str, subject: str, body: str, files: list[Path]) -> None:
     """Письмо в Outlook этого ПК с вложениями — только открыть; «Отправить» нажимает человек."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -3524,7 +3554,7 @@ button{cursor:pointer}.grid{display:grid;grid-template-columns:repeat(2,minmax(0
 .users{border:1px solid #d6dce5;height:300px;overflow-y:auto;overflow-x:hidden;padding:4px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px;align-content:start}.users label{padding:1px 2px;margin:0;break-inside:avoid;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.users input{width:auto}.st-row{display:flex;align-items:center;gap:4px;break-inside:avoid;padding:1px 2px}.users .st-flag{flex:none;font-size:11px;color:#667;overflow:visible;padding:0}.st-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tabs{display:flex;gap:4px;margin:6px 0;border-bottom:1px solid #d6dce5}.tabs button{border:1px solid #d6dce5;border-bottom:0;border-radius:6px 6px 0 0;background:#f3f5f8;padding:5px 14px}.tabs button.on{background:#fff;font-weight:600}
 details>summary{cursor:pointer;color:#56616f}
-.modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
+.modal{position:fixed;inset:0;background:rgba(23,33,43,.45);display:flex;align-items:center;justify-content:center;z-index:10}.modal.hidden{display:none}.dept-off{display:none!important}.modal form{background:#fff;padding:16px 20px;border-radius:8px;width:320px;box-shadow:0 8px 30px rgba(0,0,0,.25)}.modal button{margin-top:8px;padding:6px 18px}
 .passive-only #tabbtn_memorial,.passive-only #tab_memorial,.passive-only .top details{display:none!important}
 body:not(.nb-forms) #tabbtn_nbforms,body:not(.nb-forms) #tab_nbforms{display:none!important}
 .nbf-only .tabs,.nbf-only .top details{display:none!important}
@@ -3550,7 +3580,8 @@ button{background:#fff;border:1px solid #cfd6e0;border-radius:6px;color:#17212b}
 button:has(>b:only-child){background:#3a72e6;border-color:#3a72e6;color:#fff}button:has(>b:only-child):hover{background:#2f5fc4;border-color:#2f5fc4}.tabs button:has(>b){background:none;border-color:transparent;color:#56616f}.tabs button.on:has(>b){color:#2f5fc4;border-bottom-color:#3a72e6}
 input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid #9fbdf3;outline-offset:0;border-color:#3a72e6}input[type=checkbox],input[type=radio]{accent-color:#3a72e6}
 .tp th,.pm-t th{background:#f0f3f8}.tp td,.tp th{border-color:#e3e8ef}details>summary:hover{color:#2f5fc4}
-</style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span>
+</style><body><div id="login_box" class="modal hidden"><form onsubmit="doLogin(event)"><h2>Вход в АБС</h2><p id="login_msg" class="error"></p><label>Логин<input id="lg_login" autocomplete="username"></label><label>Пароль<input id="lg_password" type="password" autocomplete="current-password"></label><p class="note">Логин и пароль сохраняются на этом компьютере; дальше вход автоматический, пока пароль подходит.</p><button><b>Войти</b></button></form></div><div id="dept_box" class="modal hidden"><form onsubmit="deptChoose(event)" style="width:480px;max-height:90vh;overflow:auto"><h2>Ваш отдел</h2><label>Отдел<select id="dept_sel" onchange="deptEdit()"></select></label><p class="note">Выбор запоминается на этом компьютере — показываются только вкладки отдела.</p><button><b>Выбрать</b></button> <button type="button" id="dept_cancel" onclick="deptClose()">Отмена</button>
+<details style="margin-top:10px"><summary>Настроить вкладки отделов</summary><div id="dept_tabs" style="margin:6px 0"></div><button type="button" onclick="deptSave()">Сохранить вкладки</button> <button type="button" onclick="deptDel()">Удалить отдел</button><label style="margin-top:8px">Новый отдел<input id="dept_new" placeholder="например, РКО физ. лиц"></label><button type="button" onclick="deptAdd()">Добавить отдел</button> <span id="dept_info" class="note"></span></details></form></div><div class="top"><h1>Tolubay: отчёты</h1><span id="status"></span><span id="abs_user"></span><button id="dept_btn" type="button" onclick="deptOpen()" style="margin-left:8px">Отдел</button>
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_gross" onclick="showTab('gross')">Гросс/исходящие</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
@@ -4110,7 +4141,20 @@ function pqDob(d){let m=String(d||'').match(/^(\d\d)\.(\d\d)\.(\d{4})$/);return 
 function pqAcc(h){/* как в ответах отдела: есть открытые счета — пишем их; все закрыты — закрытые */let by={};(h.accounts||[]).forEach(x=>{let k=x.account;let b=by[k]=by[k]||{account:k,cur:[],opened:x.opened,closed:x.closed,kind:gfKind(x,h)};if(b.kind==='счет')b.kind=gfKind(x,h);let cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu);if(x.opened&&(!b.opened||gfYmd(x.opened)<gfYmd(b.opened)))b.opened=x.opened});let all=Object.values(by),open=all.filter(b=>!b.closed);return (open.length?open:all).map(b=>(b.closed?'был открыт счет':'имеет счет')+' «'+b.kind+'»'+(b.cur.length?' ('+b.cur.join(', ')+')':'')+' за №'+b.account+(b.opened?(b.closed?' '+b.opened+'г.':', открыт '+b.opened+'г.'):'')+(b.closed?' и закрыт '+b.closed+'г.':''))}
 function pqAccShort(h){/* счёт на строку: номер, валюта, открыт/закрыт */let by={};(h.accounts||[]).forEach(x=>{let b=by[x.account]=by[x.account]||{cur:[],opened:x.opened,closed:x.closed},cu=gfCur(x.currency);if(cu&&!b.cur.includes(cu))b.cur.push(cu)});let k=Object.keys(by);return k.length?k.map(n=>{let b=by[n];return '<b>'+esc(n)+'</b> '+esc(b.cur.join(', '))+(b.closed?' <span class="note">закрыт '+esc(b.closed)+'</span>':' <span class="ok">открыт'+(b.opened?' '+esc(b.opened):'')+'</span>')}).join('<br>'):'<span class="note">счетов нет</span>'}
 function pqText(){/* «не располагаем» — лица без галочки «в Кроме»; отмеченные «в Кроме» — только там (заказчик 02.11.2026) */let x=PQ.res||[],extra=[],names=[];x.forEach((p,i)=>{let hits=p.abs||[],use=[...document.querySelectorAll('.pq_use[data-p="'+i+'"]:checked')].map(c=>hits[+c.dataset.h]);if(!use.length){let byInn=hits.find(a=>/^ИНН совпал/.test(pqMatch(p,a).t));names.push(p.name||(byInn&&byInn.name)||'ПИН '+p.inn);return}let a0=use[0],org=p.kind==='юр',b=p.birth||a0.birth||gfBirthInn(p.inn||a0.inn),inn=p.inn||gfInn(a0.inn);let acc=[];use.forEach(a=>acc.push(...pqAcc(a)));let s=(p.name||a0.name)+(!org&&b?', '+pqDob(b):'')+(org&&inn?', ИНН '+inn:'')+', '+(acc.length?acc.join('; '):'клиент банка, счетов нет');extra.push(/\.$/.test(s)?s:s+'.')});document.getElementById('pq_names').value=names.join('\n');document.getElementById('pq_extra').value=extra.join('\n');document.getElementById('pq_ans_head').textContent=(PQ.b&&PQ.b.head)||''}async function pqAnswer(rep){let inf=document.getElementById('pq_ans_info'),lines=id=>document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);if(!PQ.b)return;inf.className='note';inf.textContent='Сохраняю…';try{let x=await api('/api/pssi-answer',{path:PQ.b.path,names:lines('pq_names'),extra:lines('pq_extra'),open:true,replace:rep===true});if(x.exists){if(confirm('Ответ '+x.name+' уже есть. Заменить его новым?\n(Если старый правили в Word — эти правки пропадут.)'))return pqAnswer(true);inf.className='note';inf.textContent='Не заменял: '+x.name+' остался прежним';return}inf.className='note ok';inf.textContent='Сохранено: '+x.path+' — открываю в Word'}catch(e){inf.className='note error';inf.textContent=e.message}}
-function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();if(n==='ovo')ovoInit();if(n==='fc')fcInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn','ovo','fc']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+let DEPT={deps:{},tabs:[],all:''};
+function deptName(){try{return localStorage.getItem('dept')||''}catch(e){return ''}}
+function deptApply(){let n=deptName(),ids=DEPT.deps[n];document.getElementById('dept_btn').textContent='Отдел: '+(ids?n:'не выбран');if(!ids)return;let off=false;for(const t of DEPT.tabs){let b=document.getElementById('tabbtn_'+t.id),show=t.id==='main'||ids.includes(t.id);b.classList.toggle('dept-off',!show);if(!show&&b.classList.contains('on'))off=true}if(off)showTab('main')}
+async function deptInit(){try{let x=await api('/api/dept-state',{});DEPT={deps:x.departments,tabs:x.tabs,all:x.all};deptApply();if(!DEPT.deps[deptName()])deptOpen()}catch(e){}}
+function deptFill(sel){let s=document.getElementById('dept_sel');s.innerHTML=Object.keys(DEPT.deps).map(n=>'<option>'+esc(n)+'</option>').join('');s.value=sel in DEPT.deps?sel:DEPT.all;deptEdit()}
+function deptOpen(){deptFill(deptName());document.getElementById('dept_cancel').classList.toggle('hidden',!DEPT.deps[deptName()]);document.getElementById('dept_info').textContent='';document.getElementById('dept_box').classList.remove('hidden')}
+function deptClose(){document.getElementById('dept_box').classList.add('hidden')}
+function deptEdit(){let n=document.getElementById('dept_sel').value,ids=DEPT.deps[n]||[],all=n===DEPT.all;document.getElementById('dept_tabs').innerHTML=DEPT.tabs.map(t=>'<label style="display:block;font-weight:normal"><input type="checkbox" class="dept-cb" value="'+t.id+'"'+(ids.includes(t.id)||t.id==='main'?' checked':'')+(all||t.id==='main'?' disabled':'')+'> '+esc(t.title)+'</label>').join('')}
+function deptChoose(e){e.preventDefault();try{localStorage.setItem('dept',document.getElementById('dept_sel').value)}catch(x){}deptClose();deptApply()}
+async function deptPut(msg){let inf=document.getElementById('dept_info');try{let d={};for(const[k,v]of Object.entries(DEPT.deps))if(k!==DEPT.all)d[k]=v;let x=await api('/api/dept-save',{departments:d});DEPT.deps=x.departments;deptApply();inf.className='note ok';inf.textContent=msg}catch(e){inf.className='note error';inf.textContent=e.message}}
+async function deptSave(){let n=document.getElementById('dept_sel').value;if(n===DEPT.all)return;DEPT.deps[n]=[...document.querySelectorAll('.dept-cb:checked')].map(c=>c.value);await deptPut('Сохранено')}
+async function deptAdd(){let n=document.getElementById('dept_new').value.trim();if(!n||n===DEPT.all)return;DEPT.deps[n]=DEPT.tabs.map(t=>t.id);await deptPut('Добавлен — отметьте вкладки и сохраните');document.getElementById('dept_new').value='';deptFill(n)}
+async function deptDel(){let n=document.getElementById('dept_sel').value;if(n===DEPT.all)return;delete DEPT.deps[n];if(deptName()===n){try{localStorage.removeItem('dept')}catch(e){}}await deptPut('Удалён');deptFill(deptName());if(!DEPT.deps[deptName()])deptOpen()}
+deptInit();function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();if(n==='ovo')ovoInit();if(n==='fc')fcInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn','ovo','fc']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -4396,6 +4440,10 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = ovo_open(str(data.get("book", "")))
                 elif path == "/api/ovo-print":
                     payload = ovo_print(str(data.get("book", "")), str(data.get("sheet", "")))
+                elif path == "/api/dept-state":  # отделы и их вкладки
+                    payload = dept_state()
+                elif path == "/api/dept-save":
+                    payload = dept_save(data)
                 elif path == "/api/fc-state":  # «Прогноз»
                     payload = fc_state()
                 elif path == "/api/fc-settings":
