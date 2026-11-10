@@ -574,6 +574,10 @@ def main():
         if code_changed():
             log("код relay изменился — перезапуск для новой версии")
             return
+        if os.environ.get("TOLUBAY_WORK") and not (SHARE / "chat.ps1").exists():
+            (WORK / "alive").touch()  # копию приложения удалили — папки заново не создавать, ждать (вернут — продолжим)
+            time.sleep(30)
+            continue
         try:
             for d in ("inbox", "outbox", "files"):
                 (SHARE / d).mkdir(parents=True, exist_ok=True)
