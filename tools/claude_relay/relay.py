@@ -25,7 +25,7 @@ PROJECT = Path(os.environ.get("TOLUBAY_PROJECT") or Path(__file__).resolve().par
 # папка, за чьими файлами следим: изменились — выйти между заданиями (сторож запустит новую версию)
 WATCH = Path(os.environ.get("TOLUBAY_WATCH") or Path(__file__).resolve().parent)
 STABLE_MODE = os.environ.get("TOLUBAY_MODE") == "stable"
-WORK = Path(os.environ.get("LOCALAPPDATA", str(PROJECT))) / "TolubayClaudeRelay"
+WORK = Path(os.environ.get("TOLUBAY_WORK") or Path(os.environ.get("LOCALAPPDATA", str(PROJECT))) / "TolubayClaudeRelay")
 STATE = WORK / "sessions.json"
 LOG = WORK / "relay.log"
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
