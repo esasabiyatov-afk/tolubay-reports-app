@@ -65,6 +65,9 @@
   НОВАЯ ПАПКА (ФТЗ и др.): заказчик копирует Tolubay-Passive (с claude-chat) → `python tools\claude_relay\add_share.py
   "<папка>" FTZ` — строка в tools\claude_relay\shares.txt (имя|claude-chat|порты), ярлык, запуск; remote.py берёт
   папки из shares.txt. Сеть филиала должна видеть R: (иначе так не выйдет).
+  АВТО: главный relay раз в 10 мин обходит R: (глубина ≤ 6) и сам вызывает add_share для каждой
+  …\Tolubay-Passive\claude-chat\chat.ps1 (новые — имя A<crc>); нужна только запись ОВО в эту папку.
+  ФТЗ: R:\Филиал Толубай-Запад\Актпас ФТЗ\Tolubay-Passive (запись у ОВО есть только в «Актпас ФТЗ»).
 
 - Помощник на ПК заказчика (12.10.2026, вариант «руки у вас»; ключа/защиты нет — решение заказчика): remote_agent.py
   (на R: в claude-chat, runtime\pythonw.exe; запускает chat.ps1 при открытии окна + ярлык «Tolubay helper» в «Автозагрузке»;

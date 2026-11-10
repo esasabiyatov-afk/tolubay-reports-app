@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -499,6 +500,42 @@ def cleanup():
                 pass
 
 
+def discover_shares():
+    """Только главный relay: раз в 10 мин найти на R: копии приложения (…\\Tolubay-Passive\\claude-chat) и подключить
+    новые (add_share.py — свой сторож, ярлык). Уже подключённые add_share лишь перезапустит, если их сторож не идёт."""
+    here = Path(__file__).resolve().parent
+    while True:
+        try:
+            lst = here / "shares.txt"
+            known = {r.split("|")[1].lower(): r.split("|")[0] for r in
+                     (lst.read_text(encoding="utf-8").splitlines() if lst.exists() else []) if r.count("|") == 3}
+            found, level = [], [Path(SHARE.anchor)]
+            for _ in range(6):  # глубина папок: R:\Банк\Управление…\Отдел…\Tolubay-Passive — 4
+                nxt = []
+                for d in level:
+                    try:
+                        for e in os.scandir(d):
+                            if e.is_dir():
+                                if e.name == "Tolubay-Passive" and (Path(e.path) / "claude-chat" / "chat.ps1").exists():
+                                    found.append(Path(e.path) / "claude-chat")
+                                else:
+                                    nxt.append(Path(e.path))
+                    except OSError:
+                        pass
+                level = nxt
+            for share in found:
+                if str(share).lower() == str(SHARE).lower():
+                    continue
+                name = known.get(str(share).lower()) or "A%06X" % (zlib.crc32(str(share).lower().encode()) & 0xFFFFFF)
+                if str(share).lower() not in known:
+                    log(f"новая папка чата {share} — подключаю ({name})")
+                subprocess.run([str(Path(sys.executable).with_name("python.exe")), "-X", "utf8", str(here / "add_share.py"), str(share), name], cwd=str(here),
+                               capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            log(f"поиск папок чата: {e}")
+        time.sleep(600)
+
+
 def main():
     lock = socket.socket()
     try:
@@ -517,6 +554,8 @@ def main():
         threading.Thread(target=net_worker.run, args=(SHARE, log), daemon=True).start()
     except Exception as e:
         log(f"интернет-прокси не запущен: {e}")
+    if not os.environ.get("TOLUBAY_WORK"):  # главный relay следит и за копиями приложения в других папках R:
+        threading.Thread(target=discover_shares, daemon=True).start()
     # задание, брошенное посреди работы (ПК перезагрузили), — заново
     for p in SHARE.glob("inbox/*.work.json"):
         try:
