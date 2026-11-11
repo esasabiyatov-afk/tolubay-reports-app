@@ -1891,29 +1891,11 @@ def nbf_form1(client: Any, nf: Any, trial: Path, treasury: Path, loans: Path, da
 
     def som(t: dict[str, Any], account: str) -> float:
         key = (t.get("Position"), t.get("Positionn") or 0)
-        try:
-            if key not in views:
-                views[key] = client.transaction_view(*key)
-            return nf.som_from_view(views[key], account)
-        except Exception:
-            # АБС не открывает «Просмотр» этой строки (HTTP 500, 11.11.2026) — курс берём из соседней строки той же проводки
-            for s in txs:
-                skey = (s.get("Position"), s.get("Positionn") or 0)
-                if skey[0] != key[0] or skey == key or not float(s.get("Summ") or 0):
-                    continue
-                try:
-                    if skey not in views:
-                        views[skey] = client.transaction_view(*skey)
-                    acc = str(s.get("CreditAccount") or "")
-                    rate = nf.som_from_view(views[skey], acc) / float(s.get("Summ"))
-                    notes.append(f"проводка {key[0]}/{key[1]}: АБС не открыла «Просмотр», сомы по курсу строки {skey[1]}")
-                    return round(float(t.get("Summ") or 0) * rate, 2)
-                except Exception:
-                    continue
-            raise
+        if key not in views:
+            views[key] = client.transaction_view(*key)
+        return nf.som_from_view(views[key], account)
 
-    txs = client.day_transactions(d)
-    accepted, closed = nf.deposit_moves(txs, som)
+    accepted, closed = nf.deposit_moves(client.day_transactions(d), som)
     cards: dict[str, list[Any]] = {}
     for items, is_closed in ((accepted, False), (closed, True)):
         for dep in items:
