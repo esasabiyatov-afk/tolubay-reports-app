@@ -1428,9 +1428,11 @@ def ovo_settings() -> dict[str, Any]:
 
 
 def ovo_state() -> dict[str, Any]:
+    from automation_hub.statements import printers
+
     s = ovo_settings()
     return {**s, "default_template": str(OVO_TEMPLATE), "default_rs_template": str(OVO_RS_TEMPLATE),
-            "downloads": str(Path.home() / "Downloads")}
+            "downloads": str(Path.home() / "Downloads"), **printers()}
 
 
 def ovo_download(service: "ReportService", day: date, folder: Path) -> dict[str, Path]:
@@ -1538,7 +1540,7 @@ def ovo_run(service: "ReportService", data: dict[str, Any]) -> dict[str, Any]:
     printed, print_error = False, ""
     if res.ok and data.get("print", True):  # сверка сошлась — сразу на принтер (заказчик 08.11.2026)
         try:
-            ovo_print(str(res.book), res.sheet)
+            ovo_print(str(res.book), res.sheet, str(data.get("printer") or ""))
             printed = True
         except Exception as exc:  # noqa: BLE001 — отчёт собран, о печати просто сообщаем
             print_error = str(exc)
@@ -1561,13 +1563,14 @@ def ovo_open(path_text: str) -> dict[str, Any]:
     return {"ok": True}
 
 
-def ovo_print(path_text: str, sheet: str) -> dict[str, Any]:
-    """Лист дня — на принтер по умолчанию самим Excel без окна (как печать «Пассива»): поля и масштаб из листа."""
+def ovo_print(path_text: str, sheet: str, printer: str = "") -> dict[str, Any]:
+    """Лист дня — на выбранный принтер (пусто — по умолчанию) самим Excel без окна (как печать «Пассива»): поля и масштаб
+    из листа. Выбор принтера — 11.11.2026: у физиков печать «шла», но на принтер по умолчанию, не на их."""
     from automation_hub.passive_run import print_sheet
 
     book = _ovo_book(path_text)
     with tempfile.TemporaryDirectory() as tmp:
-        print_sheet(book, sheet, "", Path(tmp))
+        print_sheet(book, sheet, printer, Path(tmp))
     return {"ok": True}
 
 
@@ -3630,7 +3633,7 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <div class="row"><button onclick="fcSave()"><b>Сохранить</b></button><span id="fc_cfg_info" class="note"></span></div></details>
 </section></div>
 <div id="tab_ovo" class="hidden"><section class="run"><h2>ОВО</h2>
-<div class="row"><label>День<input type="date" id="ovo_date"></label><label>Исполнитель<input id="ovo_exec" list="ovo_exec_list" placeholder="впишите ФИО" autocomplete="off" style="min-width:220px"><datalist id="ovo_exec_list"></datalist></label>
+<div class="row"><label>День<input type="date" id="ovo_date"></label><label>Исполнитель<input id="ovo_exec" list="ovo_exec_list" placeholder="впишите ФИО" autocomplete="off" style="min-width:220px"><datalist id="ovo_exec_list"></datalist></label><label>Принтер<select id="ovo_printer" style="min-width:200px" onchange="ovoLS('ovo_printer',this.value)"></select></label>
 <button id="ovo_go" onclick="ovoRun(false,true)" style="padding:8px 18px;font-size:14px"><b>Скачать из АБС и собрать</b></button><button id="ovo_go2" onclick="ovoRun(false,false)" title="Из выписок, уже лежащих в папке (если АБС недоступна)">Из папки</button><span id="ovo_btns" class="hidden"><button onclick="ovoOpen()">Открыть в Excel</button><button onclick="ovoPrint()">Печать</button></span><span id="ovo_info" class="note"></span></div>
 <div id="ovo_result" style="margin-top:6px"></div>
 <details style="margin-top:8px"><summary>Настройки</summary>
@@ -4016,7 +4019,7 @@ r.innerHTML=h}catch(e){clearInterval(t);inInfo(e.message,'error')}go.disabled=fa
 let OVO={};
 function ovoInfo(t,c){let e=document.getElementById('ovo_info');e.className='note'+(c?' '+c:'');e.textContent=t}
 function ovoLS(k,v){try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v)}catch(e){return ''}}
-async function ovoInit(){let d=document.getElementById('ovo_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/ovo-state');OVO.cfg=x;document.getElementById('ovo_extracts').value=ovoLS('ovo_extracts')||x.downloads;document.getElementById('ovo_extracts').placeholder=x.downloads;document.getElementById('ovo_save').value=x.save_dir;document.getElementById('ovo_tpl').value=x.template;document.getElementById('ovo_tpl').placeholder=x.default_template;document.getElementById('ovo_rstpl').value=x.rs_template;document.getElementById('ovo_rstpl').placeholder=x.default_rs_template;document.getElementById('ovo_groups').value=x.groups;document.getElementById('ovo_execs').value=x.executors.join('\n');document.getElementById('ovo_exec_list').innerHTML=x.executors.map(n=>'<option value="'+esc(n)+'">').join('');let s=document.getElementById('ovo_exec');if(!s.value)s.value=ovoLS('ovo_exec')||x.executors[0]||'';if(!x.save_dir)ovoInfo('Сначала укажите в «Настройках» папку для отчётов ОВО','error')}catch(e){ovoInfo(e.message,'error')}}
+async function ovoInit(){let d=document.getElementById('ovo_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/ovo-state');OVO.cfg=x;document.getElementById('ovo_extracts').value=ovoLS('ovo_extracts')||x.downloads;document.getElementById('ovo_extracts').placeholder=x.downloads;document.getElementById('ovo_save').value=x.save_dir;document.getElementById('ovo_tpl').value=x.template;document.getElementById('ovo_tpl').placeholder=x.default_template;document.getElementById('ovo_rstpl').value=x.rs_template;document.getElementById('ovo_rstpl').placeholder=x.default_rs_template;document.getElementById('ovo_groups').value=x.groups;document.getElementById('ovo_execs').value=x.executors.join('\n');let p=document.getElementById('ovo_printer');p.innerHTML='';x.printers.forEach(n=>p.add(new Option(n,n)));p.value=x.default;let sp=ovoLS('ovo_printer')||ovoLS('st_printer');if(sp&&x.printers.includes(sp))p.value=sp;document.getElementById('ovo_exec_list').innerHTML=x.executors.map(n=>'<option value="'+esc(n)+'">').join('');let s=document.getElementById('ovo_exec');if(!s.value)s.value=ovoLS('ovo_exec')||x.executors[0]||'';if(!x.save_dir)ovoInfo('Сначала укажите в «Настройках» папку для отчётов ОВО','error')}catch(e){ovoInfo(e.message,'error')}}
 async function ovoPick(id,kind){let el=document.getElementById(id);try{let x=await api('/api/pick-path',{kind,initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('ovo_cfg_info').textContent=e.message}}
 async function ovoSave(){let inf=document.getElementById('ovo_cfg_info');ovoLS('ovo_extracts',v('ovo_extracts'));try{await api('/api/ovo-settings',{save_dir:v('ovo_save'),template:v('ovo_tpl'),rs_template:v('ovo_rstpl'),groups:v('ovo_groups'),executors:v('ovo_execs').split('\n')});inf.className='note ok';inf.textContent='Сохранено';ovoInit()}catch(e){inf.className='note error';inf.textContent=e.message}}
 function ovoMoney(n){return n==null?'ошибка':Number(n).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})}
@@ -4026,8 +4029,8 @@ let bad=x.checks.filter(c=>!c.ok);if(bad.length){h+='<table class="tp" style="ma
 (x.causes||[]).forEach(c=>{h+='<div style="margin-top:10px"><b>'+esc(c.text)+'</b></div>';if(c.items.length)h+='<table class="tp"><tr><th>Клиент</th><th></th><th>Сумма</th><th></th><th>Счёт</th></tr>'+c.items.map(i=>'<tr><td>'+esc(i.name)+'</td><td>'+i.cur+'</td><td style="text-align:right">'+ovoMoney(i.amount)+'</td><td>'+i.kind+'</td><td>'+esc(i.account)+'</td></tr>').join('')+'</table>'});
 if(bad.length&&!(x.causes||[]).length)h+='<div class="note" style="margin-top:8px">Причину не нашла — проверьте вручную.</div>';
 document.getElementById('ovo_result').innerHTML=h}
-async function ovoRun(overwrite,download){let b=document.getElementById('ovo_go'),b2=document.getElementById('ovo_go2');if(!v('ovo_exec')){ovoInfo('Впишите исполнителя','error');document.getElementById('ovo_exec').focus();return}ovoLS('ovo_exec',v('ovo_exec'));b.disabled=b2.disabled=true;document.getElementById('ovo_btns').classList.add('hidden');document.getElementById('ovo_result').innerHTML='';ovoInfo(download?'Скачиваю из АБС и собираю…':'Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),download:!!download,extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),overwrite:!!overwrite});if(x.exists){b.disabled=b2.disabled=false;if(confirm(x.message))return ovoRun(true,download);ovoInfo('Лист не тронут');return}let dl=document.getElementById('ovo_exec_list');if(![...dl.options].some(o=>o.value===v('ovo_exec'))){dl.insertAdjacentHTML('beforeend','<option value="'+esc(v('ovo_exec'))+'">');let t=document.getElementById('ovo_execs');t.value=(t.value.trim()?t.value.trim()+'\n':'')+v('ovo_exec')}OVO.book=x.book;OVO.sheet=x.sheet;document.getElementById('ovo_btns').classList.remove('hidden');ovoShow(x);
-if(!x.checks.length)ovoInfo('Нет «Роб Старк» за этот день — не сверено, не печатаю','error');else if(!x.ok)ovoInfo('Не сходится с «Роб Старк» — не печатаю','error');else if(x.printed)ovoInfo('Сошлось — отправлено на печать','ok');else ovoInfo('Сошлось, но не напечаталось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=b2.disabled=false}
+async function ovoRun(overwrite,download){let b=document.getElementById('ovo_go'),b2=document.getElementById('ovo_go2');if(!v('ovo_exec')){ovoInfo('Впишите исполнителя','error');document.getElementById('ovo_exec').focus();return}ovoLS('ovo_exec',v('ovo_exec'));b.disabled=b2.disabled=true;document.getElementById('ovo_btns').classList.add('hidden');document.getElementById('ovo_result').innerHTML='';ovoInfo(download?'Скачиваю из АБС и собираю…':'Собираю…');try{let x=await api('/api/ovo-run',{date:v('ovo_date'),download:!!download,extracts:v('ovo_extracts')||ovoLS('ovo_extracts'),executor:v('ovo_exec'),printer:v('ovo_printer'),overwrite:!!overwrite});if(x.exists){b.disabled=b2.disabled=false;if(confirm(x.message))return ovoRun(true,download);ovoInfo('Лист не тронут');return}let dl=document.getElementById('ovo_exec_list');if(![...dl.options].some(o=>o.value===v('ovo_exec'))){dl.insertAdjacentHTML('beforeend','<option value="'+esc(v('ovo_exec'))+'">');let t=document.getElementById('ovo_execs');t.value=(t.value.trim()?t.value.trim()+'\n':'')+v('ovo_exec')}OVO.book=x.book;OVO.sheet=x.sheet;document.getElementById('ovo_btns').classList.remove('hidden');ovoShow(x);
+if(!x.checks.length)ovoInfo('Нет «Роб Старк» за этот день — не сверено, не печатаю','error');else if(!x.ok)ovoInfo('Не сходится с «Роб Старк» — не печатаю','error');else if(x.printed)ovoInfo('Сошлось — отправлено на печать: '+v('ovo_printer'),'ok');else ovoInfo('Сошлось, но не напечаталось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=b2.disabled=false}
 let FC={};
 function fcInfo(t,c){let e=document.getElementById('fc_info');e.className='note'+(c?' '+c:'');e.textContent=t}
 async function fcInit(){let d=document.getElementById('fc_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/fc-state');let s=document.getElementById('fc_save');s.value=x.save_dir;s.placeholder=x.default_dir;s=document.getElementById('fc_all');s.value=x.all_dir;s.placeholder=x.default_all_dir}catch(e){fcInfo(e.message,'error')}}
@@ -4038,7 +4041,7 @@ let bad=x.checks.filter(c=>!c.ok),h='';if(bad.length)h='<div class="note error">
 if(!abs)fcInfo(name+' — загрузите его в АБС «по шаблону»','ok');else fcInfo(name+' — сохранён: '+(x.saved||[]).length+' файла(ов), открыт в Excel','ok')}catch(e){fcInfo(e.message,'error')}b.disabled=false}
 async function fcOpen(){try{await api('/api/fc-open',{file:FC.file})}catch(e){fcInfo(e.message,'error')}}
 async function ovoOpen(){try{await api('/api/ovo-open',{book:OVO.book})}catch(e){ovoInfo(e.message,'error')}}
-async function ovoPrint(){ovoInfo('Печатаю…');try{await api('/api/ovo-print',{book:OVO.book,sheet:OVO.sheet});ovoInfo('Отправлено на печать.','ok')}catch(e){ovoInfo(e.message,'error')}}
+async function ovoPrint(){ovoInfo('Печатаю…');try{await api('/api/ovo-print',{book:OVO.book,sheet:OVO.sheet,printer:v('ovo_printer')});ovoInfo('Отправлено на печать: '+v('ovo_printer'),'ok')}catch(e){ovoInfo(e.message,'error')}}
 async function inOpen(){try{await api('/api/inn-open',{file:INN.result})}catch(e){inInfo(e.message,'error')}}
 async function tcPick(){try{let x=await api('/api/tcheck-pick',{file:window.__tcFile||''});if(!x.cancel)tcShow(x)}catch(e){tcInfo(e.message,'error')}}
 function tcCells(c){if(c.diff==null)return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">—</td><td class="n">нет отчёта АБС</td>';let ok=Math.abs(c.diff)<0.01;return '<td class="n">'+tcFmt(c.treasury)+'</td><td class="n">'+tcFmt(c.abs)+'</td><td class="n">'+(ok?'<span class="ok">✔ сошлось</span>':tcFmt(c.diff))+'</td>'}
@@ -4477,7 +4480,7 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/ovo-open":
                     payload = ovo_open(str(data.get("book", "")))
                 elif path == "/api/ovo-print":
-                    payload = ovo_print(str(data.get("book", "")), str(data.get("sheet", "")))
+                    payload = ovo_print(str(data.get("book", "")), str(data.get("sheet", "")), str(data.get("printer") or ""))
                 elif path == "/api/dept-state":  # отделы и их вкладки
                     payload = dept_state()
                 elif path == "/api/dept-save":
