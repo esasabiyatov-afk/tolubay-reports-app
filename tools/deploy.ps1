@@ -1,9 +1,10 @@
 ﻿# Обновление рабочей копии на сервере из собранного выпуска (tools\build_release.ps1 → release\Tolubay-Passive).
 # Заменяются только файлы программы; данные пользователей (логин, настройки, шаблоны, журнал, резервные копии) не трогаются,
 # ничего не удаляется. Запуск:  powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
-# Копий две: Актпас и ОВО (физикам нет записи в Актпас — заказчик 10.11.2026 скопировал программу к ним).
-param([string[]]$Targets = @('R:\Отчеты Правлению\УБУиО\Актпас\Tolubay-Passive',
-                             'R:\Банк\Управление депозитных операций\Отдел вкладных операций\Tolubay-Passive'))
+# Копии — в tools\copies.txt: Актпас и ОВО (физикам нет записи в Актпас — заказчик 10.11.2026 скопировал программу к ним).
+# Настройки между копиями сводит tools\copies_sync.py.
+param([string[]]$Targets = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'copies.txt') -Encoding UTF8 |
+                             Where-Object { $_.Trim() -and -not $_.StartsWith('#') } | ForEach-Object { $_.Trim() }))
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $repo 'release\Tolubay-Passive'

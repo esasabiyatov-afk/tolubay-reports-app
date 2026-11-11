@@ -12,7 +12,12 @@
   (robocopy /E без удаления; .env, *settings*.json, *templates*.json, app.log, passive-work, passive-test,
   ready-reports не трогает). Код ≥8 — файл занят: никого не просить закрыть (правило в CLAUDE.md) — найти файл,
   перезапустить приложение самому (restart_app.ps1) и повторить. После выкладки приложения перезапускаются сами
-  (auto_update, см. «Общее поведение»).
+  (auto_update, см. «Общее поведение»). Список копий — `tools\copies.txt` (Актпас и ОВО-физики), deploy берёт его.
+- Копии одинаковые (заказчик 11.11.2026: «изменение здесь — чтобы и там внедрялось»): программу кладёт deploy, а
+  настройки (отделы, шаблоны, папки, БИК, кассиры… — список SHARED в `tools\copies_sync.py`) сводит сторож
+  `copies_sync.py` на ОВО (ярлык «Tolubay copies sync» в «Автозагрузке», журнал %LOCALAPPDATA%\TolubayCopiesSync\sync.log):
+  раз в 30 с файл, изменённый в одной копии, кладёт в остальные. Только ОВО видит обе папки (03 и OPO_04 папку
+  физиков ни читать, ни писать не могут). .env, app.log, tolik-steps.json у копий свои. ОВО выключен — сведёт при включении.
 - GitHub-релиз (по просьбе): ветка `release-passive` (содержимое release\Tolubay-Passive, через git worktree +
   robocopy /MIR /XD .git /XF .git), тег `vX.Y-passive`, страница релиза — через Chrome (releases/new?tag=...).
   Последний: v1.4-passive.
