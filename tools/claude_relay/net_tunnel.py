@@ -45,23 +45,33 @@ def _remove_later(path):
 
 
 class Writer:
-    def __init__(self, folder, prefix, n=None):
+    def __init__(self, folder, prefix, n=None, log=None):
         self.folder, self.prefix = folder, prefix
         self.n = last_number(folder, prefix) if n is None else n
         self.f = open(file_name(folder, prefix, self.n), "ab", buffering=0)
         self.size = self.f.seek(0, 2)
         self.lock = threading.Lock()
+        self.log = log
 
     def _write(self, rec):
-        for _ in range(50):
+        # запись нельзя терять: пропавший кусок ломает шифрованное соединение (WhatsApp рвался и перезагружался).
+        # Диск R: может «задуматься» на секунды — ждём до ~60 с, дописываем остаток при частичной записи.
+        err = None
+        for _ in range(1200):
             try:
-                self.f.write(rec)
-                self.size += len(rec)
+                while rec:
+                    n = self.f.write(rec)
+                    n = len(rec) if n is None else n
+                    self.size += n
+                    rec = rec[n:]
                 return
             except ValueError:  # файл уже закрыт (сеанс закончился)
                 return
-            except OSError:
+            except OSError as e:
+                err = e
                 time.sleep(0.05)
+        if self.log:
+            self.log(f"интернет: запись в {self.prefix}-{self.n}.dat не удалась ({err})")
 
     def send(self, chan, kind, data=b""):
         with self.lock:

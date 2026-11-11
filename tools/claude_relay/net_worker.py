@@ -27,8 +27,9 @@ class Session:
             (folder / "served").touch()
         except OSError:
             pass
-        self.out = Writer(folder, "down")
+        self.out = Writer(folder, "down", log=log)
         self.chans = {}  # канал -> (сокет, очередь на отправку)
+        self.by_browser = set()  # каналы, которые закрыл браузер (для журнала)
         self.last = time.time()
         self.alive = True
         self.closed = False
@@ -46,6 +47,7 @@ class Session:
         self.out.send(chan, OK)
         sender = threading.Thread(target=self._sender, args=(sock, q), daemon=True)
         sender.start()
+        began, why = time.time(), "сайт закрыл"
         try:
             while True:
                 data = sock.recv(CHUNK)
@@ -53,8 +55,13 @@ class Session:
                     break
                 self.out.send(chan, DATA, data)
                 self.last = time.time()
-        except OSError:
-            pass
+        except OSError as e:
+            why = f"ошибка {e}"
+        if chan in self.by_browser:
+            why = "браузер закрыл"
+        self.by_browser.discard(chan)
+        if time.time() - began > 120:  # долгие соединения (WhatsApp) — кто оборвал
+            self.log(f"интернет: {target} закрыто через {int(time.time() - began)} с — {why}")
         self.out.send(chan, END)
         sender.join(timeout=60)  # дождаться конца отправки от браузера, затем закрыть
         q.put(KILL)  # если браузер так и не закончил — отпустить поток отправки
@@ -94,8 +101,10 @@ class Session:
         if kind == DATA:
             q.put(data)
         elif kind == END:
+            self.by_browser.add(chan)
             q.put(None)
         elif kind == KILL:
+            self.by_browser.add(chan)
             q.put(KILL)
             self.chans.pop(chan, None)
 
