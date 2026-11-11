@@ -38,4 +38,6 @@ if (Test-Path $ext) {
     Copy-Item (Join-Path $ext '*') $local -Force
     $chromeArgs += "--load-extension=`"$local`""
 }
+# адрес в параметре (WHATSAPP.bat) — открыть его отдельным окном-приложением
+if ($args.Count -gt 0) { $chromeArgs += "--app=$($args[0])" }
 Start-Process -FilePath $chrome -ArgumentList $chromeArgs
