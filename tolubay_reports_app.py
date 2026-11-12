@@ -111,7 +111,18 @@ def nbkr_plan_portal(opday: date) -> dict[str, Any]:
     start = nbkr_reports.last_ready_day(opday, date.today()) - timedelta(days=13)
     not_archived = sorted(n for (s, d), n in imported.items() if d >= start
                           and not (nbkr_reports.archive_folder(archive, n) / n).is_file())
-    return {**plan, "source": "portal", "not_archived": not_archived}
+    # ТЗ заказчика (12.11.2026, повторно): портал — истина, папка программы и архив равняются на него; принят порталом,
+    # а в архиве нет — сразу скачать с портала в архив (только чтение портала), а не показывать и спрашивать
+    fetched, failed = [], []
+    for name in not_archived:
+        try:
+            row = max((u for u in rows if u.get("fileName") == name and str(u.get("status")) == IMPORTED),
+                      key=lambda u: u.get("id", 0))
+            nbkr_save_to_archive(name, portal.download(row.get("id")), archive)
+            fetched.append(name)
+        except Exception as exc:  # noqa: BLE001 — не скачался: останется в красной надписи
+            failed.append(f"{name} ({exc})")
+    return {**plan, "source": "portal", "not_archived": failed, "fetched": fetched}
 
 
 def nbkr_pc_state() -> dict[str, Any]:
@@ -3970,7 +3981,7 @@ function nbPcShow(x){let w=x.worker,pc=document.getElementById('nb_pc');pc.class
 async function nbPlan(){let pi=document.getElementById('nb_plan_info');pi.className='note';pi.textContent='';try{let x=await api('/api/nbkr-plan');nbPcShow(x);document.getElementById('nb_opday').textContent=x.opday;nbPlanSet(x);
 let w=x.worker,why=x.portal_error||'';if(x.job){if(!(w&&w.age<60&&!w.nokey))why='ПК подписи'+(w?' '+w.computer:'')+(w&&w.age<60?' не видит флешку':' не на связи');else{pi.textContent='Сверяю с порталом Нацбанка…';try{let r=await nbWaitJob(x.job,pi,'сверяет с порталом',180000);if(r.error)throw Error(r.error);if(!Array.isArray(r.daily))throw Error('ПК подписи ещё на старой версии');x=r;nbPlanSet(x)}catch(err){why=err.message}}}
 if(x.source!=='portal'){pi.className='error';pi.textContent='Портал НЕ проверен ('+why+') — список по архиву, он может ошибаться. Проверьте позже кнопкой «Статусы на портале».';return}
-let na=x.not_archived||[];pi.className=na.length?'error':'ok';pi.textContent='Сверено с порталом: '+(x.daily.length||x.week?'не импортировано — даты ниже':'всё импортировано (каждый раздел)')+(na.length?'. Принято порталом, но нет в архиве: '+na.join(', '):'')}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
+let na=x.not_archived||[];pi.className=na.length?'error':'ok';pi.textContent='Сверено с порталом: '+(x.daily.length||x.week?'не импортировано — даты ниже':'всё импортировано (каждый раздел)')+((x.fetched||[]).length?'. Скачано с портала в архив: '+x.fetched.join(', '):'')+(na.length?'. Принято порталом, но НЕ скачалось в архив: '+na.join(', '):'')}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
 async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbLoad(){try{let x=await api('/api/nbkr-files');
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">Сформированных отчётов нет — нажмите «Сформировать».</p>';
@@ -4507,6 +4518,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/nbkr-portal-uploads":  # только чтение: последние загрузки на портале
                     payload = nbkr_portal_uploads() if nbkr_is_sign_pc() else {"job": nbkr_enqueue("uploads")}
                 elif path == "/api/nbkr-portal-capture":
+                    if not nbkr_is_sign_pc():  # портал виден только с ПК подписи
+                        raise ValueError("Портал открывается только с ПК подписи — нажмите там")
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
                     # 12.11.2026: на 03 «Подписать» искало флешку на самом 03 («Не найден сертификат… вставьте флешку»),
