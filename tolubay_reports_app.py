@@ -151,15 +151,15 @@ def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | 
         if d2 < d1 or (d2 - d1).days > 31:
             raise ValueError("Неверный период недели")
         jobs += [(s, d1, d2) for s in nbkr_reports.WEEKLY]
-    future = sorted({(d2 or d1) for _, d1, d2 in jobs if (d2 or d1) > date.today()})
-    if future:  # портал будущие даты не принимает
-        raise ValueError("Будущие даты Нацбанк не принимает: " + ", ".join(f"{d:%d.%m.%Y}" for d in future))
-    jobs = [j for j in jobs if (j[0], j[2] or j[1]) not in skip]
+    # Н12 (заказчик 12.11.2026): будущую дату пропускаем с пометкой, остальные делаем (раньше — отказ всей кнопки)
+    results = [{"label": f"Раздел {s} за {d1:%d.%m.%Y}" + (f"–{d2:%d.%m.%Y}" if d2 else ""),
+                "error": "будущая дата — Нацбанк не принимает, пропущено"}
+               for s, d1, d2 in jobs if (d2 or d1) > date.today()]
+    jobs = [j for j in jobs if (j[2] or j[1]) <= date.today() and (j[0], j[2] or j[1]) not in skip]
     if not jobs:
-        return {"results": []}
+        return {"results": results}
     if not NBKR_LOCK.acquire(blocking=False):
         raise ValueError("Подпись, отправка или формирование уже идёт — дождитесь окончания")
-    results = []
     try:
         NBKR_SIGNED_DIR.mkdir(parents=True, exist_ok=True)
         for section, d1, d2 in jobs:
@@ -605,6 +605,7 @@ TOPUP_LATER_RUN = threading.Lock()  # проводим запомненное: T
 def nbkr_worker(presence: "Presence") -> None:
     """Фон на ПК подписи: отмечается «на связи», берёт задания по одному, пишет результат. На других ПК — молчит."""
     recovered, autostart, was, lock = False, None, None, threading.Lock()
+    watched = 0.0  # когда последний раз смотрели watch.json (Н10)
 
     def beat(**extra: Any) -> None:
         """worker.json «на связи». Другие ПК в этот миг его читают — замена бывает «Отказано в доступе» (17.10.2026), повторяем."""
@@ -706,6 +707,12 @@ def nbkr_worker(presence: "Presence") -> None:
                 os.replace(tmp, work.with_name(work.name.replace(".work.json", ".result.json")))
                 work.unlink(missing_ok=True)
                 print(f"[Нацбанк] задание {info.get('id')} от {info.get('computer')} выполнено", flush=True)
+            if time.time() - watched >= NBKR_WATCH_EVERY:  # Н10: досматриваем статусы отправленных
+                watched = time.time()
+                try:
+                    nbkr_watch_tick()
+                except Exception as exc:  # noqa: BLE001 — портал не ответил: попробуем через минуту
+                    print(f"[Нацбанк] слежение за статусом: {exc}", flush=True)
         except Exception as exc:  # noqa: BLE001 — фон не должен умирать (сеть моргнула и т.п.)
             print(f"[Нацбанк] фон: {exc}", flush=True)
 
@@ -861,6 +868,70 @@ def nbkr_save_to_archive(name: str, data: bytes, archive: Path) -> Path:
     tmp.write_bytes(data)
     os.replace(tmp, target)
     return target
+
+
+NBKR_WATCH_MIN = 30  # мин: сколько ПК подписи ещё следит за статусом отправленного (Н10, заказчик 12.11.2026)
+NBKR_WATCH_EVERY = 60  # с: как часто смотрит портал
+
+
+def nbkr_watch_add(late: dict[str, datetime]) -> None:
+    """Отправленные без статуса за 2 мин — в nbkr-queue\\watch.json: фон ПК подписи досмотрит их (Н10)."""
+    path = NBKR_QUEUE_DIR / "watch.json"
+    try:
+        items = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        items = []
+    until = time.time() + NBKR_WATCH_MIN * 60
+    items = [i for i in items if i.get("name") not in late]
+    items += [{"name": n, "since": s.isoformat(), "until": until} for n, s in late.items()]
+    NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("watch.tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def nbkr_watch_tick() -> None:
+    """Н10: раз в минуту (фон ПК подписи) — статусы из watch.json. «Импортирован» → в архив файл, принятый порталом
+    (копию в папке программы убираем, только если она та же); другой итог или 30 мин прошло — в app.log и из списка.
+    Портал не ответил — попробуем в следующий раз. Только чтение портала."""
+    from automation_hub.nbkr_portal import IMPORTED, IN_PROGRESS, Portal, status_name
+
+    path = NBKR_QUEUE_DIR / "watch.json"
+    try:
+        items = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not items or not NBKR_LOCK.acquire(blocking=False):
+        return
+    try:
+        portal = Portal()
+        portal.login()
+        page = portal.uploads(50)
+        keep = []
+        for it in items:
+            name, since = str(it.get("name")), datetime.fromisoformat(str(it.get("since")))
+            rows = [u for u in (page or {}).get("list", []) if u.get("fileName") == name
+                    and datetime.fromisoformat(str(u.get("uploadedTime"))) >= since]
+            row = max(rows, key=lambda u: u.get("id", 0)) if rows else None
+            code = str(row.get("status")) if row else ""
+            if code == IMPORTED:
+                data = portal.download(row.get("id"))
+                kept = nbkr_save_to_archive(name, data, nbkr_archive())
+                local = NBKR_SIGNED_DIR / name
+                if local.is_file() and local.read_bytes() == data:
+                    local.unlink()
+                print(f"[Нацбанк] {name}: портал принял позже — в архиве {kept}", flush=True)
+            elif row is not None and code not in IN_PROGRESS:
+                print(f"[Нацбанк] {name}: портал — {status_name(code)}", flush=True)
+            elif time.time() > float(it.get("until", 0)):
+                print(f"[Нацбанк] {name}: статус не пришёл и за {NBKR_WATCH_MIN} мин — проверьте «Статусы на портале»", flush=True)
+            else:
+                keep.append(it)
+        tmp = path.with_name("watch.tmp")
+        tmp.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        NBKR_LOCK.release()
 
 
 def nbkr_portal_fetch(names: list[str]) -> dict[str, Any]:
@@ -1019,13 +1090,22 @@ def nbkr_send(names: list[Any], force: bool = False) -> dict[str, Any]:
                         r["details"] = error_text(details)
                     except Exception as exc:  # noqa: BLE001
                         r["details"] = f"текст ошибки не получен: {exc}"
-        for r in results.values():
+        late = {n: r["since"] for n, r in results.items() if r.get("wait")}
+        if late:  # Н10: дальше следит фон ПК подписи до 30 мин; примет портал — сам положит в архив
+            try:
+                nbkr_watch_add(late)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Нацбанк] слежение за статусом не записано: {exc}", flush=True)
+                late = {}
+        for name, r in results.items():
             r.pop("since", None)
             if r.get("note") and not r.get("error"):
                 r["details"] = r.pop("note") + ("; " + r["details"] if r.get("details") else "") + (
                     "; в архиве: " + r["archived"] if r.get("archived") else "")
             if r.pop("wait", False):
-                r["status"] = (r["status"] if r["status"] != "отправлен, жду статус" else "отправлен") + " — статус не дождался за 2 мин, проверьте «Статусы на портале»"
+                r["status"] = (r["status"] if r["status"] != "отправлен, жду статус" else "отправлен") + (
+                    " — статус не пришёл за 2 мин; ПК подписи следит до 30 мин, примет портал — сам положит в архив"
+                    if name in late else " — статус не дождался за 2 мин, проверьте «Статусы на портале»")
         return {"results": list(results.values())}
     finally:
         NBKR_LOCK.release()
