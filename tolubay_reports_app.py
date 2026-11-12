@@ -69,13 +69,49 @@ def nbkr_archive() -> Path:
 
 
 def nbkr_plan(service: "ReportService") -> dict[str, Any]:
-    """Что не отправлено: по архиву (там только принятые порталом) и опер. дню АБС; будущие даты не предлагаем."""
+    """Что не отправлено: сдано только то, что на САМОМ портале «Импортирован» (все разделы дня/недели; заказчик
+    12.11.2026). Портал смотрит ПК подписи — с других ПК заданием «plan» (страница ждёт его результат); пока ответа
+    нет — список по архиву. Опер. день — из АБС; будущие даты не предлагаем."""
     from automation_hub import nbkr_reports
 
     form = service.with_relogin(lambda: service.require_client().transaction_form())
     opday = datetime.fromisoformat(form["date"][:19]).date()
-    plan = nbkr_reports.plan(opday, nbkr_archive(), date.today())
-    return {"opday": opday.strftime("%d.%m.%Y"), **nbkr_pc_state(), **plan}
+    out = {"opday": opday.strftime("%d.%m.%Y"), **nbkr_pc_state(),
+           **nbkr_reports.plan(opday, nbkr_archive(), date.today()), "source": "archive"}
+    if out["sign_pc"]:
+        try:
+            out.update(nbkr_plan_portal(opday))
+        except Exception as exc:  # noqa: BLE001 — портал недоступен: страница скажет, что список по архиву
+            out["portal_error"] = str(exc)
+    else:
+        out["job"] = nbkr_enqueue("plan", opday=opday.isoformat())
+    return out
+
+
+def nbkr_plan_portal(opday: date) -> dict[str, Any]:
+    """План по статусам портала (только чтение): (раздел, дата) с «Импортирован», последний статус не «Удален».
+    Плюс принятые порталом, но не лежащие в архиве (архив неполон — видно на странице)."""
+    from automation_hub import nbkr_reports
+    from automation_hub.nbkr_portal import IMPORTED, Portal
+
+    portal = Portal()
+    portal.login()
+    rows = portal.history(3)  # ~300 загрузок — больше месяца, план смотрит 10 дней и неделю
+    archive = nbkr_archive()
+    imported: dict[tuple[str, date], str] = {}
+    latest: dict[str, str] = {}
+    for u in rows:  # новые сверху
+        latest.setdefault(u.get("fileName", ""), str(u.get("status")))
+    for u in rows:
+        name = u.get("fileName", "")
+        section, day = nbkr_reports.section_of(name), nbkr_reports.name_date(name)
+        if section and day and str(u.get("status")) == IMPORTED and latest.get(name) != "23":
+            imported[(section, day)] = name
+    plan = nbkr_reports.plan(opday, archive, date.today(), set(imported))
+    start = nbkr_reports.last_ready_day(opday, date.today()) - timedelta(days=13)
+    not_archived = sorted(n for (s, d), n in imported.items() if d >= start
+                          and not (nbkr_reports.archive_folder(archive, n) / n).is_file())
+    return {**plan, "source": "portal", "not_archived": not_archived}
 
 
 def nbkr_pc_state() -> dict[str, Any]:
@@ -277,11 +313,11 @@ def _sign_pc_check() -> bool:
 
 
 def nbkr_enqueue(kind: str = "send", files: list[str] | None = None, archived: list[str] | None = None,
-                 force: bool = False) -> str:
+                 force: bool = False, **extra: Any) -> str:
     NBKR_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
     data = {"id": job_id, "kind": kind, "files": files or [], "archived": archived or [], "force": force, "created": datetime.now().isoformat(timespec="seconds"),
-            "computer": os.environ.get("COMPUTERNAME", ""), "user": os.environ.get("USERNAME", "")}
+            "computer": os.environ.get("COMPUTERNAME", ""), "user": os.environ.get("USERNAME", ""), **extra}
     tmp = NBKR_QUEUE_DIR / f"{job_id}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, NBKR_QUEUE_DIR / f"{job_id}.job.json")
@@ -638,6 +674,8 @@ def nbkr_worker(presence: "Presence") -> None:
                     kind = info.get("kind")
                     if kind == "uploads":
                         res = nbkr_portal_uploads()
+                    elif kind == "plan":  # что не импортировано на портале — для плана дат (только чтение)
+                        res = nbkr_plan_portal(date.fromisoformat(str(info.get("opday"))))
                     elif kind == "find":  # поиск отчётов по имени в загрузках портала за ~2 месяца (только чтение)
                         res = nbkr_portal_find([str(n) for n in info.get("files") or []])
                     elif kind == "fetch":  # принятые порталом, но не в архиве — скачать в архив
@@ -3750,7 +3788,7 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <div class="row"><button onclick="mainRun()" style="padding:8px 26px;font-size:15px;background:#187342;color:#fff;border:0;border-radius:4px"><b>Создать отчёты</b></button><span id="mn_info" class="note"></span></div>
 <div class="row mn-opts"><label title="Раз в минуту смотрит опердень АБС; сменился — «Создать отчёты» с отмеченным выше, без вопросов и без пополнения. Один раз: потом галочка снимается"><input type="checkbox" id="mn_auto" onchange="mnAutoToggle()">После перехода дня — создать отчёты само (один раз)</label><span id="mn_auto_info" class="note"></span></div>
 <table class="tp" id="mn_log"></table></section></div>
-<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div><span id="nb_pc" class="note"></span> <button type="button" class="tp-small" onclick="nbPc()">Проверить статус</button></div>
+<div id="tab_nbkr" class="hidden"><section class="run"><h2>Сформировать в АБС</h2><div class="tp-day">Опердень АБС: <span id="nb_opday">…</span></div><div id="nb_plan_info" class="note"></div><div><span id="nb_pc" class="note"></span> <button type="button" class="tp-small" onclick="nbPc()">Проверить статус</button></div>
 <div class="row"><label style="flex:1">Ежедневные (разделы 1 и 2) за даты<input id="nb_daily" placeholder="дд.мм.гггг, дд.мм.гггг"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="nb_week_on" style="width:auto">Еженедельные (4.9 и 15) за неделю</label><label>с<input id="nb_w1" style="width:100px"></label><label>по<input id="nb_w2" style="width:100px"></label></div>
 <div class="row"><label style="display:flex;align-items:center;gap:6px" title="Только если Нацбанк попросил переотправить исправленный отчёт"><input type="checkbox" id="nb_force" style="width:auto">Сформировать заново, даже если уже отправлен (переотправка)</label></div>
@@ -3859,7 +3897,7 @@ document.addEventListener('input',e=>{let i=e.target;if(!i.matches||!i.matches('
 function nbRows(list,ok,text,note){return list.map(r=>'<tr'+(ok(r)?'':' class="dup"')+'><td>'+esc(r.label||r.file)+'</td><td>'+(ok(r)?'✔ ':'✖ ')+esc(text(r))+'</td><td>'+esc(note(r)||'')+'</td></tr>').join('')}
 function tpMoveTo(id){let dst=document.getElementById(id),src=dst.id==='tab_topup'?document.getElementById('mn_topup_slot'):document.getElementById('tab_topup');while(src.firstChild)dst.appendChild(src.firstChild)}
 async function mainInit(){if(isWeekend()&&!window.__mnWeekend){window.__mnWeekend=1;for(const id of ['mn_passive','mn_st'])document.getElementById(id).checked=false;let i=document.getElementById('mn_info');i.className='note';i.textContent='Выходной: Пассив и выписки не делаются (галочки сняты; при необходимости — за пятницу)'}mainNbPlan();stInit();try{await stState()}catch(e){}let s=document.getElementById('mn_st_tpl'),names=Object.keys(stTemplates||{});s.innerHTML='';names.forEach(n=>s.add(new Option(n,n)));let saved='';try{saved=localStorage.getItem('mn_st_tpl')||''}catch(e){}if(names.includes(saved))s.value=saved}
-async function mainNbPlan(){let e=document.getElementById('mn_nbkr_plan');e.textContent='смотрю, что не отправлено…';try{await nbPlan();let d=v('nb_daily'),w=document.getElementById('nb_week_on').checked;e.textContent=(d||w)?(d?'дни: '+d:'')+(d&&w?'; ':'')+(w?'неделя '+v('nb_w1')+'–'+v('nb_w2'):''):'всё отправлено';return !!(d||w)}catch(err){e.textContent='— '+err.message;return false}}
+async function mainNbPlan(){let e=document.getElementById('mn_nbkr_plan');e.textContent='смотрю, что не отправлено…';try{await nbPlan();let d=v('nb_daily'),w=document.getElementById('nb_week_on').checked,pi=document.getElementById('nb_plan_info');e.textContent=((d||w)?(d?'дни: '+d:'')+(d&&w?'; ':'')+(w?'неделя '+v('nb_w1')+'–'+v('nb_w2'):''):'всё отправлено')+(pi.className==='error'?' ('+pi.textContent+')':'');return !!(d||w)}catch(err){e.textContent='— '+err.message;return false}}
 function mainLog(name,state,text){let tb=document.getElementById('mn_log'),id='mn_row_'+name,r=document.getElementById(id);if(!r){r=tb.insertRow();r.id=id;r.insertCell();r.insertCell();r.insertCell()}r.className=state==='error'?'dup':state==='ok'?'':'rep';r.cells[0].textContent=name;r.cells[1].textContent=state==='ok'?'✔ готово':state==='error'?'✖ ошибка':'…';r.cells[2].textContent=text||''}
 function mainOut(id){let e=document.getElementById(id);return {ok:!e.classList.contains('error'),text:e.textContent}}
 async function mainRun(auto){if(auto)mnAutoApply(auto.opts);let doP=document.getElementById('mn_passive').checked,doS=document.getElementById('mn_st').checked,doN=document.getElementById('mn_nbkr').checked,tpl=v('mn_st_tpl'),pr=document.getElementById('mn_st_print').checked,info=document.getElementById('mn_info');
@@ -3903,7 +3941,7 @@ document.getElementById('mn_auto').checked=false;mnAutoInfo('Переход дн
 try{showTab('main');await mainInit();await mainRun({day:f.day,opts:f.opts,topup:f.topup});mnAutoInfo('Сработало после перехода '+f.day+' → '+f.new+' в '+hm()+' (результат ниже). Галочка снята — на следующий день включите снова','ok')}
 catch(e){mnAutoInfo('После перехода '+f.day+' → '+f.new+' в '+hm()+': '+e.message,'error')}finally{window.__mnBusy=0}}
 (()=>{let m=null;try{m=JSON.parse(localStorage.getItem('mn_auto_msg')||'null')}catch(e){}if(m)mnAutoInfo(m[0],m[1]);
-let a=null;try{a=JSON.parse(localStorage.getItem('mn_auto')||'null');localStorage.removeItem('mn_auto')}catch(e){}if(a&&a.base)api('/api/mn-auto',{action:'on',base:a.base,opts:a.opts,msg:'Жду перехода дня: опердень '+a.base}).catch(()=>{})})();async function nbWaitJob(id,e,what){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
+let a=null;try{a=JSON.parse(localStorage.getItem('mn_auto')||'null');localStorage.removeItem('mn_auto')}catch(e){}if(a&&a.base)api('/api/mn-auto',{action:'on',base:a.base,opts:a.opts,msg:'Жду перехода дня: опердень '+a.base}).catch(()=>{})})();async function nbWaitJob(id,e,what,limit){let t0=Date.now(),lost=0;what=what||'подписывает и отправляет';for(;;){await new Promise(r=>setTimeout(r,3000));if(limit&&Date.now()-t0>limit)throw Error('ПК подписи не ответил за '+Math.round(limit/60000)+' мин');let s;try{s=await api('/api/nbkr-job',{id})}catch(err){continue}
 let w=s.worker,on=w&&w.age<60&&!w.nokey,who=w?w.computer:'';if(s.state==='done')return s.result;if(s.state==='lost'){if(++lost>=20)throw Error('Задание пропало из папки — проверьте «Статусы на портале»');continue}lost=0;
 let min=Math.floor((Date.now()-t0)/60000);e.className='note';e.textContent=(s.state==='working'?'ПК подписи '+who+' '+what+'…':on?'Отправлено заданием ПК подписи '+who+' — сейчас возьмёт…':'Задание ждёт ПК подписи'+(who?' '+who:'')+(w&&w.age<60&&w.nokey?': он на связи, но не видит флешку с ключом — вставьте флешку.':': он не на связи (выключен, спит или приложение не запущено).')+' Можно закрыть страницу — задание выполнится, когда он появится.')+(min?' ('+min+' мин)':'')}}
 async function nbAuto(quiet){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_auto_info');
@@ -3928,7 +3966,11 @@ async function nbUploads(){let e=document.getElementById('nb_up_info');e.classNa
 async function nbCapture(){let e=document.getElementById('nb_cap');e.className='note';e.textContent='Снимаю…';try{let x=await api('/api/nbkr-portal-capture');e.className='ok';e.textContent='Готово ('+x.note+'): файлов '+x.saved+' → '+x.folder}catch(err){e.className='error';e.textContent=err.message}}
 function nbInfo(t,c='note'){let e=document.getElementById('nb_info');e.className=c;e.textContent=t}
 function nbInit(){nbReady();nbLoad();nbPlan()}
-function nbPcShow(x){let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60&&!w.nokey)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60&&w.nokey?'ПК подписи '+w.computer+' на связи, но не видит флешку с ключом — вставьте флешку в '+w.computer+' (через 30 с подхватит сам). Отчёты сформируются, подпись и отправка — когда флешка появится.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';pc.textContent+=' (проверено в '+new Date().toLocaleTimeString('ru-RU')+')'}async function nbPc(){let pc=document.getElementById('nb_pc');pc.className='note';pc.textContent='Проверяю…';try{nbPcShow(await api('/api/nbkr-pc'))}catch(e){pc.className='error';pc.textContent=e.message}}async function nbPlan(){try{let x=await api('/api/nbkr-plan');nbPcShow(x);document.getElementById('nb_opday').textContent=x.opday;document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
+function nbPcShow(x){let w=x.worker,pc=document.getElementById('nb_pc');pc.className=x.sign_pc||(w&&w.age<60&&!w.nokey)?'ok':'error';pc.textContent=x.sign_pc?'Этот компьютер — ПК подписи (флешка): подписывает и отправляет здесь, а также задания с других компьютеров.':w&&w.age<60&&w.nokey?'ПК подписи '+w.computer+' на связи, но не видит флешку с ключом — вставьте флешку в '+w.computer+' (через 30 с подхватит сам). Отчёты сформируются, подпись и отправка — когда флешка появится.':w&&w.age<60?'Подпись и отправка — заданием на ПК подписи '+w.computer+' (на связи).':'ПК подписи не на связи'+(w?' ('+w.computer+', последний раз '+Math.round(w.age/60)+' мин назад)':'')+' — отчёты сформируются, а подпись и отправка выполнятся, когда он появится.';pc.textContent+=' (проверено в '+new Date().toLocaleTimeString('ru-RU')+')'}async function nbPc(){let pc=document.getElementById('nb_pc');pc.className='note';pc.textContent='Проверяю…';try{nbPcShow(await api('/api/nbkr-pc'))}catch(e){pc.className='error';pc.textContent=e.message}}function nbPlanSet(x){document.getElementById('nb_daily').value=x.daily.join(', ');let on=!!x.week;document.getElementById('nb_week_on').checked=on;document.getElementById('nb_w1').value=on?x.week[0]:'';document.getElementById('nb_w2').value=on?x.week[1]:''}
+async function nbPlan(){let pi=document.getElementById('nb_plan_info');pi.className='note';pi.textContent='';try{let x=await api('/api/nbkr-plan');nbPcShow(x);document.getElementById('nb_opday').textContent=x.opday;nbPlanSet(x);
+let w=x.worker,why=x.portal_error||'';if(x.job){if(!(w&&w.age<60&&!w.nokey))why='ПК подписи'+(w?' '+w.computer:'')+(w&&w.age<60?' не видит флешку':' не на связи');else{pi.textContent='Сверяю с порталом Нацбанка…';try{let r=await nbWaitJob(x.job,pi,'сверяет с порталом',180000);if(r.error)throw Error(r.error);if(!Array.isArray(r.daily))throw Error('ПК подписи ещё на старой версии');x=r;nbPlanSet(x)}catch(err){why=err.message}}}
+if(x.source!=='portal'){pi.className='error';pi.textContent='Портал НЕ проверен ('+why+') — список по архиву, он может ошибаться. Проверьте позже кнопкой «Статусы на портале».';return}
+let na=x.not_archived||[];pi.className=na.length?'error':'ok';pi.textContent='Сверено с порталом: '+(x.daily.length||x.week?'не импортировано — даты ниже':'всё импортировано (каждый раздел)')+(na.length?'. Принято порталом, но нет в архиве: '+na.join(', '):'')}catch(e){document.getElementById('nb_opday').textContent='не получен: '+e.message}}
 async function nbGenerate(){let daily=v('nb_daily').split(/[ ,;]+/).filter(Boolean),week=document.getElementById('nb_week_on').checked?[v('nb_w1'),v('nb_w2')]:null,e=document.getElementById('nb_gen_info');if(!daily.length&&!week){e.className='error';e.textContent='Укажите даты или неделю';return}e.className='note';e.textContent='Формирую в АБС…';document.getElementById('nb_gen_result').innerHTML='';try{let x=await api('/api/nbkr-generate',{daily,week});let bad=x.results.filter(r=>!r.ok).length;document.getElementById('nb_gen_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.label)+'</td><td>'+(r.ok?'✔ '+esc(r.file):'✖ '+esc(r.error))+'</td><td>'+esc(r.note||'')+'</td></tr>').join('')+'</table>';e.className=bad?'error':'ok';e.textContent=bad?'Не сформировано: '+bad:'Готово — ниже отметьте и подпишите';nbLoad()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbLoad(){try{let x=await api('/api/nbkr-files');
 document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp"><tr><th></th><th>Отчёт</th><th>Время файла</th><th>Подпись</th></tr>'+x.files.map(r=>'<tr><td><input type="checkbox" class="nb_chk" value="'+esc(r.name)+'"'+(r.signed===false?' checked':' disabled')+'></td><td>'+esc(r.name)+'</td><td>'+esc(r.time)+'</td><td>'+(r.signed?'✔ подписан':r.signed===false?'нет':'файл не открывается')+'</td></tr>').join('')+'</table>':'<p class="note">Сформированных отчётов нет — нажмите «Сформировать».</p>';

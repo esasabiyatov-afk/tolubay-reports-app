@@ -426,17 +426,25 @@ def last_ready_day(opday: date, today: date) -> date:
     return last
 
 
-def plan(opday: date, archive: Path, today: date) -> dict[str, Any]:
-    """Что не отправлено (нет в архиве). Ежедневные — пропуски за последние 10 дней по последний готовый день.
-    Еженедельные — последняя законченная неделя пн–вс (её воскресенье уже прошло), если её нет в архиве."""
+def plan(opday: date, archive: Path, today: date, imported: set[tuple[str, date]] | None = None) -> dict[str, Any]:
+    """Что не отправлено. Ежедневные — пропуски за последние 10 дней по последний готовый день.
+    Еженедельные — последняя законченная неделя пн–вс (её воскресенье уже прошло).
+    imported — (раздел, дата) со статусом «Импортирован» на самом портале: сдано только то, что там принято
+    (заказчик 12.11.2026); без портала (ПК подписи не ответил) — по архиву."""
     last = last_ready_day(opday, today)
-    # день/неделя сданы, только если в архиве ВСЕ их разделы (12.11.2026: за 11.11 ушёл только раздел 1, а по
-    # архиву раздела 1 план писал «всё отправлено», раздел 2 так и не отправили)
-    done = set.intersection(*(archive_dates(archive, s) for s in DAILY))
+
+    def have(section: str) -> set[date]:
+        if imported is None:
+            return archive_dates(archive, section)
+        return {d for s, d in imported if s == section}
+
+    # день/неделя сданы, только если ВСЕ их разделы (12.11.2026: за 11.11 ушёл только раздел 1, а план по
+    # разделу 1 писал «всё отправлено», раздел 2 так и не отправили)
+    done = set.intersection(*(have(s) for s in DAILY))
     daily = [last - timedelta(days=i) for i in range(9, -1, -1) if last - timedelta(days=i) not in done]
     sunday = last - timedelta(days=(last.weekday() + 1) % 7)
     monday = sunday - timedelta(days=6)
-    weekly_done = all(sunday in archive_dates(archive, s) for s in WEEKLY)
+    weekly_done = all(sunday in have(s) for s in WEEKLY)
     return {"daily": [d.strftime("%d.%m.%Y") for d in daily],
             "week": None if weekly_done else [monday.strftime("%d.%m.%Y"), sunday.strftime("%d.%m.%Y")]}
 
