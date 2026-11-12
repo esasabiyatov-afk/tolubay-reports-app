@@ -3797,7 +3797,7 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <section class="run"><div class="row"><button onclick="nbGenerate()">Только сформировать</button><span id="nb_gen_info" class="note"></span></div><div id="nb_gen_result"></div></section>
 <section class="run"><div class="row"><h2>Подпись</h2><button onclick="nbLoad()">Обновить</button></div>
 <div id="nb_files"></div>
-<div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Пароль флешки спросит окно eToken.</span></div>
+<div class="row" style="margin-top:6px"><button onclick="nbSign()"><b>Подписать отмеченные</b></button><span class="note">Флешка должна быть вставлена. Нажали не на ПК подписи — подпишет и сразу отправит ПК подписи.</span></div>
 <div id="nb_info" class="note"></div><div id="nb_result"></div></section>
 <section><h2>Отправка на портал</h2><div id="nb_ready"></div>
 <div class="row" style="margin-top:6px"><button onclick="nbSend()"><b>Отправить отмеченные на портал</b></button><span id="nb_send_info" class="note">После отправки жду статус до 2 минут.</span></div><div id="nb_send_result"></div></section>
@@ -3959,7 +3959,7 @@ async function nbReady(){try{let x=await api('/api/nbkr-ready');document.getElem
 async function nbSend(){let files=[...document.querySelectorAll('.nb_send_chk:checked')].map(c=>c.value),e=document.getElementById('nb_send_info');if(!files.length){e.className='error';e.textContent='Отметьте файлы для отправки';return}
 if(!confirm('Отправить на портал Нацбанка '+files.length+' файл(ов)?\n\n'+files.join('\n')))return;
 e.className='note';e.textContent='Отправляю и жду статусы (до 2 минут)…';document.getElementById('nb_send_result').innerHTML='';
-try{let x=await api('/api/nbkr-send',{files});let bad=x.results.filter(r=>!r.ok).length;
+try{let x=await api('/api/nbkr-send',{files});if(x.job){let r=await nbWaitJob(x.job,e,'отправляет');if(r.error)throw Error(r.error);x.results=[...(r.signed||[]).filter(s=>!s.ok).map(s=>({file:s.file,error:1,status:s.error})),...(r.sent||[])]}let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_send_result').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Подробности</th></tr>'+x.results.map(r=>'<tr'+(r.error?' class="dup"':'')+'><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ ':r.error?'✖ ':'')+esc(r.status)+'</td><td>'+esc(r.details||(r.archived?'в архиве: '+r.archived:''))+'</td></tr>').join('')+'</table>';
 e.className=bad?'error':'ok';e.textContent=bad?'Не импортировано: '+bad:'Все файлы импортированы и перенесены в архив';nbReady();nbLoad();nbPlan()}catch(err){e.className='error';e.textContent=err.message}}
 async function nbUploads(){let e=document.getElementById('nb_up_info');e.className='note';e.textContent='Вхожу на портал…';try{let x=await api('/api/nbkr-portal-uploads');if(x.job){x=await nbWaitJob(x.job,e,'смотрит портал');e.className='note';if(x.error)throw Error(x.error)}let miss=x.rows.filter(r=>r.archived==='НЕТ').length;e.className=miss?'error':'note';e.textContent='Загрузок за неделю: '+x.rows.length+(miss?' — импортированных НЕТ в архиве: '+miss+' (нажмите «Сформировать, подписать и отправить» с пустыми датами — перенесёт без повторной отправки, если файл ещё в папке программы)':'');document.getElementById('nb_uploads').innerHTML='<table class="tp"><tr><th>Файл</th><th>Статус</th><th>Время</th><th>Кто</th><th>В архиве</th></tr>'+x.rows.map(r=>'<tr'+(r.ok?'':' class="dup"')+'><td>'+esc(r.file)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.time)+'</td><td>'+esc(r.user)+'</td><td'+(r.archived==='НЕТ'?' class="error"':'')+'>'+esc(r.archived)+'</td></tr>').join('')+'</table>'+(x.not_sent.length?'<p class="error"><b>В архиве, но не импортировано на портале (за неделю): '+x.not_sent.length+'</b></p><table class="tp"><tr><th>Файл</th><th>На портале</th><th>Папка архива</th></tr>'+x.not_sent.map(r=>'<tr class="dup"><td>'+esc(r.file)+'</td><td>'+esc(r.portal)+'</td><td>'+esc(r.folder)+'</td></tr>').join('')+'</table>':'<p class="ok">Всё из архива за неделю импортировано на портале.</p>');if(x.not_sent.length){e.className='error';e.textContent+=' — в архиве есть неимпортированные: '+x.not_sent.length}}catch(err){e.className='error';e.textContent=err.message}}
@@ -3977,7 +3977,7 @@ document.getElementById('nb_files').innerHTML=x.files.length?'<table class="tp">
 nbInfo('Папка: '+x.folder)}catch(e){nbInfo(e.message,'error')}}
 async function nbSign(){let files=[...document.querySelectorAll('.nb_chk:checked')].map(c=>c.value);if(!files.length){nbInfo('Отметьте отчёты для подписи','error');return}
 nbInfo('Подписываю '+files.length+' — введите пароль флешки в окне eToken (оно может открыться за браузером)…');document.getElementById('nb_result').innerHTML='';
-try{let x=await api('/api/nbkr-sign',{files});let bad=x.results.filter(r=>!r.ok).length;
+try{let x=await api('/api/nbkr-sign',{files});if(x.job){let e=document.getElementById('nb_info'),r=await nbWaitJob(x.job,e,'подписывает и отправляет');if(r.error)throw Error(r.error);let sg=r.signed||[],sn=r.sent||[];document.getElementById('nb_result').innerHTML='<table class="tp">'+nbRows(sg,s=>s.ok,s=>s.ok?'подписан':s.error,s=>'')+nbRows(sn,s=>s.ok,s=>s.status,s=>s.details||(s.archived?'в архиве: '+s.archived:''))+'</table>';let bad=[...sg,...sn].filter(s=>!s.ok).length;nbInfo(r.note||(bad?'Есть ошибки: '+bad+' — см. таблицу':'Подписал и отправил ПК подписи '+(r.computer||'')+': всё импортировано'),bad||r.note?'error':'ok');await nbLoad();return}let bad=x.results.filter(r=>!r.ok).length;
 document.getElementById('nb_result').innerHTML='<table class="tp">'+x.results.map(r=>'<tr><td>'+esc(r.file)+'</td><td>'+(r.ok?'✔ подписан':'✖ '+esc(r.error))+'</td></tr>').join('')+'</table>';
 nbInfo(bad?'Не подписано: '+bad+'. Подписанные — в '+x.signed_folder:'Готово. Подписанные — в '+x.signed_folder,bad?'error':'ok');await nbLoad();nbReady();if(bad)nbInfo('Не подписано: '+bad,'error')}catch(e){nbInfo(e.message,'error')}}
 function kmDef(sr){let d=new Date(),p=n=>String(n).padStart(2,'0');return 'Комиссия за перевод с/р '+(sr||'')+' от '+p(d.getDate())+'/'+p(d.getMonth()+1)+'/'+d.getFullYear()}
@@ -4502,13 +4502,17 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 elif path == "/api/nbkr-ready":
                     payload = nbkr_ready()
                 elif path == "/api/nbkr-send":  # отправка на портал Нацбанка — только по кнопке с подтверждением
-                    payload = nbkr_send(list(data.get("files") or []))
+                    files = list(data.get("files") or [])  # портал виден только с ПК подписи — иначе заданием ему
+                    payload = nbkr_send(files) if nbkr_is_sign_pc() else {"job": nbkr_enqueue("send", files)}
                 elif path == "/api/nbkr-portal-uploads":  # только чтение: последние загрузки на портале
                     payload = nbkr_portal_uploads() if nbkr_is_sign_pc() else {"job": nbkr_enqueue("uploads")}
                 elif path == "/api/nbkr-portal-capture":
                     payload = nbkr_portal_capture()
                 elif path == "/api/nbkr-sign":
-                    payload = nbkr_sign_files("", list(data.get("files") or []))
+                    # 12.11.2026: на 03 «Подписать» искало флешку на самом 03 («Не найден сертификат… вставьте флешку»),
+                    # а она в ПК подписи — здесь её нет: подпись и отправку делает ПК подписи заданием
+                    files = list(data.get("files") or [])
+                    payload = nbkr_sign_files("", files) if nbkr_is_sign_pc() else {"job": nbkr_enqueue("send", files)}
                 elif path == "/api/accstmt-state":  # мини-вкладка «Выписка в ALL»
                     payload = acc_state(service, str(data.get("date", "")), str(data.get("corr_date", "")))
                 elif path == "/api/accstmt-run":
