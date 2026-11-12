@@ -430,11 +430,13 @@ def plan(opday: date, archive: Path, today: date) -> dict[str, Any]:
     """Что не отправлено (нет в архиве). Ежедневные — пропуски за последние 10 дней по последний готовый день.
     Еженедельные — последняя законченная неделя пн–вс (её воскресенье уже прошло), если её нет в архиве."""
     last = last_ready_day(opday, today)
-    done = archive_dates(archive, "1")
+    # день/неделя сданы, только если в архиве ВСЕ их разделы (12.11.2026: за 11.11 ушёл только раздел 1, а по
+    # архиву раздела 1 план писал «всё отправлено», раздел 2 так и не отправили)
+    done = set.intersection(*(archive_dates(archive, s) for s in DAILY))
     daily = [last - timedelta(days=i) for i in range(9, -1, -1) if last - timedelta(days=i) not in done]
     sunday = last - timedelta(days=(last.weekday() + 1) % 7)
     monday = sunday - timedelta(days=6)
-    weekly_done = sunday in archive_dates(archive, "4.9")
+    weekly_done = all(sunday in archive_dates(archive, s) for s in WEEKLY)
     return {"daily": [d.strftime("%d.%m.%Y") for d in daily],
             "week": None if weekly_done else [monday.strftime("%d.%m.%Y"), sunday.strftime("%d.%m.%Y")]}
 

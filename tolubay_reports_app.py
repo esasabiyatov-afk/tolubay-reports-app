@@ -143,11 +143,23 @@ def nbkr_generate(service: "ReportService", daily: list[Any], week: list[Any] | 
 def nbkr_sign_and_send(names: list[str], force: bool = False) -> dict[str, Any]:
     """Подписать и отправить ТОЛЬКО эти файлы из папки программы (ждать статус → архив). Остальные не трогаем."""
     out: dict[str, Any] = {"signed": [], "sent": []}
-    names = [n for n in dict.fromkeys(names) if (NBKR_SIGNED_DIR / n).is_file()]
+    wanted = list(dict.fromkeys(names))
+    # 11.11.2026: раздел 2 другой ПК записал за секунды до задания, ПК подписи его ещё не видел (кэш сетевой папки
+    # Windows ~10 с) и молча пропустил — ждём до 30 с, а что так и не ушло, показываем ошибкой
+    for _ in range(15):
+        names = [n for n in wanted if (NBKR_SIGNED_DIR / n).is_file()]
+        if len(names) == len(wanted):
+            break
+        time.sleep(2)
     if not names:
         out["note"] = "Нечего отправлять: отчёты за выбранные даты не сформированы"
         return out
-    states = {f["name"]: f["signed"] for f in nbkr_files("")["files"]}
+    states: dict[str, Any] = {}
+    for _ in range(3):  # только что записанный файл может быть ещё не прочитать
+        states = {f["name"]: f["signed"] for f in nbkr_files("")["files"]}
+        if all(states.get(n) is not None for n in names):
+            break
+        time.sleep(5)
     unsigned = [n for n in names if states.get(n) is False]
     if unsigned:
         out["signed"] = nbkr_sign_files("", unsigned)["results"]  # ошибка флешки — исключение, дальше не идём
@@ -155,6 +167,10 @@ def nbkr_sign_and_send(names: list[str], force: bool = False) -> dict[str, Any]:
     to_send = [n for n in names if n in ready]
     if to_send:
         out["sent"] = nbkr_send(to_send, force)["results"]
+    for n in wanted:
+        if n not in to_send and not any(r.get("file") == n and r.get("error") for r in out["signed"]):
+            out["signed"].append({"file": n, "error": "не подписан и не отправлен (файл не найден или не читается) — "
+                                                      "нажмите кнопку ещё раз"})
     return out
 
 
