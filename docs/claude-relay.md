@@ -59,6 +59,11 @@
   неверным паролем — «Incorrect username or password» (POST проходит). Главная github.com частично пишет «Looks like
   something went wrong» (старый Chrome), кнопка Sign in работает. Снимок окна за краем экрана (PrintWindow) — белый,
   смотреть через --remote-debugging-port (Runtime.evaluate, Page.captureScreenshot) отдельным профилем.
+  16.11.2026 «медленно, тупит»: сам туннель быстрый (новое соединение ~0,5 с, 230 КБ за 0,35 с), но Windows на 03
+  при проверке сертификата (authrootstl.cab, CRL Касперского kes.crl.scr.kaspersky-lab.com) шла в интернет мимо
+  туннеля и ждала до 30 с на каждый новый сайт. Решение (моё): прокси Windows пользователя = 127.0.0.1:8080,
+  мимо — <local>, 127/10/172/192.168, *.tolubay.kg, *.local (winproxy_03.ps1, «off» — убрать). Цепочка 30 с → 0,7 с.
+  Службы (обновления Windows, Касперский) это не трогает. PAC (file:// и http) Windows для проверок не читала — отказ.
 - Окно чата: очередь заданий (pending.txt «id<TAB>текст», первое выполняется; «посмотреть/убрать» удаляет ещё не
   начатый ask.json); Ctrl+V — снимок из буфера (PNG в %LOCALAPPDATA%\TolubayClaude) или скопированные файлы во вложения;
   ответ пришёл, а окно не активно — мигает на панели задач (FlashWindowEx; звука на этих ПК нет); у файлов от Claude —
