@@ -133,3 +133,4 @@
   (первая — десятки секунд): видео забивает туннель.
 
 - Node.js на 03 (16.11.2026): v22.23.5 win-x86 (zip с nodejs.org, SHA256 сверен) в `%LOCALAPPDATA%\Programs\nodejs`, путь добавлен в PATH пользователя, NODE_SKIP_PLATFORM_CHECK=1 (на всякий случай; v22 на Win 8.1 запускается и без него). Ставил из zip, без установщика .msi.
+- Git на 03 (16.11.2026): PortableGit 2.50.1 32-bit (последняя версия Git for Windows с полным 32-бит; новее — только MinGit без bash), SHA256 сверен, в `%LOCALAPPDATA%\Programs\Git`, `...\Git\cmd` в PATH пользователя. Глобально: http.proxy=http://127.0.0.1:8080 (туннель «Tolubay internet»), http.sslBackend=openssl (schannel падает CRYPT_E_REVOCATION_OFFLINE — нет доступа к спискам отзыва; schannelCheckRevoke=false не помог), core.autocrlf=true. ls-remote github.com через туннель работает.
