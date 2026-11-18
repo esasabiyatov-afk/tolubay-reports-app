@@ -25,6 +25,34 @@ from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_ope
 from . import progress
 from .readonly import ActionApproval, ReadOnlyPolicy
 
+import socket as _socket
+
+# DNS банка (192.168.0.55) бывает недоступен — тогда ob.tolubay.kg не находится, хотя АБС работает.
+# Запоминаем последний удачный адрес, а без него берём известный 192.168.0.25 (18.11.2026).
+_ABS_FALLBACK_IP = {"ob.tolubay.kg": "192.168.0.25"}
+_dns_cache: dict = {}
+_orig_getaddrinfo = _socket.getaddrinfo
+
+
+def _getaddrinfo_with_fallback(host, port, *args, **kwargs):
+    key = (host, port) + tuple(args)
+    try:
+        result = _orig_getaddrinfo(host, port, *args, **kwargs)
+        if isinstance(host, str) and host.lower() in _ABS_FALLBACK_IP:
+            _dns_cache[key] = result
+        return result
+    except _socket.gaierror:
+        name = host.lower() if isinstance(host, str) else host
+        if name not in _ABS_FALLBACK_IP:
+            raise
+        if key in _dns_cache:
+            return _dns_cache[key]
+        return _orig_getaddrinfo(_ABS_FALLBACK_IP[name], port, *args, **kwargs)
+
+
+if getattr(_socket.getaddrinfo, "__name__", "") != "_getaddrinfo_with_fallback":
+    _socket.getaddrinfo = _getaddrinfo_with_fallback
+
 
 ROOT = "/OnlineBank.Management.MVC"
 SIGN_IN = f"{ROOT}/Account/SignIn"
