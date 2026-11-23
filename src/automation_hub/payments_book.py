@@ -85,9 +85,10 @@ def _layout(ws: Any) -> dict[str, Any]:
     match = re.search(r"E10:E(\d+)", str(ws[f"E{total}"].value or ""))
     last = int(match.group(1)) if match else total - 2
     # сверка с АБС: J52 «=E29+E44+E46», K52 — итог журнала, L55 «=J52-K52» (0 — всё сошлось)
-    check = next((r for r in range(total + 1, ws.max_row + 1)
-                  if str(ws[f"J{r}"].value or "").replace(" ", "").startswith(f"=E{total}+")
-                  and any(str(ws[f"L{x}"].value or "").replace(" ", "") == f"=J{r}-K{r}" for x in range(r, r + 6))), None)
+    # ищем по L «=Jr-Kr»: с 13.11.2026 в J52 вместо формулы стояло число — сверку не находили, K52 не обновлялся
+    check = next((int(m.group(1)) for x in range(total + 1, ws.max_row + 1)
+                  if (m := re.fullmatch(r"=J(\d+)-K\1", str(ws[f"L{x}"].value or "").replace(" ", "")))
+                  and total < int(m.group(1)) <= x), None)
     return {"first": 10, "last": last, "total": total, "branch": rows, "between": range(total + 1, min(rows.values())),
             "check": check}
 
@@ -119,7 +120,9 @@ def _fill(ws: Any, data: dict[str, Any]) -> dict[str, Any]:
             ws[f"{col}{r}"].value = value
             expected[f"{col}{r}"] = value
     if lay["check"]:
-        ws[f"K{lay['check']}"].value = expected[f"K{lay['check']}"] = data["total"]
+        r = lay["check"]
+        ws[f"J{r}"].value = expected[f"J{r}"] = "=" + "+".join(f"E{x}" for x in [lay["total"], *lay["branch"].values()])
+        ws[f"K{r}"].value = expected[f"K{r}"] = data["total"]
     return expected
 
 
@@ -171,6 +174,10 @@ def write(books_dir: str, day: date, data: dict[str, Any], backup_dir: Path, ove
             return {"filled": True, "sheet": sheet, "book": str(book)}
         expected = _fill(ws, data)
         wb.active = wb.index(ws)
+        for w in wb.worksheets:  # выделен только лист дня (иначе Excel открывает группу листов — 23.11.2026)
+            w.sheet_view.tabSelected = w is ws
+        # книгу сохраняли с пересчётом «вручную» — наши формулы без значений были пустыми до правки ячейки (23.11.2026)
+        wb.calculation.calcMode, wb.calculation.fullCalcOnLoad = "auto", True
         wb.save(draft)
         after = openpyxl.load_workbook(draft)
         for title, values in before.items():
