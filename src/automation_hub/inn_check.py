@@ -91,9 +91,10 @@ def match(inn: str, customers: list[Any]) -> list[Any]:
     return [c for c in customers if inn in re.findall(r"\d{12,}", c.identity)]
 
 
-def result_path(source: Path, fallback: Path) -> Path:
-    """Итог — рядом со списком; папка только для чтения — в папку отчётов приложения."""
-    name = source.stem + SUFFIX
+def result_path(source: Path, fallback: Path, sheet: str = "") -> Path:
+    """Итог — рядом со списком; папка только для чтения — в папку отчётов приложения. Листов несколько — у каждого свой итог."""
+    sheet = re.sub(r'[\\/:*?"<>|]', "_", sheet).strip()
+    name = source.stem + (f" - {sheet}" if sheet else "") + SUFFIX
     for folder in (source.parent, fallback):
         try:
             folder.mkdir(parents=True, exist_ok=True)

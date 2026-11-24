@@ -1428,12 +1428,14 @@ def inn_run(service: "ReportService", path_text: str, sheet: str, col: int) -> d
         raise ValueError("Файл не найден — выберите его кнопкой «Выбрать файл»")
     if col < 0:
         raise ValueError("Выберите столбец с ИНН")
-    _, name, rows = inn_check.read_sheets(path, sheet)
+    names, name, rows = inn_check.read_sheets(path, sheet)
+    if sheet and name != sheet:
+        raise ValueError(f"В книге нет листа «{sheet}» — выберите файл ещё раз")
     cells =[r[col] if col < len(r) else None for r in rows][1 if inn_check.has_header(rows, col) else 0:]
     inns = list(dict.fromkeys(i for i in map(inn_check.norm_inn, cells) if i))
     if not inns:
         raise ValueError("В выбранном столбце нет ИНН (14 цифр) — выберите другой столбец")
-    target = inn_check.result_path(path, APP_DIR / "ready-reports")  # куда писать — до долгой проверки
+    target = inn_check.result_path(path, APP_DIR / "ready-reports", name if len(names) > 1 else "")  # до долгой проверки
 
     def task(inn: str) -> Any:
         def run(client: TolubayClient) -> list[Any] | None:
@@ -4083,8 +4085,9 @@ let s=document.getElementById('in_sheet');s.innerHTML=x.sheets.map(n=>'<option>'
 let c=document.getElementById('in_col');c.innerHTML=x.columns.map(k=>'<option value="'+k.index+'">'+k.letter+(k.title?' — '+nfEsc(k.title):'')+(k.sample?' (напр. '+nfEsc(k.sample)+')':'')+' · ИНН: '+k.inn+'</option>').join('');if(x.col!=null)c.value=x.col;
 document.getElementById('in_go').disabled=!x.columns.length;inInfo(x.col!=null?'Столбец с ИНН выбран сам — проверьте':'Столбец с ИНН не найден — выберите сами',x.col!=null?'note':'error')}
 async function inPick(){try{let x=await api('/api/inn-pick',{file:INN.file||''});if(!x.cancel)inShow(x)}catch(e){inInfo(e.message,'error')}}
-async function inSheet(){try{inShow(await api('/api/inn-state',{file:INN.file,sheet:v('in_sheet')}))}catch(e){inInfo(e.message,'error')}}
-async function inRun(){let col=+v('in_col'),k=(INN.columns||[]).find(c=>c.index===col),total=k?k.inn:0,go=document.getElementById('in_go'),r=document.getElementById('in_result');r.innerHTML='';go.disabled=true;inInfo('Проверяю в АБС…');
+async function inSheet(){let go=document.getElementById('in_go');go.disabled=true;inInfo('Читаю лист «'+v('in_sheet')+'»…');try{inShow(await api('/api/inn-state',{file:INN.file,sheet:v('in_sheet')}))}catch(e){inInfo(e.message,'error')}}
+async function inRun(){if(INN.sheets&&v('in_sheet')!==INN.sheet){await inSheet();if(v('in_sheet')!==INN.sheet)return}
+let col=+v('in_col'),k=(INN.columns||[]).find(c=>c.index===col),total=k?k.inn:0,go=document.getElementById('in_go'),r=document.getElementById('in_result');r.innerHTML='';go.disabled=true;inInfo('Проверяю в АБС…');
 let t=setInterval(async()=>{try{let p=await (await fetch('/api/progress',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json(),j=(p.jobs||[]).find(j=>j.route==='/api/inn-run');if(j)inInfo('Проверяю в АБС: '+Math.min(j.done,total)+' из '+total+' ИНН, '+Math.round(j.elapsed)+' с')}catch(e){}},1000);
 try{let x=await api('/api/inn-run',{file:INN.file,sheet:INN.sheet,col:col});clearInterval(t);
 inInfo('Готово за '+x.secs+' с','ok');let h='<p>ИНН в списке: <b>'+x.total+'</b>, есть клиент в АБС: <b class="ok">'+x.found+'</b>, нет: <b>'+(x.total-x.found-x.failed.length)+'</b>'+(x.bad?', неверных ИНН (не 14 цифр): <b>'+x.bad+'</b>':'')+'</p>';
