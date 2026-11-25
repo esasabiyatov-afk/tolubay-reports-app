@@ -68,6 +68,9 @@
   из 3,5, Chrome ~500 МБ). На 03 нет драйвера видеокарты Intel HD 2500 (PCI VEN_8086 DEV_0152) — «Базовый видеоадаптер
   (Майкрософт)». Решение (моё): internet.ps1 при таком адаптере запускает Chrome с --disable-gpu. Политику Chrome
   (HKCU\Software\Policies) пользователю не записать — отказано в доступе; в обычном Chrome — выключить в настройках.
+  Заказчик открывает claude.ai в обычном Chrome → (моё) на 03 скрытый сторож %LOCALAPPDATA%\TolubayChromeGpu\wait.ps1:
+  ждёт, пока закроют обычный Chrome (без user-data-dir), пишет в User Data\Local State
+  "hardware_acceleration_mode":{"enabled":false} (копия Local State.bak-gpu) и удаляет себя. До входа в Windows заново.
 - Окно чата: очередь заданий (pending.txt «id<TAB>текст», первое выполняется; «посмотреть/убрать» удаляет ещё не
   начатый ask.json); Ctrl+V — снимок из буфера (PNG в %LOCALAPPDATA%\TolubayClaude) или скопированные файлы во вложения;
   ответ пришёл, а окно не активно — мигает на панели задач (FlashWindowEx; звука на этих ПК нет); у файлов от Claude —
