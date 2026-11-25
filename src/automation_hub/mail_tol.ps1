@@ -16,7 +16,7 @@ $days = 30
 $cidProp = 'http://schemas.microsoft.com/mapi/proptag/0x3712001F'
 $hideProp = 'http://schemas.microsoft.com/mapi/proptag/0x7FFE000B'
 $idProp = 'TolubayMailId'
-$idDasl = 'http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/TolubayMailId'
+$idDasl = 'http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/TolubayMailId/0x0000001F'
 $hasAttProp = 'http://schemas.microsoft.com/mapi/proptag/0x0E1B000B'
 $lastList = ''
 $lastListAt = [datetime]::MinValue
@@ -221,7 +221,7 @@ function Tick {
     $waiting = @(Get-ChildItem -LiteralPath (Join-Path $Bridge 'ответы') -Filter '*.json' | ForEach-Object { Read-Json $_.FullName } |
         Where-Object { $_ -and $_.state -eq 'в Исходящих Outlook' })
     if ($waiting) {
-        $sent = Sent-Ids $ns
+        try { $sent = Sent-Ids $ns } catch { $sent = @{}; Log ('«Отправленные» не прочитаны: ' + $_.Exception.Message) }
         foreach ($w in $waiting) {
             if ($sent[[string]$w.id]) { Answer $w.id 'отправлено' @{ sent = $sent[[string]$w.id] } }
         }
