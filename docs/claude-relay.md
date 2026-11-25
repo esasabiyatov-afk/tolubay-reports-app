@@ -71,6 +71,7 @@
   Заказчик открывает claude.ai в обычном Chrome → (моё) на 03 скрытый сторож %LOCALAPPDATA%\TolubayChromeGpu\wait.ps1:
   ждёт, пока закроют обычный Chrome (без user-data-dir), пишет в User Data\Local State
   "hardware_acceleration_mode":{"enabled":false} (копия Local State.bak-gpu) и удаляет себя. До входа в Windows заново.
+  Заказчик выключил сам в настройках (Chrome перезапущен 09:48, Local State enabled:false) — сторож убран, не нужен.
 - Окно чата: очередь заданий (pending.txt «id<TAB>текст», первое выполняется; «посмотреть/убрать» удаляет ещё не
   начатый ask.json); Ctrl+V — снимок из буфера (PNG в %LOCALAPPDATA%\TolubayClaude) или скопированные файлы во вложения;
   ответ пришёл, а окно не активно — мигает на панели задач (FlashWindowEx; звука на этих ПК нет); у файлов от Claude —
