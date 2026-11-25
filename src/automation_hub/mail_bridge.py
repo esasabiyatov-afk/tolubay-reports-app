@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 BRIDGE = Path(r"R:\Банк\Управление бухгалтерского учета и отчетности\Операционный отдел\ESEN\mailbridge")
-PCS = {"UBUIO_03_BO"}  # М6: вкладка только на 03; для проверки на другом ПК — TOLUBAY_MAIL=1
 LOCAL = Path(os.environ.get("USERPROFILE") or Path.home()) / "Documents" / "Почта ubuio"
 WAIT_MIN = 10  # М9: больше 10 мин без TOL — «TOL не отвечает»
 MAX_FILES = 20 * 1024 * 1024
@@ -28,7 +27,7 @@ _tol_seen: dict[str, Any] = {"value": None, "at": 0.0}
 
 
 def enabled() -> bool:
-    return os.environ.get("COMPUTERNAME", "").upper() in PCS or os.environ.get("TOLUBAY_MAIL") == "1"
+    return True  # М6: с 25.11.2026 — на всех ПК, где открыта программа (было только 03)
 
 
 def _read(path: Path) -> Any:

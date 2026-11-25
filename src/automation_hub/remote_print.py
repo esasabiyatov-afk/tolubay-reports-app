@@ -7,21 +7,23 @@ jobs\\<ПК>\\<id>\\job.json — печать готовых страниц (PNG
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 APP_DIR = Path(__file__).resolve().parents[2]
 BRIDGE = Path(os.environ.get("TOLUBAY_PRINTNET") or APP_DIR / "print-net")
-PCS = {"UBUIO_03_BO"}  # П9: вкладка только на 03; для проверки на другом ПК — TOLUBAY_PRINTNET_UI=1
 COMPUTER = os.environ.get("COMPUTERNAME", "").upper()
 DOCS = Path(os.environ.get("TOLUBAY_PRINTNET_DOCS") or Path(os.environ.get("USERPROFILE") or Path.home()) / "Documents")
 INBOX = DOCS / "Печать на другой ПК"
@@ -41,7 +43,7 @@ _devices: dict[str, Any] = {"at": 0.0, "data": {"printers": [], "scanners": []}}
 
 
 def enabled() -> bool:
-    return COMPUTER in PCS or os.environ.get("TOLUBAY_PRINTNET_UI") == "1"
+    return True  # П9: с 25.11.2026 — на всех ПК, где открыта программа (было только 03)
 
 
 def _log(message: str) -> None:
@@ -180,6 +182,8 @@ def worker() -> None:
     last_beat = last_clean = 0.0
     if enabled():  # ход своих заданий — отдельно: долгий скан здесь не должен его задерживать
         threading.Thread(target=_follow_loop, daemon=True).start()
+        threading.Thread(target=_printer_loop, daemon=True).start()
+        threading.Thread(target=_pick_loop, daemon=True).start()
     while True:
         try:
             if time.time() - last_beat > 60:
@@ -401,3 +405,141 @@ def open_inbox() -> dict[str, Any]:
 def drop_inbox(data: dict[str, Any]) -> dict[str, Any]:
     (INBOX / Path(str(data.get("file") or "")).name).unlink(missing_ok=True)
     return {"ok": True}
+
+
+# ---------- П11–П12: принтер «Печать на другой ПК» и окно выбора принтера ----------
+
+VPRINTER = "Печать на другой ПК"
+SPOOL = INBOX / ".принтер"
+PORT = SPOOL / "печать.xps"  # порт принтера — файл: Windows пишет сюда XPS без окна «Сохранить»
+_picks: "queue.Queue[Path]" = queue.Queue()
+
+
+class _Job1(ctypes.Structure):
+    _fields_ = [("JobId", wintypes.DWORD), ("pPrinterName", wintypes.LPWSTR), ("pMachineName", wintypes.LPWSTR),
+                ("pUserName", wintypes.LPWSTR), ("pDocument", wintypes.LPWSTR), ("pDatatype", wintypes.LPWSTR),
+                ("pStatus", wintypes.LPWSTR), ("Status", wintypes.DWORD), ("Priority", wintypes.DWORD),
+                ("Position", wintypes.DWORD), ("TotalPages", wintypes.DWORD), ("PagesPrinted", wintypes.DWORD),
+                ("Submitted", wintypes.WORD * 8)]
+
+
+def _spool_jobs(handle: Any) -> list[tuple[int, str, bool]]:
+    """Задания очереди своего принтера: (номер, имя документа, на паузе)."""
+    spool = ctypes.WinDLL("winspool.drv")
+    need, count = wintypes.DWORD(), wintypes.DWORD()
+    spool.EnumJobsW(handle, 0, 100, 1, None, 0, ctypes.byref(need), ctypes.byref(count))
+    if not need.value:
+        return []
+    buf = ctypes.create_string_buffer(need.value)
+    if not spool.EnumJobsW(handle, 0, 100, 1, buf, need, ctypes.byref(need), ctypes.byref(count)):
+        return []
+    jobs = ctypes.cast(buf, ctypes.POINTER(_Job1))
+    rows = [(jobs[i].Position, jobs[i].JobId, jobs[i].pDocument or "", bool(jobs[i].Status & 1)) for i in range(count.value)]
+    return [(job_id, doc, paused) for _, job_id, doc, paused in sorted(rows)]
+
+
+def _safe_name(doc: str) -> str:
+    for prefix in ("Microsoft Word - ", "Microsoft Excel - ", "Microsoft PowerPoint - "):
+        doc = doc.removeprefix(prefix)
+    if Path(doc).suffix.lower() in (".docx", ".doc", ".xlsx", ".xls", ".pdf", ".txt", ".rtf"):
+        doc = doc[: -len(Path(doc).suffix)]
+    doc = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in doc).strip(" .")
+    return doc[:80] or "Документ"
+
+
+def _take(doc: str) -> bool:
+    """Готовый XPS из порта — в очередь окна выбора; False — файл ещё пишется."""
+    try:
+        if PORT.stat().st_size == 0:
+            PORT.unlink()
+            return True
+        target = SPOOL / f"{datetime.now():%Y%m%d-%H%M%S} {_safe_name(doc)}.xps"
+        os.replace(PORT, target)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    _picks.put(target)
+    return True
+
+
+def _printer_loop() -> None:
+    """Ставит принтер «Печать на другой ПК» и забирает напечатанное в него. Порт — один файл, поэтому задания —
+    по одному: пока Windows пишет первое, следующие стоят на паузе (свои задания пользователь ставить на паузу может)."""
+    spool = ctypes.WinDLL("winspool.drv")
+    installed = 0.0
+    current: tuple[int, str] | None = None
+    handle = wintypes.HANDLE()
+    while True:
+        try:
+            if not handle.value:
+                if time.time() - installed < 600:
+                    time.sleep(5)
+                    continue
+                installed = time.time()
+                SPOOL.mkdir(parents=True, exist_ok=True)
+                for old in SPOOL.glob("*.xps"):  # остались с прошлого запуска — в окно выбора
+                    if old != PORT:
+                        _picks.put(old)
+                _log(f"принтер «{VPRINTER}»: {_ps('-Command', 'install', '-Out', str(PORT), timeout=120).get('state')}")
+                if not spool.OpenPrinterW(VPRINTER, ctypes.byref(handle), None):
+                    handle = wintypes.HANDLE()
+                    continue
+            jobs = _spool_jobs(handle)
+            ids = [j[0] for j in jobs]
+            if current and current[0] in ids:  # первое ещё пишется — остальные на паузу
+                for job_id, _doc, paused in jobs:
+                    if job_id != current[0] and not paused:
+                        spool.SetJobW(handle, job_id, 0, None, 1)
+            elif current:  # первое готово — забрать файл, потом пустить следующее
+                if _take(current[1]):
+                    current = None
+            elif PORT.exists() and _take("Документ"):  # успело напечататься между проверками
+                pass
+            elif jobs:
+                current = (jobs[0][0], jobs[0][1])
+                if jobs[0][2]:
+                    spool.SetJobW(handle, current[0], 0, None, 2)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"принтер «{VPRINTER}»: {exc}")
+            if handle.value:
+                spool.ClosePrinter(handle)
+            handle = wintypes.HANDLE()
+            time.sleep(30)
+        time.sleep(0.3)
+
+
+def _unique(folder: Path, name: str) -> Path:
+    path, n = folder / name, 2
+    while path.exists():
+        path = folder / f"{Path(name).stem} ({n}){Path(name).suffix}"
+        n += 1
+    return path
+
+
+def _pick_loop() -> None:
+    """Окно «куда печатать» на каждый документ по очереди; «Отмена» — документ ждёт на вкладке «Печать и скан»."""
+    last_file = SPOOL / "последний.json"
+    while True:
+        source = _picks.get()
+        try:
+            if not source.exists():
+                continue
+            title = source.stem.split(" ", 1)[-1]
+            pcs = [{"pc": p["pc"], "printers": p["printers"]} for p in _pcs() if p["alive"] and p["printers"]]
+            work = Path(tempfile.mkdtemp(prefix="tolubay-vybor-"))
+            try:
+                _write(work / "in.json", {"title": title, "pcs": pcs, "last": _read(last_file) or {}})
+                _ps("-Command", "pick", "-Device", str(work / "in.json"), "-Out", str(work / "out.json"), timeout=86400)
+                answer = _read(work / "out.json") or {}
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+            target = _unique(INBOX, f"{title}.xps")
+            os.replace(source, target)
+            if answer.get("action") == "print":
+                _write(last_file, {"pc": answer["pc"], "printer": answer["printer"]})
+                send_print({"file": target.name, "pc": answer["pc"], "printer": answer["printer"],
+                            "copies": answer.get("copies") or 1})
+            _log(f"«{title}»: {answer.get('action')} {answer.get('pc') or ''} {answer.get('printer') or ''}")
+        except Exception as exc:  # noqa: BLE001 — документ остаётся на вкладке
+            _log(f"окно выбора принтера: {exc}")
