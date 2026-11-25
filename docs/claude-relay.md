@@ -72,6 +72,11 @@
   ждёт, пока закроют обычный Chrome (без user-data-dir), пишет в User Data\Local State
   "hardware_acceleration_mode":{"enabled":false} (копия Local State.bak-gpu) и удаляет себя. До входа в Windows заново.
   Заказчик выключил сам в настройках (Chrome перезапущен 09:48, Local State enabled:false) — сторож убран, не нужен.
+  Чёрный экран остался (страница грузится, работает, потом чернеет) — вероятно, claude.ai не тянет Chrome 109 (последний
+  для Win 8.1). Заказчик «давай супермиум»: Supermium v150-r3 32-бит (github win32ss/supermium, nonsetup.zip 165 МБ —
+  в квоту Отчеты Правлению не влезает, перенос через временную R:\ALL\_supermium_tmp, потом удалена) распакован в
+  %LOCALAPPDATA%\Supermium\Supermium\chrome.exe на 03, без админа; ярлык «Claude Supermium» на рабочем столе:
+  --proxy-server=127.0.0.1:8080 --disable-gpu https://claude.ai/code. Свой профиль, обычный Chrome не тронут.
 - Окно чата: очередь заданий (pending.txt «id<TAB>текст», первое выполняется; «посмотреть/убрать» удаляет ещё не
   начатый ask.json); Ctrl+V — снимок из буфера (PNG в %LOCALAPPDATA%\TolubayClaude) или скопированные файлы во вложения;
   ответ пришёл, а окно не активно — мигает на панели задач (FlashWindowEx; звука на этих ПК нет); у файлов от Claude —
