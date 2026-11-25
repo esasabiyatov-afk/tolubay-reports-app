@@ -77,6 +77,10 @@
   в квоту Отчеты Правлению не влезает, перенос через временную R:\ALL\_supermium_tmp, потом удалена) распакован в
   %LOCALAPPDATA%\Supermium\Supermium\chrome.exe на 03, без админа; ярлык «Claude Supermium» на рабочем столе:
   --proxy-server=127.0.0.1:8080 --disable-gpu https://claude.ai/code. Свой профиль, обычный Chrome не тронут.
+  Kaspersky Endpoint Security (анализ поведения) на 03: «PDM:Trojan.Win32.Generic» на скрипт помощника
+  TolubayAgent\<число>.ps1 — тот, что скачал exe с R:, распаковал, запустил и делал ярлык через WScript.Shell; ярлык
+  Kaspersky откатил (удалил), Supermium и помощник целы. Вывод: через помощник exe не ставить и ярлыки WScript.Shell
+  не создавать — это делает сам заказчик (закрепить на панели задач).
 - Окно чата: очередь заданий (pending.txt «id<TAB>текст», первое выполняется; «посмотреть/убрать» удаляет ещё не
   начатый ask.json); Ctrl+V — снимок из буфера (PNG в %LOCALAPPDATA%\TolubayClaude) или скопированные файлы во вложения;
   ответ пришёл, а окно не активно — мигает на панели задач (FlashWindowEx; звука на этих ПК нет); у файлов от Claude —
