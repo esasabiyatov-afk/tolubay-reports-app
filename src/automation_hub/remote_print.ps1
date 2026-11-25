@@ -3,6 +3,9 @@ param([Parameter(Mandatory = $true)][string]$Command, [string]$Device = '', [int
       [int]$Bright = 0, [int]$Contrast = 0, [string]$Area = 'a4', [string]$Out = '')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+# ответ — одна строка JSON только из ASCII (\uXXXX): PowerShell 4 на Win 8.1 портит русский при выводе в программу
+function Say($data) { [regex]::Replace((ConvertTo-Json -Compress -Depth 4 $data), '[^\x00-\x7F]', { '\u{0:x4}' -f [int][char]$args[0].Value }) }
+trap { Say @{ error = $_.Exception.Message }; exit 1 }
 $virtual = 'OneNote|XPS|Fax|PDF|Факс'
 
 if ($Command -eq 'list') {
@@ -13,7 +16,7 @@ if ($Command -eq 'list') {
         $m = New-Object -ComObject WIA.DeviceManager
         foreach ($d in $m.DeviceInfos) { if ($d.Type -eq 1) { $scanners += @{ id = $d.DeviceID; name = ($d.Properties.Item('Name').Value -replace '^WIA ', '') } } }
     } catch {}
-    ConvertTo-Json -Compress -Depth 4 @{ printers = $printers; scanners = $scanners }
+    Say @{ printers = $printers; scanners = $scanners }
     exit
 }
 
@@ -42,7 +45,7 @@ if ($Command -eq 'scan') {
     $img = $ip.Apply($img)
     if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out }
     $img.SaveFile($Out)
-    ConvertTo-Json -Compress @{ file = $Out; width = $img.Width; height = $img.Height; dpi = $h.Value }
+    Say @{ file = $Out; width = $img.Width; height = $img.Height; dpi = $h.Value }
     exit
 }
 throw "неизвестная команда $Command"

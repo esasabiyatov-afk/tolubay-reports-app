@@ -77,10 +77,15 @@ def _ps(*args: str, timeout: int = 120) -> Any:
         done = _ps_run(args, timeout)
     except subprocess.TimeoutExpired:
         raise ValueError(f"устройство не ответило за {timeout // 60} мин (выключено или занято?)") from None
-    if done.returncode:
-        text = (done.stderr or done.stdout).strip()
+    lines = done.stdout.strip().splitlines()
+    try:
+        result = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        result = {}
+    if done.returncode or "error" in result:
+        text = result.get("error") or (done.stderr or done.stdout).strip()
         raise ValueError(text.splitlines()[0][:300] if text else f"код {done.returncode}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    return result
 
 
 def _ps_run(args: tuple[str, ...], timeout: int) -> subprocess.CompletedProcess[str]:
