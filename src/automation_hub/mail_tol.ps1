@@ -176,6 +176,8 @@ function Answer($id, $state, $extra) {
 }
 
 function Clean {
+    $log = Join-Path $Bridge 'TOL.log'
+    if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 1MB) { Move-Item -LiteralPath $log -Destination ($log + '.old') -Force }
     $old = (Get-Date).AddDays(-7)
     foreach ($sub in 'письма', 'запросы', 'ответы') {
         Get-ChildItem -LiteralPath (Join-Path $Bridge $sub) -ErrorAction SilentlyContinue |
