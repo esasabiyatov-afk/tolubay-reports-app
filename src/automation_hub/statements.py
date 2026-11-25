@@ -372,6 +372,14 @@ def _worker_main(argv: list[str]) -> None:
             image = Path(rest[1]) / f"page-{page.number + 1:03}.png"
             page.get_pixmap(dpi=300).save(str(image))
             result.append(str(image))
+    elif command == "images2pdf":  # «Печать и скан»: листы скана [{file, dpi}] → один PDF, лист — размером скана
+        out = fitz.open()
+        for item in json.loads(Path(rest[0]).read_text(encoding="utf-8")):
+            pix = fitz.Pixmap(item["file"])
+            page = out.new_page(width=pix.width * 72 / item["dpi"], height=pix.height * 72 / item["dpi"])
+            page.insert_image(page.rect, filename=item["file"])
+        out.save(rest[1], deflate=True)
+        result = len(out)
     else:
         raise SystemExit(f"неизвестная команда {command}")
     print(json.dumps(result, ensure_ascii=False))
