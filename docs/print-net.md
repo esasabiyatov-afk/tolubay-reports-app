@@ -33,4 +33,8 @@
 - Зависший сканер/принтер: PowerShell снимается через 3 мин (скан) / 15 мин (печать) → «ошибка».
 - Проверка на ОВО: `TOLUBAY_PRINTNET=<папка>`, `TOLUBAY_PRINTNET_UI=1`, `TOLUBAY_PRINTNET_SELF=1` (свой ПК в списке),
   `TOLUBAY_PRINTNET_DOCS=<вместо Документов>`.
+- Ответ `remote_print.ps1` — одна строка JSON только из ASCII (`\uXXXX`), ошибка — `{"error": …}`: PowerShell 4 на Win 8.1
+  портил русские названия принтеров («копия 1») при выводе в программу.
+- Проверено 25.11 с 03: скан с TOL-GO-RKO-1 (150 dpi, серый) → пачка → PDF открылся на 03; пробная страница XPS →
+  «напечатано» на HP LaserJet 1018 (копия 1) у UBUIO_OPO_04. На связи были GO-OKA, OU-RBO, TOL-GO-RKO-1, UBUIO_OPO_04.
 - 25.11: сканер ОВО (Canon MF4400) по WIA не ответил (выключен?); на TOL-GO-RKO-1 Canon MF4320 — 3 с на лист 150 dpi.
