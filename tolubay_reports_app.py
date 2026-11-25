@@ -1417,7 +1417,101 @@ def inn_state(path_text: str, sheet: str = "") -> dict[str, Any]:
     cols = inn_check.columns(rows)
     best = max(cols, key=lambda c: c["inn"], default=None)  # столбец, где больше всего ИНН, — выбран сразу
     return {"file": str(path), "name": path.name, "sheets": names, "sheet": name, "rows": len(rows), "columns": cols,
-            "col": best["index"] if best and best["inn"] else None}
+            "col": best["index"] if best and best["inn"] else None, "fill": inn_check.guess_fill_columns(cols)}
+
+
+def _inn_day(text: Any, what: str) -> date:
+    text = str(text or "").strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f"Укажите дату «{what}» периода")
+
+
+def inn_fill(service: "ReportService", data: dict[str, Any]) -> dict[str, Any]:
+    """«Заполнить ответ» (заказчик 25.11.2026): по каждому ИНН — есть ли у клиента счёт нужных групп, существовавший в
+    периоде; в КОПИЮ файла вписываем да/нет, номер, даты открытия и закрытия, банк — только в выбранные столбцы.
+    Вход — отдельная учётка АБС (счета филиалов видны не всем); логин и пароль нигде не сохраняются. Только чтение."""
+    from automation_hub import inn_check
+
+    path, sheet, col = Path(str(data.get("file", ""))), str(data.get("sheet", "")), int(data.get("col", -1))
+    if not path.is_file():
+        raise ValueError("Файл не найден — выберите его кнопкой «Выбрать файл»")
+    if path.suffix.lower() != ".xlsx":
+        raise ValueError("Заполнять можно только .xlsx — сохраните список в Excel как «Книга Excel (.xlsx)»")
+    if col < 0:
+        raise ValueError("Выберите столбец с ИНН")
+    start, end = _inn_day(data.get("from"), "с"), _inn_day(data.get("to"), "по")
+    if start > end:
+        raise ValueError("Начало периода позже конца")
+    groups = inn_check.parse_groups(str(data.get("groups", "")))
+    raw = data.get("cols") or {}
+    cols = {k: (int(raw[k]) if str(raw.get(k, "")).strip() not in ("", "-1") else None) for k in inn_check.FILL_COLUMNS}
+    if cols["yes"] is None:
+        raise ValueError("Выберите столбец, куда писать «да / нет»")
+    chosen = [c for c in cols.values() if c is not None]
+    if col in chosen or len(chosen) != len(set(chosen)):
+        raise ValueError("Столбцы для записи должны быть разными и не столбцом с ИНН")
+    bank = " ".join(str(data.get("bank", "")).split())
+    if cols["bank"] is not None and not bank:
+        raise ValueError("Впишите наименование банка (или выберите «не заполнять»)")
+    names, name, rows = inn_check.read_sheets(path, sheet)
+    if sheet and name != sheet:
+        raise ValueError(f"В книге нет листа «{sheet}» — выберите файл ещё раз")
+    cells = [r[col] if col < len(r) else None for r in rows][1 if inn_check.has_header(rows, col) else 0:]
+    inns = list(dict.fromkeys(i for i in map(inn_check.norm_inn, cells) if i))
+    if not inns:
+        raise ValueError("В выбранном столбце нет ИНН (14 цифр) — выберите другой столбец")
+    target = inn_check.result_path(path, APP_DIR / "ready-reports", suffix=inn_check.FILL_SUFFIX)
+    login, password = str(data.get("login", "")), str(data.get("password", ""))
+    if not login.strip() or not password:
+        raise ValueError("Введите логин и пароль учётки АБС, у которой есть доступ к филиалам")
+    try:
+        personal = service._personal_client(login, password)  # noqa: SLF001 — тот же вход, что у «Провести»
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("ничего не проведено", "ничего не заполнено")) from exc
+
+    def day(text: str) -> date | None:
+        return datetime.strptime(text, "%d.%m.%Y").date() if text else None
+
+    def accounts(client: TolubayClient, c: Any) -> list[dict[str, Any]]:
+        out = [{"account": a.account_no, "currency": str(a.currency_id or ""), "opened": service._abs_date(a.data.get("OpenDate")),
+                "closed": service._abs_date(a.data.get("CloseDate"))} for a in client.get_accounts(c.customer_id, include_closed=True)]
+        out += service._array_accounts(client, c, {(x["account"], x["currency"]) for x in out})  # noqa: SLF001 — счета филиалов
+        # балансовая группа — 4–8 знаки номера: 116 20002 00039156 → 20002 (у счетов карточки группы нет)
+        return [{"account": x["account"], "group": x["account"][3:8], "opened": day(x["opened"]), "closed": day(x["closed"])}
+                for x in out if x["account"]]
+
+    def task(inn: str) -> Any:
+        def run(client: TolubayClient) -> list[dict[str, Any]] | None:
+            for attempt in range(2):
+                try:
+                    found = inn_check.match(inn, client.search_customers({"SearchIdentificationNo": inn}, page_size=20))
+                    return inn_check.merge_accounts([a for c in found for a in accounts(client, c)
+                                                     if inn_check.fits(a, start, end, groups)])
+                except (ProtocolError, OSError):  # сбой по одному ИНН не роняет всю проверку — строку не трогаем
+                    if attempt:
+                        return None
+            return None
+        return run
+
+    t0 = time.time()
+    try:
+        answers = dict(zip(inns, personal.parallel([task(i) for i in inns], sessions=INN_SESSIONS)))
+    except AuthenticationError as exc:
+        raise ValueError("Вход в АБС оборвался — заполните ещё раз") from exc
+    counts = inn_check.fill_copy(path, target, name, rows, col, answers, cols, bank)
+    failed = [i for i, a in answers.items() if a is None]
+    secs = round(time.time() - t0)
+    print(f"[Поиск по ИНН — заполнить] {path.name} / {name}: {len(inns)} ИНН, да {counts['yes']}, ошибок {len(failed)}, "
+          f"{secs} с", flush=True)
+    listed = [{"inn": i, "accounts": [{"account": x["account"], "opened": f"{x['opened']:%d.%m.%Y}",
+                                       "closed": f"{x['closed']:%d.%m.%Y}" if x["closed"] else ""} for x in a]}
+              for i, a in answers.items() if a]
+    return {"file": str(target), "name": target.name, "sheet": name, "total": len(inns), "yes": counts["yes"],
+            "no": counts["no"], "failed": failed, "secs": secs, "list": listed}
 
 
 def inn_run(service: "ReportService", path_text: str, sheet: str, col: int) -> dict[str, Any]:
@@ -1467,7 +1561,7 @@ def inn_open(path_text: str) -> dict[str, Any]:
     from automation_hub import inn_check
 
     path = Path(path_text)
-    if not path.name.endswith(inn_check.SUFFIX) or not path.is_file():  # открываем только свой итог
+    if not path.name.endswith((inn_check.SUFFIX, inn_check.FILL_SUFFIX)) or not path.is_file():  # открываем только свой итог
         raise ValueError("Файл итога не найден — проверьте список ещё раз")
     os.startfile(path)  # noqa: S606
     return {"ok": True}
@@ -3716,6 +3810,12 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <div class="note">Список в Excel (.xlsx, .xls): выберите файл и столбец с ИНН. Каждый ИНН ищется в АБС (поиск клиента, только чтение), 6000 ИНН — около 1,5 минуты. Итог — новый файл рядом со списком: все строки как были, справа «Клиент в АБС» (Есть/Нет), код и наименование; найденные строки зелёные.</div>
 <div class="row" style="margin-top:6px"><button onclick="inPick()">Выбрать файл…</button><b id="in_name"></b><label id="in_sheet_l" class="hidden">Лист<select id="in_sheet" onchange="inSheet()"></select></label></div>
 <div class="row" style="margin-top:6px"><label>Столбец с ИНН<select id="in_col" style="min-width:420px"></select></label><button id="in_go" onclick="inRun()" style="padding:8px 18px;font-size:14px" disabled><b>Проверить в АБС</b></button><span id="in_info" class="note"></span></div>
+<details id="in_fill_d" style="margin-top:8px"><summary><b>Заполнить ответ в копии этого файла</b> (период, балансовые группы, отдельная учётка АБС)</summary>
+<div class="note">Счёт считается, если его группа из списка, открыт не позже «по» и не закрыт или закрыт не раньше «с». Копия — тот же файл: строки и столбцы не добавляются, вписывается только в выбранные столбцы.</div>
+<div class="row" style="margin-top:6px"><label>Период с<input type="date" id="in_from"></label><label>по<input type="date" id="in_to"></label><label>Балансовые группы<input id="in_groups" style="min-width:260px" placeholder="20212, 20216 (пусто — все 20…)"></label></div>
+<div class="row" style="margin-top:6px"><label>«да / нет»<select id="in_c_yes" style="max-width:230px"></select></label><label>Номер счёта<select id="in_c_account" style="max-width:230px"></select></label><label>Дата открытия<select id="in_c_opened" style="max-width:230px"></select></label><label>Дата закрытия<select id="in_c_closed" style="max-width:230px"></select></label></div>
+<div class="row" style="margin-top:6px"><label>Наименование банка<select id="in_c_bank" style="max-width:230px"></select></label><label>Банк (вписать)<input id="in_bank" style="min-width:260px"></label></div>
+<div class="row" style="margin-top:6px"><label>Логин АБС (с доступом к филиалам)<input id="in_login" autocomplete="off"></label><label>Пароль<input id="in_pass" type="password" autocomplete="new-password"></label><button id="in_fill_go" onclick="inFill()" style="padding:8px 18px;font-size:14px" disabled><b>Заполнить</b></button></div></details>
 <div id="in_result"></div></section></div>
 <div id="tab_pssi" class="hidden"><section class="run"><h2>Запросы ПССИ</h2>
 <div class="row"><label style="flex:1" title="Папка в ...\Запросы\ПССИ. «НОВЫЙ» — лежит в R:\ALL, ещё не в архиве; «✓» — ответ уже лежит">Партия писем<select id="pq_batch" onchange="pqParse(this.value)"></select></label><button type="button" id="pq_arch" class="hidden" onclick="pqArchive()" title="Скопировать папку партии из R:\ALL в ...\Запросы\ПССИ\год (в ALL остаётся)"><b>Перенести в архив</b></button><button type="button" onclick="pqOpenAns()">Открыть ответ</button></div>
@@ -4083,7 +4183,10 @@ function inInfo(t,c){let e=document.getElementById('in_info');e.className=c||'no
 function inShow(x){INN=x;document.getElementById('in_name').textContent=x.name+' — строк: '+x.rows;document.getElementById('in_result').innerHTML='';
 let s=document.getElementById('in_sheet');s.innerHTML=x.sheets.map(n=>'<option>'+nfEsc(n)+'</option>').join('');s.value=x.sheet;document.getElementById('in_sheet_l').classList.toggle('hidden',x.sheets.length<2);
 let c=document.getElementById('in_col');c.innerHTML=x.columns.map(k=>'<option value="'+k.index+'">'+k.letter+(k.title?' — '+nfEsc(k.title):'')+(k.sample?' (напр. '+nfEsc(k.sample)+')':'')+' · ИНН: '+k.inn+'</option>').join('');if(x.col!=null)c.value=x.col;
-document.getElementById('in_go').disabled=!x.columns.length;inInfo(x.col!=null?'Столбец с ИНН выбран сам — проверьте':'Столбец с ИНН не найден — выберите сами',x.col!=null?'note':'error')}
+let o='<option value="-1">— не заполнять —</option>'+x.columns.map(k=>'<option value="'+k.index+'">'+k.letter+(k.title?' — '+nfEsc(k.title.slice(0,40)):'')+'</option>').join('');
+['yes','account','opened','closed','bank'].forEach(n=>{let e=document.getElementById('in_c_'+n);e.innerHTML=o;e.value=x.fill&&x.fill[n]!=null?x.fill[n]:-1});
+['from','to','groups','bank','login'].forEach(n=>{let e=document.getElementById('in_'+n);if(!e.value)e.value=ovoLS('in_'+n)});
+document.getElementById('in_go').disabled=document.getElementById('in_fill_go').disabled=!x.columns.length;inInfo(x.col!=null?'Столбец с ИНН выбран сам — проверьте':'Столбец с ИНН не найден — выберите сами',x.col!=null?'note':'error')}
 async function inPick(){try{let x=await api('/api/inn-pick',{file:INN.file||''});if(!x.cancel)inShow(x)}catch(e){inInfo(e.message,'error')}}
 async function inSheet(){let go=document.getElementById('in_go');go.disabled=true;inInfo('Читаю лист «'+v('in_sheet')+'»…');try{inShow(await api('/api/inn-state',{file:INN.file,sheet:v('in_sheet')}))}catch(e){inInfo(e.message,'error')}}
 async function inRun(){if(INN.sheets&&v('in_sheet')!==INN.sheet){await inSheet();if(v('in_sheet')!==INN.sheet)return}
@@ -4095,6 +4198,17 @@ if(x.failed.length)h+='<p class="error">АБС не ответила по '+x.fa
 h+='<div class="row"><span>Итог: <b>'+nfEsc(x.name)+'</b></span><button onclick="inOpen()"><b>Открыть в Excel</b></button><span class="note">'+nfEsc(x.file)+'</span></div>';INN.result=x.file;
 if(x.list.length)h+='<h2 style="margin-top:8px">Есть в АБС ('+x.found+')</h2><div style="max-height:55vh;overflow:auto"><table class="tp pm-t"><tr><th>ИНН</th><th>Код</th><th>ФИО / наименование в АБС</th><th>Документ / ИНН в АБС</th></tr>'+x.list.map(c=>'<tr><td>'+c.inn+'</td><td>'+c.code+'</td><td>'+nfEsc(c.name)+'</td><td>'+nfEsc(c.doc)+'</td></tr>').join('')+'</table></div>';
 r.innerHTML=h}catch(e){clearInterval(t);inInfo(e.message,'error')}go.disabled=false}
+async function inFill(){if(INN.sheets&&v('in_sheet')!==INN.sheet){await inSheet();if(v('in_sheet')!==INN.sheet)return}
+let col=+v('in_col'),k=(INN.columns||[]).find(c=>c.index===col),total=k?k.inn:0,go=document.getElementById('in_fill_go'),r=document.getElementById('in_result');
+['from','to','groups','bank','login'].forEach(n=>ovoLS('in_'+n,v('in_'+n)));let cols={};['yes','account','opened','closed','bank'].forEach(n=>cols[n]=+v('in_c_'+n));
+r.innerHTML='';go.disabled=document.getElementById('in_go').disabled=true;inInfo('Вхожу в АБС и заполняю…');
+let t=setInterval(async()=>{try{let p=await (await fetch('/api/progress',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json(),j=(p.jobs||[]).find(j=>j.route==='/api/inn-fill');if(j)inInfo('Проверяю счета в АБС: '+Math.min(j.done,total)+' из '+total+' ИНН, '+Math.round(j.elapsed)+' с')}catch(e){}},1000);
+try{let x=await api('/api/inn-fill',{file:INN.file,sheet:INN.sheet,col:col,from:v('in_from'),to:v('in_to'),groups:v('in_groups'),cols:cols,bank:v('in_bank'),login:v('in_login'),password:document.getElementById('in_pass').value});clearInterval(t);
+inInfo('Готово за '+x.secs+' с','ok');let h='<p>Лист «'+nfEsc(x.sheet)+'»: ИНН <b>'+x.total+'</b>, «да» — <b class="ok">'+x.yes+'</b> строк, «нет» — <b>'+x.no+'</b></p>';
+if(x.failed.length)h+='<p class="error">АБС не ответила по '+x.failed.length+' ИНН — эти строки не заполнены, нажмите «Заполнить» ещё раз: '+nfEsc(x.failed.slice(0,10).join(', '))+(x.failed.length>10?'…':'')+'</p>';
+h+='<div class="row"><span>Копия: <b>'+nfEsc(x.name)+'</b></span><button onclick="inOpen()"><b>Открыть в Excel</b></button><span class="note">'+nfEsc(x.file)+'</span></div>';INN.result=x.file;
+if(x.list.length)h+='<h2 style="margin-top:8px">«да» ('+x.list.length+' ИНН)</h2><div style="max-height:55vh;overflow:auto"><table class="tp pm-t"><tr><th>ИНН</th><th>Счёт</th><th>Открыт</th><th>Закрыт</th></tr>'+x.list.map(c=>c.accounts.map((a,i)=>'<tr><td>'+(i?'':c.inn)+'</td><td>'+a.account+'</td><td>'+a.opened+'</td><td>'+a.closed+'</td></tr>').join('')).join('')+'</table></div>';
+r.innerHTML=h}catch(e){clearInterval(t);inInfo(e.message,'error')}go.disabled=document.getElementById('in_go').disabled=false}
 let OVO={};
 function ovoInfo(t,c){let e=document.getElementById('ovo_info');e.className='note'+(c?' '+c:'');e.textContent=t}
 function ovoLS(k,v){try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v)}catch(e){return ''}}
@@ -4556,6 +4670,8 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = inn_state(str(data.get("file", "")), str(data.get("sheet", "")))
                 elif path == "/api/inn-run":
                     payload = inn_run(service, str(data.get("file", "")), str(data.get("sheet", "")), int(data.get("col", -1)))
+                elif path == "/api/inn-fill":  # заполнить ответ в копии файла — под отдельной учёткой АБС
+                    payload = inn_fill(service, data)
                 elif path == "/api/inn-open":
                     payload = inn_open(str(data.get("file", "")))
                 elif path == "/api/ovo-state":  # «ОВО»: настройки и папка «Загрузки» этого ПК

@@ -91,10 +91,10 @@ def match(inn: str, customers: list[Any]) -> list[Any]:
     return [c for c in customers if inn in re.findall(r"\d{12,}", c.identity)]
 
 
-def result_path(source: Path, fallback: Path, sheet: str = "") -> Path:
+def result_path(source: Path, fallback: Path, sheet: str = "", suffix: str = SUFFIX) -> Path:
     """Итог — рядом со списком; папка только для чтения — в папку отчётов приложения. Листов несколько — у каждого свой итог."""
     sheet = re.sub(r'[\\/:*?"<>|]', "_", sheet).strip()
-    name = source.stem + (f" - {sheet}" if sheet else "") + SUFFIX
+    name = source.stem + (f" - {sheet}" if sheet else "") + suffix
     for folder in (source.parent, fallback):
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -105,6 +105,86 @@ def result_path(source: Path, fallback: Path, sheet: str = "") -> Path:
         except OSError:
             continue
     raise OSError("Некуда сохранить итог: папка списка и папка отчётов недоступны для записи")
+
+
+# ---- «Заполнить ответ» (заказчик 25.11.2026): копия того же файла, вписываем только в выбранные столбцы ----
+FILL_SUFFIX = " - заполнено.xlsx"
+FILL_COLUMNS = {  # что куда пишем → по какому заголовку столбец выбирается сам (моё)
+    "yes": ("наличие",), "account": ("номер сч",), "opened": ("дата откр",), "closed": ("дата закр",), "bank": ("банк",)}
+
+
+def guess_fill_columns(cols: list[dict[str, Any]]) -> dict[str, int | None]:
+    out: dict[str, int | None] = {}
+    for key, words in FILL_COLUMNS.items():
+        out[key] = next((c["index"] for c in cols if any(w in c["title"].lower() for w in words)), None)
+    return out
+
+
+def parse_groups(text: str) -> list[str]:
+    """«20212, 20216; 202» → ['20212', '20216', '202'] (группа или её начало). Пусто — любые счета клиента (20…)."""
+    groups = [g for g in re.split(r"[\s,;]+", text.strip()) if g]
+    bad = [g for g in groups if not g.isdigit() or len(g) > 5]
+    if bad:
+        raise ValueError("Балансовые группы — цифры (до 5), через запятую: " + ", ".join(bad))
+    return groups or ["20"]
+
+
+def fits(account: dict[str, Any], start: Any, end: Any, groups: list[str]) -> bool:
+    """Счёт подходит: его группа из списка ∧ открыт ≤ «по» ∧ (не закрыт ∨ закрыт ≥ «с»)."""
+    return (any(account["group"].startswith(g) for g in groups) and account["opened"] is not None
+            and account["opened"] <= end and (account["closed"] is None or account["closed"] >= start))
+
+
+def merge_accounts(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Один номер в нескольких валютах — один счёт: открыт — самой ранней датой, закрыт — поздней (открыт хоть в одной —
+    не закрыт) (моё)."""
+    out: dict[str, dict[str, Any]] = {}
+    for a in accounts:
+        m = out.setdefault(a["account"], {"account": a["account"], "opened": a["opened"], "closed": a["closed"]})
+        m["opened"] = min(m["opened"], a["opened"])
+        m["closed"] = None if m["closed"] is None or a["closed"] is None else max(m["closed"], a["closed"])
+    return sorted(out.values(), key=lambda a: (a["opened"], a["account"]))
+
+
+def fill_copy(source: Path, target: Path, sheet: str, rows: list[list[Any]], col: int, answers: dict[str, Any],
+              cols: dict[str, int | None], bank: str) -> dict[str, int]:
+    """Копия книги (все листы как были; уже есть копия — дописываем в неё, чтобы ЮР и ИП были в одном файле). На листе
+    в строках с ИНН вписываем только в выбранные столбцы: да/нет, номер, даты, банк. Строк и столбцов не добавляем."""
+    wb = openpyxl.load_workbook(target if target.is_file() else source)
+    ws = wb[sheet]
+    first = 1 if has_header(rows, col) else 0
+    yes = no = 0
+    for i in range(first, len(rows)):
+        inn = norm_inn(rows[i][col] if col < len(rows[i]) else None)
+        if not inn or answers.get(inn) is None:  # не ИНН / АБС не ответила — строку не трогаем
+            continue
+        accs = answers[inn]
+        values = {"yes": "да" if accs else "нет", "bank": bank or None,
+                  "account": "; ".join(a["account"] for a in accs) or None}
+        for key in ("opened", "closed"):
+            dates = [a[key] for a in accs]
+            if len(dates) == 1:
+                values[key] = dates[0]
+            else:
+                values[key] = "; ".join(d.strftime("%d.%m.%Y") if d else "—" for d in dates) or None
+        yes, no = yes + bool(accs), no + (not accs)
+        for key, c in cols.items():
+            if c is None or (key == "bank" and not bank):
+                continue
+            cell = ws.cell(row=i + 1, column=c + 1)
+            cell.value = values[key]
+            if hasattr(values[key], "year"):
+                cell.number_format = "DD.MM.YYYY"
+            elif key == "account":
+                cell.number_format = "@"
+    tmp = target.with_name(target.name + ".tmp")
+    wb.save(tmp)
+    try:
+        tmp.replace(target)
+    except PermissionError as exc:
+        tmp.unlink(missing_ok=True)
+        raise PermissionError(f"Файл «{target.name}» открыт в Excel — закройте его и заполните ещё раз") from exc
+    return {"yes": yes, "no": no}
 
 
 def write_result(target: Path, sheet: str, rows: list[list[Any]], col: int, found: dict[str, list[Any]]) -> None:
