@@ -28,7 +28,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, commissions, excel_run, gsfr, mail_bridge, payments, payments_book, progress, pssi, remote_print  # noqa: E402
+from automation_hub import branch_topup, commissions, excel_run, gsfr, mail_bridge, outlook_cert, payments, payments_book, progress, pssi, remote_print  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -397,7 +397,8 @@ def nbkr_task_xml(pythonw: Path, args: str) -> str:
 
 
 def nbkr_ensure_autostart() -> bool:
-    """ПК подписи: ярлык в автозагрузке Windows (по просьбе заказчика 10.10.2026). С 19.10.2026 ярлык не START.bat
+    """Ярлык в автозагрузке Windows: был у ПК подписи (10.10.2026), с 25.11.2026 — на всех ПК (заказчик: «пусть
+    Толубай отчёты будут у всех в автостарте»), вызывает main(). С 19.10.2026 ярлык не START.bat
     (тот при входе не находил R: — сеть ещё не поднялась — и молча не запускался, OU-RBO заводили руками), а
     autostart.bat в папке этого ПК: до 60 мин ждёт сервер по пути \\\\сервер\\... (пишет autostart.log), потом
     запускает приложение без страницы. (Скрытый PowerShell с закодированной командой антивирус не пускает.)
@@ -444,9 +445,17 @@ def nbkr_ensure_autostart() -> bool:
         NBKR_AUTOSTART_MARK.parent.mkdir(parents=True, exist_ok=True)
         NBKR_AUTOSTART_MARK.write_text(f"{datetime.now():%d.%m.%Y %H:%M:%S} {app} task={task_ok}", encoding="utf-8")
     err = "" if task_ok else " — " + (task.stdout + task.stderr).decode(f"cp{oem}", "replace").strip()
-    print(f"[Нацбанк] {COMPUTER}: автозагрузка — {'ярлык записан' if link.exists() else 'ярлык НЕ записан'} {link}; "
+    print(f"[автозагрузка] {COMPUTER}: {'ярлык записан' if link.exists() else 'ярлык НЕ записан'} {link}; "
           f"задание планировщика {'записано' if task_ok else 'НЕ записано' + err}", flush=True)
     return link.exists()
+
+
+def ensure_autostart_later() -> None:
+    time.sleep(60)  # сначала — запуск и вход в АБС
+    try:
+        nbkr_ensure_autostart()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[автозагрузка] {COMPUTER}: {exc}", flush=True)
 
 
 def app_version() -> float:
@@ -4495,7 +4504,7 @@ class Presence:
         self.lock = threading.Lock()
         self.deadline = 0.0  # 0 — страница ещё не открывалась, не закрываем
         self.busy = 0  # запросы в работе (формирование отчёта, выбор папки) — не прерываем
-        self.keep_alive = False  # ПК подписи: принимает задания Нацбанка — не закрываемся со страницей
+        self.keep_alive = False  # основное приложение (с 25.11.2026, А2) и ПК подписи — не закрываемся со страницей
         self.version = app_version()  # с какой версией запущены (сравнивает auto_update, видит страница)
         self.last_ping = 0.0  # когда страница последний раз отозвалась (MnAuto: открыта ли она)
 
@@ -5021,8 +5030,14 @@ def main() -> None:
     if os.name == "nt":  # окно «Мастер активации Microsoft Office» — закрываем сами
         threading.Thread(target=excel_run.watch_activation, args=(lambda m: print(f"{datetime.now():%d.%m.%Y %H:%M:%S} {m} {COMPUTER}"),),
                          daemon=True).start()
+    if os.name == "nt" and COMPUTER.upper() in outlook_cert.PCS:  # окно сертификата Outlook — «Да» сами (25.11.2026)
+        threading.Thread(target=outlook_cert.watch, args=(lambda m: print(f"{datetime.now():%d.%m.%Y %H:%M:%S} {m} {COMPUTER}", flush=True),),
+                         daemon=True).start()
     if not args.nb_forms_only:  # «После перехода дня» — только у основного приложения (у «Форм Нацбанка» свой порт)
         MN_AUTO.enabled = True
+        # А1, А2 (25.11.2026): у всех в автозагрузке и работает без страницы — печать/скан/почта для других ПК
+        presence.keep_alive = True
+        threading.Thread(target=ensure_autostart_later, daemon=True).start()
         threading.Thread(target=MN_AUTO.worker, args=(service, presence, url), daemon=True).start()
         threading.Thread(target=remote_print.worker, daemon=True).start()  # «Печать и скан»: принтеры этого ПК — для 03
     print(f"Откройте {url}; для остановки нажмите Ctrl+C")
