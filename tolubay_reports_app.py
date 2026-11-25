@@ -4,6 +4,7 @@ import argparse
 import base64
 import faulthandler
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -27,7 +28,7 @@ SOURCE_DIR = SCRIPT_DIR / "src"
 if SOURCE_DIR.is_dir() and str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from automation_hub import branch_topup, commissions, excel_run, gsfr, payments, payments_book, progress, pssi  # noqa: E402
+from automation_hub import branch_topup, commissions, excel_run, gsfr, mail_bridge, payments, payments_book, progress, pssi  # noqa: E402
 from automation_hub.memorial_order_xls import process_memorial_order_xls  # noqa: E402
 from automation_hub.passive_run import print_passive, run_passive  # noqa: E402
 from automation_hub.passive_settings import load_settings, resolve_paths, save_settings  # noqa: E402
@@ -3783,7 +3784,12 @@ input,select,textarea{border:1px solid #cfd6e0;border-radius:5px;background:#fff
 <details><summary>Подключение (вход идёт сам из .env; открыть для ручного входа)</summary><div class="grid"><label>Логин<input id="login"></label><label>Пароль<input id="password" type="password"></label></div>
 <label>Папка для скачанных отчётов<input id="output" value="ready-reports"></label><button onclick="connect()">Подключиться</button></details></div>
 <div class="tabs"><button id="tabbtn_main" onclick="showTab('main')"><b>Главное</b></button><button id="tabbtn_memorial" class="on" onclick="showTab('memorial')">Мемориальный ордер</button><button id="tabbtn_passive" onclick="showTab('passive')">Пассив</button><button id="tabbtn_statements" onclick="showTab('statements')">Выписки</button><button id="tabbtn_topup" onclick="showTab('topup')">Пополнение филиалов</button><button id="tabbtn_nbkr" onclick="showTab('nbkr')">Нацбанк</button><button id="tabbtn_nbforms" onclick="showTab('nbforms')">Формы Нацбанка</button><button id="tabbtn_accstmt" onclick="showTab('accstmt')">Выписка в ALL</button><button id="tabbtn_tcheck" onclick="showTab('tcheck')">Сверка казначейства</button><button id="tabbtn_payments" onclick="showTab('payments')">Проплаты</button><button id="tabbtn_gross" onclick="showTab('gross')">Гросс/исходящие</button><button id="tabbtn_komis" onclick="showTab('komis')">Комиссии</button><button id="tabbtn_daydocs" onclick="showTab('daydocs')">Документы дня</button>
-<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button><button id="tabbtn_inn" onclick="showTab('inn')">Поиск по ИНН</button><button id="tabbtn_ovo" onclick="showTab('ovo')">ОВО</button><button id="tabbtn_fc" onclick="showTab('fc')">Прогноз</button></div>
+<button id="tabbtn_gsfr" onclick="showTab('gsfr')">Запросы ГСФР</button><button id="tabbtn_pssi" onclick="showTab('pssi')">Запросы ПССИ</button><button id="tabbtn_inn" onclick="showTab('inn')">Поиск по ИНН</button><button id="tabbtn_ovo" onclick="showTab('ovo')">ОВО</button><button id="tabbtn_fc" onclick="showTab('fc')">Прогноз</button><button id="tabbtn_mail" class="hidden" onclick="showTab('mail')">Почта</button></div>
+<div id="tab_mail" class="hidden"><section class="run"><h2>Почта ubuio@ <span class="note" style="font-weight:normal">через Outlook на TOL-GO-RKO-1</span></h2>
+<div class="row"><button id="ml_f_inbox" onclick="mlFolder('inbox')">Входящие</button><button id="ml_f_sent" onclick="mlFolder('sent')">Отправленные</button><input id="ml_q" placeholder="поиск: от кого, тема" oninput="mlDraw()" style="min-width:240px"><button onclick="mlCompose()"><b>Написать</b></button><span id="ml_info" class="note"></span></div>
+<div id="ml_out"></div>
+<div style="display:flex;gap:10px;align-items:flex-start"><div id="ml_list" style="flex:1 1 45%;max-height:72vh;overflow:auto"></div><div id="ml_view" style="flex:1 1 55%;min-width:0"></div></div>
+</section></div>
 <div id="tab_fc" class="hidden"><section class="run"><h2>Прогноз депозитов</h2>
 <div class="row"><label>Дата<input type="date" id="fc_date"></label>
 <button id="fc_go" onclick="fcRun(true)" style="padding:8px 18px;font-size:14px"><b>Создать</b></button><span id="fc_btns" class="hidden"><button onclick="fcOpen()">Открыть в Excel</button></span><span id="fc_info" class="note"></span></div>
@@ -4226,6 +4232,25 @@ async function ovoRun(overwrite,download){let b=document.getElementById('ovo_go'
 if(!x.checks.length)ovoInfo('Нет «Роб Старк» за этот день — не сверено, не печатаю','error');else if(!x.ok)ovoInfo('Не сходится с «Роб Старк» — не печатаю','error');else if(x.printed)ovoInfo('Сошлось — отправлено на печать: '+v('ovo_printer'),'ok');else ovoInfo('Сошлось, но не напечаталось: '+x.print_error,'error')}catch(e){ovoInfo(e.message,'error')}b.disabled=b2.disabled=false}
 let FC={};
 function fcInfo(t,c){let e=document.getElementById('fc_info');e.className='note'+(c?' '+c:'');e.textContent=t}
+/* «Почта» (docs/mail.md): список с TOL, письмо — по «Открыть», отправка — заданием для Outlook на TOL */
+let ML={folder:'inbox',data:null,timer:0,cur:null,wait:0};
+async function mlCheck(){try{let x=await api('/api/mail-state',{light:true});if(x.enabled)document.getElementById('tabbtn_mail').classList.remove('hidden')}catch(e){}}
+function mlInit(){mlLoad();clearInterval(ML.timer);ML.timer=setInterval(()=>{if(!document.getElementById('tab_mail').classList.contains('hidden'))mlLoad()},30000)}
+function mlInfo(t,c){let e=document.getElementById('ml_info');e.className='note '+(c||'');e.textContent=t||''}
+async function mlLoad(){try{ML.data=await api('/api/mail-state',{});let t=ML.data.tol||{};mlInfo(t.problem||('TOL на связи'+(t.outbox?', в Исходящих Outlook: '+t.outbox:'')),t.problem?'error':'ok');mlDraw();mlOut()}catch(e){mlInfo(e.message,'error')}}
+function mlFolder(f){ML.folder=f;mlDraw()}
+function mlD(s){return s?s.slice(8,10)+'.'+s.slice(5,7)+' '+s.slice(11,16):''}
+function mlDraw(){if(!ML.data)return;for(const f of ['inbox','sent'])document.getElementById('ml_f_'+f).classList.toggle('on',ML.folder===f);let sent=ML.folder==='sent',q=v('ml_q').toLowerCase(),rows=(ML.data[ML.folder]||[]).filter(r=>!q||(r.from+' '+r.email+' '+r.to+' '+r.subject).toLowerCase().includes(q));let h='<table class="tp pm-t" style="width:100%"><tr><th>Дата</th><th>'+(sent?'Кому':'От кого')+'</th><th>Тема</th><th>📎</th></tr>';for(const r of rows.slice(0,300)){let who=sent?r.to:(r.from||r.email);h+='<tr style="cursor:pointer'+(r.unread&&!sent?';font-weight:bold':'')+(ML.cur&&ML.cur.key===r.key?';background:#e3ecfb':'')+'" title="'+esc(r.email||'')+'" onclick="mlOpen(\''+r.key+'\')"><td>'+mlD(r.date)+'</td><td>'+esc(who)+'</td><td>'+esc(r.subject||'(без темы)')+'</td><td>'+(r.att?'📎':'')+'</td></tr>'}h+='</table>';if(rows.length>300)h+='<div class="note">Показаны 300 из '+rows.length+' — уточните поиск</div>';if(!rows.length)h='<div class="note">'+(q?'Ничего не найдено':'Писем за 30 дней нет')+'</div>';document.getElementById('ml_list').innerHTML=h}
+function mlOut(){let o=(ML.data.outgoing||[]).slice(0,10),h='';if(o.length){h='<details'+(o.some(r=>!/^отправлено/.test(r.state))?' open':'')+'><summary>Отправлено с этого ПК ('+o.length+')</summary><table class="tp pm-t">';for(const r of o){let ok=r.state==='отправлено',bad=/ошибка|не отвечает|не может/.test(r.state);h+='<tr><td>'+esc(r.at)+'</td><td>'+esc(r.to)+'</td><td>'+esc(r.subject)+'</td><td style="color:'+(ok?'#1a7f37':bad?'#b42318':'#8a5a00')+'"><b>'+esc(r.state)+'</b>'+(ok&&r.sent?' '+mlD(r.sent):'')+'</td></tr>'}h+='</table></details>'}document.getElementById('ml_out').innerHTML=h}
+function mlRow(key){for(const f of ['inbox','sent'])for(const r of (ML.data[f]||[]))if(r.key===key)return r}
+async function mlOpen(key,wait){let r=mlRow(key);if(!r)return;if(!wait){ML.cur=r;ML.wait=Date.now();mlDraw()}if(!ML.cur||ML.cur.key!==key)return;let box=document.getElementById('ml_view');try{let x=await api('/api/mail-open',{key,id:r.id,wait:wait||''});if(x.wait){if(Date.now()-ML.wait>180000){box.innerHTML='<div class="note error">TOL-GO-RKO-1 не выгрузил письмо за 3 минуты'+(ML.data.tol&&ML.data.tol.problem?' — '+esc(ML.data.tol.problem):'')+'</div>';return}box.innerHTML='<div class="note">Скачиваю письмо с TOL-GO-RKO-1…</div>';setTimeout(()=>mlOpen(key,x.wait),2000);return}mlShow(x.letter)}catch(e){box.innerHTML='<div class="note error">'+esc(e.message)+'</div>'}}
+function mlShow(m){ML.letter=m;let files=(m.files||[]).filter(f=>!f.inline),h='<div style="border:1px solid #d6dce5;border-radius:6px;padding:6px 8px"><div style="font-size:15px"><b>'+esc(m.subject||'(без темы)')+'</b></div><div>От: '+esc(m.from)+(m.email?' &lt;'+esc(m.email)+'&gt;':'')+'</div><div>Кому: '+esc(m.to)+'</div>'+(m.cc?'<div>Копия: '+esc(m.cc)+'</div>':'')+'<div class="note">'+mlD(m.received||m.sent)+'</div><div class="row" style="margin:4px 0"><button onclick="mlReply()"><b>Ответить</b></button><button onclick="mlFile(\'\')" title="'+esc(m.folder)+'">Папка письма</button></div>';if(files.length){h+='<div>';for(const f of files)h+='<button onclick="mlFile(this.dataset.n)" data-n="'+esc(f.name)+'" style="margin:2px">📎 '+esc(f.name)+' <span class="note">'+Math.max(1,Math.round(f.size/1024))+' КБ</span></button>';h+='</div>'}h+='<iframe id="ml_frame" sandbox="allow-same-origin" style="width:100%;height:60vh;border:1px solid #e3e8ef;margin-top:4px" src="/mail-file?key='+m.key+'&name='+encodeURIComponent('письмо.html')+'"></iframe></div>';document.getElementById('ml_view').innerHTML=h}
+async function mlFile(name){try{await api('/api/mail-file-open',{key:ML.letter.key,name})}catch(e){mlInfo(e.message,'error')}}
+function mlCompose(to,subject,body){ML.cur=null;mlDraw();document.getElementById('ml_view').innerHTML='<div style="border:1px solid #d6dce5;border-radius:6px;padding:6px 8px"><b>Новое письмо</b> <span class="note">уйдёт из Outlook на TOL-GO-RKO-1 с ubuio@</span><label>Кому<input id="ml_to" style="width:100%" placeholder="адрес@почта; второй@почта"></label><label>Копия<input id="ml_cc" style="width:100%"></label><label>Тема<input id="ml_subj" style="width:100%"></label><label>Текст<textarea id="ml_body" style="width:100%;height:30vh"></textarea></label><label>Вложения<input type="file" id="ml_files" multiple></label><div class="row"><button id="ml_send" onclick="mlSend()"><b>Отправить</b></button><button onclick="document.getElementById(\'ml_view\').innerHTML=\'\'">Отмена</button><span id="ml_send_info" class="note"></span></div></div>';document.getElementById('ml_to').value=to||'';document.getElementById('ml_subj').value=subject||'';document.getElementById('ml_body').value=body||''}
+function mlReply(){let m=ML.letter,t='';try{t=document.getElementById('ml_frame').contentDocument.body.innerText}catch(e){}let s=m.subject||'';if(!/^(re|ответ)\s*:/i.test(s))s='Re: '+s;mlCompose(m.email||m.from,s,'\n\n-----\nОт: '+(m.from||'')+(m.email?' <'+m.email+'>':'')+'\nДата: '+mlD(m.received||m.sent)+'\nТема: '+(m.subject||'')+'\n\n'+t)}
+function mlRead(f){return new Promise((ok,no)=>{let r=new FileReader();r.onload=()=>ok({name:f.name,data:String(r.result).split(',')[1]||''});r.onerror=()=>no(Error('Не прочитать файл '+f.name));r.readAsDataURL(f)})}
+async function mlSend(){let b=document.getElementById('ml_send'),inf=document.getElementById('ml_send_info');b.disabled=true;inf.className='note';inf.textContent='Кладу письмо для TOL…';try{let files=[];for(const f of document.getElementById('ml_files').files)files.push(await mlRead(f));await api('/api/mail-send',{to:v('ml_to'),cc:v('ml_cc'),subject:v('ml_subj'),body:document.getElementById('ml_body').value,files});document.getElementById('ml_view').innerHTML='<div class="note ok">Письмо передано TOL-GO-RKO-1 — ход отправки вверху, в «Отправлено с этого ПК»</div>';mlLoad()}catch(e){inf.className='note error';inf.textContent=e.message;b.disabled=false}}
+mlCheck();
 async function fcInit(){let d=document.getElementById('fc_date');if(!d.value)d.value=new Date().toLocaleDateString('sv-SE');try{let x=await api('/api/fc-state');let s=document.getElementById('fc_save');s.value=x.save_dir;s.placeholder=x.default_dir;s=document.getElementById('fc_all');s.value=x.all_dir;s.placeholder=x.default_all_dir}catch(e){fcInfo(e.message,'error')}}
 async function fcPick(id){let el=document.getElementById(id);try{let x=await api('/api/pick-path',{kind:'folder',initial:el.value||el.placeholder});if(x.path)el.value=x.path}catch(e){document.getElementById('fc_cfg_info').textContent=e.message}}
 async function fcSave(){let inf=document.getElementById('fc_cfg_info');try{await api('/api/fc-settings',{save_dir:v('fc_save'),all_dir:v('fc_all')});inf.className='note ok';inf.textContent='Сохранено'}catch(e){inf.className='note error';inf.textContent=e.message}}
@@ -4387,7 +4412,7 @@ async function deptPut(msg){let inf=document.getElementById('dept_info');try{let
 async function deptSave(){let n=document.getElementById('dept_sel').value;if(n!==DEPT.all)DEPT.deps[n]=[...document.querySelectorAll('.dept-cb:checked')].map(c=>c.value);let p={};for(const i of document.querySelectorAll('.dept-p'))if(i.value.trim())p[i.dataset.k]=i.value.trim();DEPT.paths[n]=p;await deptPut('Сохранено')}
 async function deptAdd(){let n=document.getElementById('dept_new').value.trim();if(!n||n===DEPT.all)return;DEPT.deps[n]=DEPT.tabs.map(t=>t.id);await deptPut('Добавлен — отметьте вкладки и сохраните');document.getElementById('dept_new').value='';deptFill(n)}
 async function deptDel(){let n=document.getElementById('dept_sel').value;if(n===DEPT.all)return;delete DEPT.deps[n];delete DEPT.paths[n];if(deptName()===n){try{localStorage.removeItem('dept')}catch(e){}}await deptPut('Удалён');deptFill(deptName());if(!DEPT.deps[deptName()])deptOpen()}
-deptInit();function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();if(n==='ovo')ovoInit();if(n==='fc')fcInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn','ovo','fc']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
+deptInit();function showTab(n){if(n==='passive')psInit();if(n==='payments'||n==='gross'){let d=document.getElementById(n==='gross'?'gr_date':'pm_date');if(!d.value)d.value=workday();pmState()}if(n==='tcheck'&&!window.__tcInit){window.__tcInit=1;tcState()}if(n==='accstmt')asState().then(csList);if(n==='statements')stInit();if(n==='topup'){tpDayLoad();tpSavedLoad()}if(n==='nbkr')nbInit();if(n==='main'){tpMoveTo('mn_topup_slot');tpDayLoad();tpSavedLoad();mainInit()}if(n==='topup')tpMoveTo('tab_topup');if(n==='nbforms')nfInit();if(n==='komis')kmInit();if(n==='daydocs')ddInit();if(n==='gsfr')gfInit();if(n==='pssi')pqInit();if(n==='ovo')ovoInit();if(n==='fc')fcInit();if(n==='mail')mlInit();try{localStorage.setItem('last_tab',n)}catch(e){}document.body.classList.toggle('wide',n==='pssi'||n==='mail');for(const t of ['main','memorial','passive','statements','topup','nbkr','nbforms','accstmt','tcheck','payments','gross','komis','daydocs','gsfr','pssi','inn','ovo','fc','mail']){document.getElementById('tab_'+t).classList.toggle('hidden',t!==n);document.getElementById('tabbtn_'+t).classList.toggle('on',t===n)}}
 function setDefaults(){document.getElementById('fields').value=JSON.stringify(forms[v('standard')].defaults,null,2)}
 function setOptions(id,options){let s=document.getElementById(id);s.innerHTML='';options.forEach(o=>s.add(new Option(o.label,o.value)))}
 function render(q){let e=document.getElementById('queue');e.innerHTML='';q.forEach(t=>{let li=document.createElement('li');li.textContent=t.title+' ';for(const [s,d] of [['↑',-1],['↓',1],['Убрать',0]]){let b=document.createElement('button');b.textContent=s;b.onclick=async()=>{try{await api(d?'/api/move':'/api/remove',{index:t.index,direction:d});refresh()}catch(e){msg(e.message,'error')}};li.append(b)}e.append(li)})}
@@ -4532,6 +4557,20 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "max-age=3600")
+                self.end_headers()
+                self.wfile.write(body)
+            elif urlparse(self.path).path == "/mail-file":  # «Почта»: письмо и его картинки из копии на этом ПК
+                query = parse_qs(urlparse(self.path).query)
+                try:
+                    file = mail_bridge.letter_file(query.get("key", [""])[0], query.get("name", [""])[0])
+                    body = file.read_bytes()
+                except (OSError, ValueError):
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                kind = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", kind + ("; charset=utf-8" if kind == "text/html" else ""))
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
             else:
@@ -4688,6 +4727,14 @@ def make_handler(service: ReportService, passive_only: bool = False, presence: P
                     payload = dept_state()
                 elif path == "/api/dept-save":
                     payload = dept_save(data)
+                elif path == "/api/mail-state":  # «Почта» (docs/mail.md)
+                    payload = {"enabled": mail_bridge.enabled()} if data.get("light") else mail_bridge.state()
+                elif path == "/api/mail-open":
+                    payload = mail_bridge.open_letter(data)
+                elif path == "/api/mail-file-open":
+                    payload = mail_bridge.open_file(data)
+                elif path == "/api/mail-send":
+                    payload = mail_bridge.send(data)
                 elif path == "/api/fc-state":  # «Прогноз»
                     payload = fc_state()
                 elif path == "/api/fc-settings":
