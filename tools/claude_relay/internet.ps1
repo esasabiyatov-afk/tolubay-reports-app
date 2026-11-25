@@ -30,6 +30,10 @@ if (-not $chrome) {
     return
 }
 $chromeArgs = @('--proxy-server=127.0.0.1:8080', "--user-data-dir=`"$env:LOCALAPPDATA\ChromeInternetR`"")
+# без драйвера видеокарты (03: «Базовый видеоадаптер») ускорение даёт чёрный экран на claude.ai — рисовать процессором
+if (Get-WmiObject Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'ROOT\BasicDisplay*' -or $_.Name -match 'Базовый видеоадаптер|Basic Display' }) {
+    $chromeArgs += '--disable-gpu'
+}
 # дополнение «Звук на телефон» (кнопка 📱 на YouTube): копия с R: на этот ПК
 $ext = Join-Path $root 'phone_sound_ext'
 if (Test-Path $ext) {
