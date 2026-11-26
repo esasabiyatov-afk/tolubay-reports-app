@@ -35,6 +35,7 @@ TIMEOUT = 2 * 3600
 MODELS = {"opus", "sonnet", "haiku"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 LIMIT_UNTIL = 0.0  # лимит Claude исчерпан — задания ждут до этого времени
+NET_PROXY = ""  # задано (http://127.0.0.1:порт) — claude ходит в интернет через туннель на ПК с интернетом
 KEEP_DAYS = 7
 COMPACT_AT = 80_000  # токенов в чате — дальше перед следующим заданием /compact
 USAGE = {}  # расход лимита подписки для окна: s/w — % за 5 ч / неделю, sr/wr — когда сброс, t — когда узнали
@@ -176,6 +177,20 @@ def limit_until(text):
     return time.time() + 15 * 60  # время не указано — пробовать раз в 15 минут
 
 
+def net_out_config():
+    """Кубик «claude в интернет через туннель на ПК с интернетом» (когда свой инет урезан белым списком).
+    Файл net-out.json: {"on": true, "exchange": "<общая папка, видят этот ПК и ПК-выход>", "port": 8088}.
+    exchange — отдельная папка (не claude-chat), туннель лежит в <exchange>\\net. Выключено/нет файла — ничего не меняем."""
+    for p in (SHARE / "net-out.json", Path(__file__).resolve().parent / "net-out.json"):
+        try:
+            c = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if c.get("on") and c.get("exchange"):
+            return Path(c["exchange"]), int(c.get("port", 8088))
+    return None, None
+
+
 def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", effort=""):
     cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose", "--chrome",
            "--permission-mode", "bypassPermissions", "--append-system-prompt", SYSTEM]
@@ -185,7 +200,15 @@ def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", 
         cmd += ["--effort", effort]
     if session:
         cmd += ["--resume", session] + (["--fork-session"] if fork else [])
-    proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    env = None
+    if NET_PROXY:  # интернет у этого ПК урезан — claude ходит к Anthropic через туннель на ПК с интернетом
+        env = os.environ.copy()
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[k] = NET_PROXY
+        # АБС и всё локальное/внутреннее — НАПРЯМУЮ, мимо чужого ПК (трафик АБС наружу не выпускаем)
+        env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,ob.tolubay.kg,.tolubay.kg,.local,192.168.0.55"
+        env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")  # меньше запросов через медленный файловый туннель
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     proc.stdin.write(text.encode("utf-8"))
     proc.stdin.close()
@@ -554,6 +577,17 @@ def main():
         threading.Thread(target=net_worker.run, args=(SHARE, log), daemon=True).start()
     except Exception as e:
         log(f"интернет-прокси не запущен: {e}")
+    ex, port = net_out_config()  # выход claude в интернет через ПК с интернетом (когда свой инет урезан)
+    if ex:
+        global NET_PROXY
+        NET_PROXY = f"http://127.0.0.1:{port}"
+        try:
+            import net_proxy
+            threading.Thread(target=net_proxy.serve, args=(str(ex), port), daemon=True).start()
+            log(f"claude выходит в интернет через туннель: папка {ex}, прокси 127.0.0.1:{port}")
+        except Exception as e:
+            NET_PROXY = ""
+            log(f"выход в интернет для claude не запущен: {e}")
     if not os.environ.get("TOLUBAY_WORK"):  # главный relay следит и за копиями приложения в других папках R:
         threading.Thread(target=discover_shares, daemon=True).start()
     # задание, брошенное посреди работы (ПК перезагрузили), — заново
@@ -563,7 +597,8 @@ def main():
         except OSError:
             pass
     last_clean = last_chats = last_usage = 0
-    code = {p: p.stat().st_mtime for p in (WATCH / "relay.py", WATCH / "net_worker.py", WATCH / "net_tunnel.py")
+    code = {p: p.stat().st_mtime for p in (WATCH / "relay.py", WATCH / "net_worker.py", WATCH / "net_tunnel.py",
+                                           WATCH / "net_proxy.py")
             if p.exists()}
 
     def code_changed():

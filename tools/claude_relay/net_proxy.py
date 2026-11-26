@@ -19,9 +19,6 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from net_tunnel import CHUNK, DATA, END, ERR, HELLO, KILL, OK, OPEN, Writer, reader  # noqa: E402
 
-SHARE = Path(sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__)))
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
-
 chans = {}  # канал -> очередь записей от рабочего ПК
 ids = itertools.count(1)
 
@@ -121,13 +118,16 @@ def handle(client, out):
             pass
 
 
-def main():
+def serve(share, port):
+    """Слушать 127.0.0.1:port и гонять соединения через папку share\\net (её обслуживает net_worker на ПК
+    с интернетом). Запускается и как отдельная программа (ПК без интернета), и потоком в relay (выход claude)."""
+    share = Path(share)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        srv.bind(("127.0.0.1", PORT))
+        srv.bind(("127.0.0.1", int(port)))
     except OSError:
         return  # уже запущен
-    net = SHARE / "net"
+    net = share / "net"
     while True:  # диск R: при входе в Windows может подключиться не сразу
         try:
             sess = net / ("s-" + uuid.uuid4().hex[:12])
@@ -146,6 +146,12 @@ def main():
             threading.Thread(target=handle, args=(client, out), daemon=True).start()
         except OSError:
             time.sleep(0.5)
+
+
+def main():
+    share = Path(sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__)))
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
+    serve(share, port)
 
 
 if __name__ == "__main__":

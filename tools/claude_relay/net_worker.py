@@ -5,15 +5,18 @@ OPEN host:port — открыть соединение, DATA — отправи�
 ответы и данные из интернета дописывает в down-N.dat. Порт на этом ПК не слушаем.
 После перезапуска этого ПК сеанс подхватывается с конца файла (старые соединения браузер переоткроет).
 """
+import os
 import queue
 import shutil
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from net_tunnel import CHUNK, DATA, END, ERR, HELLO, KILL, OK, OPEN, Writer, file_name, last_number, reader
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from net_tunnel import CHUNK, DATA, END, ERR, HELLO, KILL, OK, OPEN, Writer, file_name, last_number, reader  # noqa: E402
 
 IDLE_CLOSE = 30 * 60  # сеанс без данных 30 мин — закрыть и убрать
 
@@ -174,3 +177,36 @@ def run(share, log):
         except Exception as e:
             log(f"интернет: {e}")
         time.sleep(1)
+
+def main():
+    """Отдельный запуск на ПК С ИНТЕРНЕТОМ (выход в интернет для других ПК через общую папку).
+    Запуск: pythonw net_worker.py <общая папка обмена>  (туннель лежит в <папка>\\net).
+    Журнал — <папка>\\net-exit.log и %LOCALAPPDATA%\\TolubayNetExit\\net-exit.log."""
+    import datetime
+    base = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent
+    logs = []
+    for d in (base, Path(os.environ.get("LOCALAPPDATA", "")) / "TolubayNetExit" if os.environ.get("LOCALAPPDATA") else None):
+        if d is None:
+            continue
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            logs.append(d / "net-exit.log")
+        except OSError:
+            pass
+
+    def log(msg):
+        line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+        print(line, flush=True)
+        for p in logs:
+            try:
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
+
+    log(f"выход в интернет запущен, папка обмена {base}")
+    run(str(base), log)
+
+
+if __name__ == "__main__":
+    main()

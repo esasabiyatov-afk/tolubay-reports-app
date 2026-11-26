@@ -29,3 +29,7 @@ day-docs-settings.json
 tolik-steps.json
 ovo-settings.json
 forecast-settings.json
+
+# Выход claude в интернет через другой ПК — настройка (данные заказчика)
+tools/claude_relay/net-out.json
+net-exit.log
