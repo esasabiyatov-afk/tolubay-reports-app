@@ -36,6 +36,7 @@ MODELS = {"opus", "sonnet", "haiku"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 LIMIT_UNTIL = 0.0  # лимит Claude исчерпан — задания ждут до этого времени
 NET_PROXY = ""  # задано (http://127.0.0.1:порт) — claude ходит в интернет через туннель на ПК с интернетом
+NET_STARTED = False  # выход для claude уже поднят (net_proxy запущен) — второй раз не поднимаем
 KEEP_DAYS = 7
 COMPACT_AT = 80_000  # токенов в чате — дальше перед следующим заданием /compact
 USAGE = {}  # расход лимита подписки для окна: s/w — % за 5 ч / неделю, sr/wr — когда сброс, t — когда узнали
@@ -189,6 +190,26 @@ def net_out_config():
         if c.get("on") and c.get("exchange"):
             return Path(c["exchange"]), int(c.get("port", 8088))
     return None, None
+
+
+def ensure_net_out(log):
+    """Поднять выход claude в интернет через туннель, если включён (net-out.json). Идемпотентно —
+    зовётся при старте и раз в полминуты в цикле, чтобы включение настройкой подхватилось без перезапуска."""
+    global NET_PROXY, NET_STARTED
+    if NET_STARTED:
+        return
+    ex, port = net_out_config()
+    if not ex:
+        return
+    NET_PROXY = f"http://127.0.0.1:{port}"
+    try:
+        import net_proxy
+        threading.Thread(target=net_proxy.serve, args=(str(ex), port), daemon=True).start()
+        NET_STARTED = True
+        log(f"claude выходит в интернет через туннель: папка {ex}, прокси 127.0.0.1:{port}")
+    except Exception as e:
+        NET_PROXY = ""
+        log(f"выход в интернет для claude не запущен: {e}")
 
 
 def run_claude(rid, text, session, progress, cwd=PROJECT, fork=False, model="", effort=""):
@@ -577,17 +598,7 @@ def main():
         threading.Thread(target=net_worker.run, args=(SHARE, log), daemon=True).start()
     except Exception as e:
         log(f"интернет-прокси не запущен: {e}")
-    ex, port = net_out_config()  # выход claude в интернет через ПК с интернетом (когда свой инет урезан)
-    if ex:
-        global NET_PROXY
-        NET_PROXY = f"http://127.0.0.1:{port}"
-        try:
-            import net_proxy
-            threading.Thread(target=net_proxy.serve, args=(str(ex), port), daemon=True).start()
-            log(f"claude выходит в интернет через туннель: папка {ex}, прокси 127.0.0.1:{port}")
-        except Exception as e:
-            NET_PROXY = ""
-            log(f"выход в интернет для claude не запущен: {e}")
+    ensure_net_out(log)  # выход claude в интернет через ПК с интернетом (когда свой инет урезан белым списком)
     if not os.environ.get("TOLUBAY_WORK"):  # главный relay следит и за копиями приложения в других папках R:
         threading.Thread(target=discover_shares, daemon=True).start()
     # задание, брошенное посреди работы (ПК перезагрузили), — заново
@@ -596,7 +607,7 @@ def main():
             os.replace(p, p.with_name(p.name.replace(".work.json", ".ask.json")))
         except OSError:
             pass
-    last_clean = last_chats = last_usage = 0
+    last_clean = last_chats = last_usage = last_netout = 0
     code = {p: p.stat().st_mtime for p in (WATCH / "relay.py", WATCH / "net_worker.py", WATCH / "net_tunnel.py",
                                            WATCH / "net_proxy.py")
             if p.exists()}
@@ -638,6 +649,9 @@ def main():
             if time.time() - last_clean > 3600:
                 cleanup()
                 last_clean = time.time()
+            if not NET_STARTED and time.time() - last_netout > 30:  # включили настройкой — поднять без перезапуска
+                ensure_net_out(log)
+                last_netout = time.time()
         except Exception as e:
             log(f"ошибка цикла: {e}")
         time.sleep(3)
