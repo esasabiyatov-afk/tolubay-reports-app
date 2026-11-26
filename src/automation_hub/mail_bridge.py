@@ -103,7 +103,7 @@ def _outgoing() -> list[dict[str, Any]]:
         elif state == "в Исходящих Outlook" and minutes > WAIT_MIN:
             state = f"в Исходящих Outlook уже {int(minutes)} мин — Outlook на TOL не может отправить"
         out.append({"id": req_path.stem, "to": req.get("to", ""), "subject": req.get("subject", ""),
-                    "at": req.get("at", ""), "state": state, "sent": ans.get("sent", ""),
+                    "at": req.get("at", ""), "state": state, "sent": ans.get("sent", ""), "files": req.get("files") or [],
                     "created": float(req.get("created") or 0)})
     out.sort(key=lambda r: r["created"], reverse=True)
     return out
