@@ -37,7 +37,7 @@ $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Выход в интернет для Claude (этот ПК)'
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-$form.ClientSize = New-Object System.Drawing.Size(660, 520)
+$form.ClientSize = New-Object System.Drawing.Size(660, 560)
 $form.FormBorderStyle = 'FixedDialog'; $form.MaximizeBox = $false
 
 function Lbl($text, $x, $y, $w) {
@@ -61,31 +61,40 @@ $btnPy = New-Object System.Windows.Forms.Button
 $btnPy.Text = 'Другой…'; $btnPy.Location = '540,97'; $btnPy.Size = '108,28'
 $form.Controls.Add($btnPy)
 
+Lbl 'Адрес ОВО (имя или IP):' 12 138 | Out-Null
+$txtHost = New-Object System.Windows.Forms.TextBox
+$txtHost.Location = '190,134'; $txtHost.Size = '230,26'
+$txtHost.Text = if ($saved -and $saved.ovo) { [string]$saved.ovo } else { 'OVO-MAIL' }
+$form.Controls.Add($txtHost)
+$btnNet = New-Object System.Windows.Forms.Button
+$btnNet.Text = 'Проверить сеть'; $btnNet.Location = '430,133'; $btnNet.Size = '218,28'
+$form.Controls.Add($btnNet)
+
 $btnCheck = New-Object System.Windows.Forms.Button
-$btnCheck.Text = 'Проверить'; $btnCheck.Location = '12,134'; $btnCheck.Size = '140,30'
+$btnCheck.Text = 'Проверить'; $btnCheck.Location = '12,174'; $btnCheck.Size = '140,30'
 $form.Controls.Add($btnCheck)
 $chkAuto = New-Object System.Windows.Forms.CheckBox
-$chkAuto.Text = 'запускать при входе в Windows'; $chkAuto.Location = '170,138'; $chkAuto.AutoSize = $true; $chkAuto.Checked = $true
+$chkAuto.Text = 'запускать при входе в Windows'; $chkAuto.Location = '170,178'; $chkAuto.AutoSize = $true; $chkAuto.Checked = $true
 $form.Controls.Add($chkAuto)
 
 $txtStatus = New-Object System.Windows.Forms.TextBox
-$txtStatus.Location = '12,172'; $txtStatus.Size = '636,150'; $txtStatus.Multiline = $true; $txtStatus.ReadOnly = $true
+$txtStatus.Location = '12,212'; $txtStatus.Size = '636,150'; $txtStatus.Multiline = $true; $txtStatus.ReadOnly = $true
 $txtStatus.ScrollBars = 'Vertical'; $txtStatus.BackColor = [System.Drawing.Color]::White
 $form.Controls.Add($txtStatus)
 
 $lblOvo = New-Object System.Windows.Forms.TextBox
-$lblOvo.Location = '12,330'; $lblOvo.Size = '636,110'; $lblOvo.Multiline = $true; $lblOvo.ReadOnly = $true
+$lblOvo.Location = '12,370'; $lblOvo.Size = '636,110'; $lblOvo.Multiline = $true; $lblOvo.ReadOnly = $true
 $lblOvo.ScrollBars = 'Vertical'; $lblOvo.BackColor = [System.Drawing.Color]'#F4F4F4'
 $form.Controls.Add($lblOvo)
 
 $btnOvo = New-Object System.Windows.Forms.Button
-$btnOvo.Text = 'Записать настройку для ОВО…'; $btnOvo.Location = '12,448'; $btnOvo.Size = '260,30'
+$btnOvo.Text = 'Записать настройку для ОВО…'; $btnOvo.Location = '12,488'; $btnOvo.Size = '260,30'
 $form.Controls.Add($btnOvo)
 $btnRun = New-Object System.Windows.Forms.Button
-$btnRun.Text = 'Запустить'; $btnRun.Location = '430,448'; $btnRun.Size = '120,34'
+$btnRun.Text = 'Запустить'; $btnRun.Location = '430,488'; $btnRun.Size = '120,34'
 $form.Controls.Add($btnRun)
 $btnClose = New-Object System.Windows.Forms.Button
-$btnClose.Text = 'Закрыть'; $btnClose.Location = '558,448'; $btnClose.Size = '90,34'
+$btnClose.Text = 'Закрыть'; $btnClose.Location = '558,488'; $btnClose.Size = '90,34'
 $form.Controls.Add($btnClose)
 
 function JsonText($path) {
@@ -114,6 +123,60 @@ $btnPy.Add_Click({
     if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtPy.Text = $d.FileName }
 })
 
+
+# ---------- проверка сети: виден ли сервер R: и ОВО (сам, при открытии окна) ----------
+function Port445($h) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $c.BeginConnect($h, 445, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne(3000) -and $c.Connected) { $c.EndConnect($ar); return $true }
+        return $false
+    } catch { return $false } finally { $c.Close() }
+}
+function NetShares($h) {
+    $list = @()
+    try {
+        foreach ($line in (& net.exe view "\\$h" 2>$null)) {
+            if ($line -match '^(\S.*?)\s{2,}(Disk|Диск)\b') { $list += $matches[1].Trim() }
+        }
+    } catch { }
+    return ,$list
+}
+function NetCheck {
+    $m = @(); $rOk = $false; $oOk = $false
+    $srv = '192.168.0.55'; $r = '\\192.168.0.55\Server'
+    if (Port445 $srv) {
+        if (Test-Path $r) { $rOk = $true; $m += "Сервер R: ($r) — ВИДЕН." }
+        else { $m += "Сервер R: — в сети есть, но не пускает (нужен логин/права к серверу)." }
+    } else { $m += 'Сервер R: — с этого ПК не виден.' }
+    $h = $txtHost.Text.Trim()
+    if ($h) {
+        $ip = $null
+        try { $ip = ([System.Net.Dns]::GetHostAddresses($h) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString } catch { }
+        $name = if ($ip -and $ip -ne $h) { "$h = $ip" } else { $h }
+        if (Port445 $h) {
+            $oOk = $true
+            $sh = NetShares $h
+            if ($sh.Count -gt 0) {
+                $m += "ОВО ($name) — В ОДНОЙ СЕТИ. Общие папки на нём: " + (($sh | ForEach-Object { "\\$h\$_" }) -join ', ')
+                if (-not $txtFolder.Text -and $sh.Count -eq 1) { $txtFolder.Text = "\\$h\$($sh[0])" }
+            } else {
+                $m += "ОВО ($name) — В ОДНОЙ СЕТИ, но общих папок не видно. Расшарь на ОВО папку (свойства папки → Доступ) и нажми «Проверить сеть» ещё раз."
+            }
+        } elseif ($ip) {
+            $m += "ОВО ($name) — имя находится, но к папкам не пускает (на ОВО выключен общий доступ или брандмауэр)."
+        } else {
+            $m += "ОВО ($h) — не найден в сети. Попробуй вписать IP ОВО (на ОВО: cmd → ipconfig → IPv4)."
+        }
+    }
+    if ($rOk) { $m += 'ИТОГ: годится. Общую папку бери на R: (путь одинаковый на обоих ПК).' }
+    elseif ($oOk) { $m += 'ИТОГ: годится. Общая папка — расшаренная папка на ОВО (\\ОВО\папка). На ОВО в net-out.json — её путь на самом ОВО (C:\...).' }
+    else { $m += 'ИТОГ: этот ПК не встречается ни с R:, ни с ОВО — выходом быть не может. Нужен ПК в банковской сети.' }
+    return ,$m
+}
+$btnNet.Add_Click({ $txtStatus.Text = ((NetCheck) -join "`r`n"); UpdateOvoHint })
+$form.Add_Shown({ $form.Refresh(); $txtStatus.Text = 'Проверяю сеть…'; $form.Refresh(); $txtStatus.Text = ((NetCheck) -join "`r`n"); UpdateOvoHint })
+
 function DoCheck {
     $m = @(); $ok = $true
     if (Test-Path $worker) { $m += 'net_worker.py — есть' } else { $m += 'НЕТ net_worker.py рядом со скриптом'; $ok = $false }
@@ -137,6 +200,7 @@ function DoCheck {
         if ($msg -match '40[0-9]|Unauthorized|Bad Request|Forbidden|Method Not Allowed') { $m += 'интернет к Anthropic — есть' }
         else { $m += "интернет к Anthropic — ПРОВЕРЬ: $msg" }
     }
+    $m += ''; $m += (NetCheck)
     $txtStatus.Text = ($m -join "`r`n")
     UpdateOvoHint
     return $ok
@@ -165,7 +229,7 @@ function Remove-Autostart {
 
 $btnRun.Add_Click({
     if (-not (DoCheck)) { [System.Windows.Forms.MessageBox]::Show('Сначала исправь отмеченное в проверке.','Проверка') | Out-Null; return }
-    $cfg = @{ python = $txtPy.Text; exchange = $txtFolder.Text; port = $port } | ConvertTo-Json
+    $cfg = @{ python = $txtPy.Text; exchange = $txtFolder.Text; port = $port; ovo = $txtHost.Text } | ConvertTo-Json
     Set-Content -Path $cfgFile -Value $cfg -Encoding UTF8
     $argline = '-X utf8 "{0}" "{1}"' -f $worker, $txtFolder.Text
     Start-Process -FilePath $txtPy.Text -ArgumentList $argline -WorkingDirectory $root
